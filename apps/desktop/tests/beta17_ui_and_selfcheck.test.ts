@@ -30,7 +30,7 @@ describe('0.3.1-beta.17 UI consolidation, de-jargonizing, schedule placement & 1
     assert.doesNotMatch(schedTimeout, /RPC|timed out|schedule\.config/i);
 
     const switchTimeout = formatFriendlyError('RPC `run.switch_display` timed out after 30s');
-    assert.match(switchTimeout, /切换副屏/);
+    assert.match(switchTimeout, /后台运行/);
     assert.doesNotMatch(switchTimeout, /RPC|timed out/i);
 
     const pipeClosed = formatFriendlyError('sidecar transport channel closed');
@@ -116,7 +116,7 @@ describe('0.3.1-beta.17 UI consolidation, de-jargonizing, schedule placement & 1
         stats: { judged: 8, viewed: 3, greeted: 2, skipped: 5, review: 1, replied: 2, takeover: 1 },
       };
 
-      const hostingHtml = renderToStaticMarkup(
+      const renderHosting = (runStatus: RunStatusResult) => renderToStaticMarkup(
         createElement(Hosting, {
           recordsAccount: 'acct-b17',
           bossWindow,
@@ -164,6 +164,10 @@ describe('0.3.1-beta.17 UI consolidation, de-jargonizing, schedule placement & 1
         }),
       );
 
+      const hostingHtml = renderHosting(runStatus);
+      assert.match(hostingHtml, /隐藏 BOSS 窗口和任务栏图标/);
+      assert.match(renderHosting({ ...runStatus, background_hidden: true }), /前台运行/);
+      assert.match(renderHosting({ ...runStatus, background_hidden: true, on_secondary_display: true }), /召回主屏/);
       // Req 1: Zero 第一步 / 第二步
       assert.doesNotMatch(hostingHtml, /第一步|第二步/);
 
@@ -175,7 +179,7 @@ describe('0.3.1-beta.17 UI consolidation, de-jargonizing, schedule placement & 1
       const outcomesIdx = hostingHtml.indexOf('data-testid="workbench-outcomes-card"');
       assert.ok(dashIdx > 0 && outcomesIdx > dashIdx && dashControlsIdx > outcomesIdx);
       assert.match(hostingHtml, /打开悬浮看板/);
-      assert.match(hostingHtml.slice(dashControlsIdx), /剩余招呼.*剩余时长.*开始托管.*终止.*副屏运行.*看板数据.*强制继续.*悬浮看板/s);
+      assert.match(hostingHtml.slice(dashControlsIdx), /剩余招呼.*剩余时长.*开始托管.*终止.*后台运行.*看板数据.*强制继续.*悬浮看板/s);
       assert.equal(hostingHtml.match(/step2-start-btn/g)?.length, 1);
 
       // The only start button lives in the sticky controls below the configuration.

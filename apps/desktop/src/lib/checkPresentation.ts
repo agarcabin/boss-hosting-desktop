@@ -10,7 +10,8 @@ const names: Record<string, string> = {
   secondary_display: '副屏准备',
   config: '智能服务',
   cloud_jobs: '云端岗位',
-  boss_published_jobs: 'BOSS 在招岗位',
+  boss_published_jobs: '本机岗位',
+  monthly_data: '当月数据',
 };
 
 const busy: Record<string, string> = {

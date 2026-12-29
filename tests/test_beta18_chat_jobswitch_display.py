@@ -496,6 +496,7 @@ class Beta18ChatJobSwitchDisplayTests(unittest.TestCase):
 
             def SetWindowPlacement(self, _hwnd, _ptr):
                 calls.append(("SetWindowPlacement", ()))
+                win_state["on_primary"] = _ptr._obj.rcNormalPosition.left < 2560
                 return True
 
             def MonitorFromWindow(self, _hwnd, _flags):
@@ -503,7 +504,7 @@ class Beta18ChatJobSwitchDisplayTests(unittest.TestCase):
 
             def GetMonitorInfoW(self, hmon, ptr):
                 mi = ptr._obj
-                if hmon == 1:
+                if getattr(hmon, "value", hmon) == 1:
                     mi.dwFlags = be.MONITORINFOF_PRIMARY
                     mi.szDevice = r"\\.\DISPLAY1"
                 else:
@@ -521,7 +522,17 @@ class Beta18ChatJobSwitchDisplayTests(unittest.TestCase):
         with mock.patch("adapters.boss_electron.os.name", "nt"), \
              mock.patch("adapters.boss_electron.ctypes.WinDLL", return_value=_FakeUser32()), \
              mock.patch("adapters.boss_electron.time.sleep", return_value=None):
-            res = backend.move_window_to_monitor(12345, target_mon)
+            # Virtual monitors need restore before moving. Physical monitors use maximized placement.
+            with mock.patch("virtual_display.is_virtual_device", return_value=False):
+                physical = backend.move_window_to_monitor(12345, target_mon)
+                self.assertTrue(physical["ok"], physical)
+                self.assertFalse(win_state["on_primary"])
+                self.assertIn(("SetWindowPlacement", ()), calls)
+                self.assertNotIn(("ShowWindow", (be.SW_RESTORE,)), calls)
+            calls.clear()
+            win_state["on_primary"] = True
+            with mock.patch("virtual_display.is_virtual_device", return_value=True):
+                res = backend.move_window_to_monitor(12345, target_mon)
 
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["was_zoomed"])
@@ -534,8 +545,8 @@ class Beta18ChatJobSwitchDisplayTests(unittest.TestCase):
         self.assertEqual(calls[-1], ("ShowWindow", (3,)))
 
     def test_beta_version_alignment(self) -> None:
-        expected = "1.6.65"
-        expected_manifest = "1.6.65.0"
+        expected = "1.6.80"
+        expected_manifest = "1.6.80.0"
         pkg = json.loads((REPO_ROOT / "apps/desktop/package.json").read_text(encoding="utf-8"))
         tauri_conf = json.loads((REPO_ROOT / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
         eng_ver = json.loads((REPO_ROOT / "engine/version.json").read_text(encoding="utf-8"))

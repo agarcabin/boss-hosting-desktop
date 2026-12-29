@@ -67,6 +67,18 @@ def normalize_list_filters(raw):
     if not isinstance(raw, dict):
         return out
 
+    if raw.get("region") is not None:
+        region = raw["region"]
+        if (not isinstance(region, dict) or type(region.get("only_local", False)) is not bool
+                or set(region) - {"city", "district", "area", "only_local"}
+                or any(not isinstance(region.get(k, ""), str) for k in ("city", "district", "area"))):
+            raise ConfigError("区域配置格式错误")
+        labels = {k: region.get(k, "").strip() for k in ("city", "district", "area")}
+        if (not labels["city"] or (labels["area"] and not labels["district"])
+                or any(v == "不限" or any(x in v for x in ("<", ">", "\n", "\r")) for v in labels.values())):
+            raise ConfigError("请核对推荐城市、区县和商圈")
+        out["region"] = {**labels, "only_local": region.get("only_local", False)}
+
     gender = str(raw.get('gender') or '不限').strip()
     if gender in ('male', '男性'):
         gender = '男'
@@ -284,7 +296,11 @@ def parse(text):
             parsed_comment = json.loads(comment_m.group(1))
             if isinstance(parsed_comment, dict):
                 embedded_list_filters = normalize_list_filters(parsed_comment)
+        except ConfigError:
+            raise
         except Exception:
+            if '"region"' in comment_m.group(1):
+                raise ConfigError("无法解析推荐区域")
             embedded_list_filters = None
 
     sections, current, sub = {}, None, None

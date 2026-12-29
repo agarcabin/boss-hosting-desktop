@@ -16,7 +16,7 @@ export function formatFriendlyError(raw: unknown): string {
   if (rpcTimeoutMatch) {
     const method = rpcTimeoutMatch[1];
     if (method === 'run.switch_display') {
-      return '切换副屏响应较慢，请确认副屏状态后稍候重试';
+      return '后台运行切换响应较慢，请确认副屏状态后稍候重试';
     }
     if (method.startsWith('schedule.config')) {
       return '定时运行设置保存超时，请稍后重试';

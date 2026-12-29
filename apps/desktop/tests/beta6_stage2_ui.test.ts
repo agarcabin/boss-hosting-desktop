@@ -354,7 +354,7 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
       assert.equal(allGreenHtml.indexOf('data-testid="workbench-controls-card"'), -1);
       assert.ok(idxDashboard > 0 && idxOutcomes > idxDashboard && idxControlsSection > idxOutcomes);
       const footer = allGreenHtml.slice(idxControlsSection);
-      assert.match(footer, /control-grid[\s\S]*终止[\s\S]*hosting-tools[\s\S]*副屏运行[\s\S]*看板数据[\s\S]*强制继续/);
+      assert.match(footer, /control-grid[\s\S]*终止[\s\S]*hosting-tools[\s\S]*后台运行[\s\S]*看板数据[\s\S]*强制继续/);
       const idleDashboard = allGreenHtml.slice(idxDashboard, idxOutcomes);
       assert.equal((idleDashboard.match(/待机/g) ?? []).length, 1);
       assert.doesNotMatch(idleDashboard, /dashboard-elapsed|dashboard-summary-pill/);
@@ -599,6 +599,7 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
       'config',
       'cloud_jobs',
       'boss_published_jobs',
+      'monthly_data',
     ]);
     assert.equal(previewIds.includes('yesterday_performance'), false);
     assert.equal(previewIds.includes('desktop_update'), false);

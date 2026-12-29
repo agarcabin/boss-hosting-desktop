@@ -244,8 +244,9 @@ class TestBeta20GreetingReceiptFix(unittest.TestCase):
 
     def test_exit_event_only_for_real_exit_in_current_session(self):
         from unittest.mock import patch
+        import threading
         srv = SimpleNamespace(boss=Mock(), _presence_stop=Mock(), _exit_with_boss=True,
-                              emit_event=Mock(return_value=1))
+                              _render_restarting=threading.Event(), emit_event=Mock(return_value=1))
         srv._presence_stop.wait.side_effect = [False] * 6 + [True]
         proc = SimpleNamespace(exe="boss-zhipin.exe", pid=42)
         daemon = SimpleNamespace(exe="daemon.exe", pid=41)
@@ -257,6 +258,28 @@ class TestBeta20GreetingReceiptFix(unittest.TestCase):
         ), patch.object(sidecar_server.time, "monotonic", side_effect=[0, 2, 3, 7, 7.1, 7.21]):
             sidecar_server.SidecarServer._watch_boss_exit(srv)
         srv.emit_event.assert_called_once_with("event.boss_process_exited", {})
+
+    def test_render_restart_does_not_exit_host(self):
+        import threading
+        from unittest.mock import patch
+        restarting = threading.Event()
+        srv = SimpleNamespace(boss=Mock(), _presence_stop=Mock(), _exit_with_boss=True,
+                              _render_restarting=restarting, emit_event=Mock(return_value=1))
+        proc = SimpleNamespace(exe="boss-zhipin.exe", pid=42)
+        states = iter([False, True, True, False, False])
+        def wait(delay):
+            flag = next(states, None)
+            if flag is None:
+                return True
+            (restarting.set if flag else restarting.clear)()
+            return False
+        srv._presence_stop.wait.side_effect = wait
+        srv.boss.backend.list_boss_processes.side_effect = [[proc], [], []]
+        with patch("boss_install.same_session", return_value=True), patch(
+                "boss_install.wait_for_processes", return_value=True), patch.object(
+                    sidecar_server.time, "monotonic", side_effect=[0, 1, 2, 3, 4]):
+            sidecar_server.SidecarServer._watch_boss_exit(srv)
+        srv.emit_event.assert_not_called()
 
     def test_slow_overlay_rechecks_before_background_close(self):
         from dataclasses import replace
@@ -510,8 +533,8 @@ class TestBeta20BossWindowLostCheckToggle(unittest.TestCase):
 
 class TestBeta20VersionAlignment(unittest.TestCase):
     def test_beta_version_alignment(self):
-        expected = "1.6.65"
-        expected_manifest = "1.6.65.0"
+        expected = "1.6.80"
+        expected_manifest = "1.6.80.0"
 
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_json["version"], expected)

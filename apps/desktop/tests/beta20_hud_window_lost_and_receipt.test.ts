@@ -122,7 +122,21 @@ describe('0.3.1-beta.20 HudBar rendering, BOSS window-lost toggle & greeting_rec
       const idleMatches = expandedIdleHtml.match(/待机中/g) ?? [];
       assert.equal(idleMatches.length, 1, `Expected 待机中 once, got ${idleMatches.length}`);
       assert.doesNotMatch(expandedIdleHtml, /hud-capsule__stage/);
-      assert.match(expandedIdleHtml, /收起悬浮/);
+      assert.match(expandedIdleHtml, /前台运行/);
+      assert.match(expandedIdleHtml, /微<\/span><strong>0<\/strong>/);
+      const contacts = renderToStaticMarkup(createElement(HudBarApp, {
+        initialExpanded: true, initialViewportHeight: 66,
+        initialRunStatus: { ...idleRun, stats: { ...idleRun.stats, contact_exchanged: 3, exchanged: 6, review_unread: 9 } },
+      }));
+      assert.match(contacts, /微<\/span><strong>3<\/strong>/);
+      assert.match(contacts, /hud-clear-reminders-btn/);
+      assert.doesNotMatch(expandedIdleHtml, /收起悬浮/);
+      const coldStart = renderToStaticMarkup(createElement(HudBarApp, {
+        initialExpanded: false, initialViewportHeight: 66,
+        initialRunStatus: { ...idleRun, phase: 'paused', hosting_mode: 'reply_only' },
+      }));
+      assert.match(coldStart, /data-hud-mode="expanded"/);
+      assert.doesNotMatch(coldStart, /data-hud-mode="collapsed"/);
       assert.doesNotMatch(expandedIdleHtml, /切回主屏/);
       const secondaryHtml = renderToStaticMarkup(createElement(HudBarApp, {
         initialExpanded: true, initialViewportHeight: 44,

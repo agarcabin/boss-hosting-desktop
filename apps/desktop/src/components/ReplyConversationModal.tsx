@@ -149,11 +149,12 @@ export function ReplyConversationModal({
           </div>
           <button
             type="button"
-            className="btn-icon"
+            className="chat-modal-close"
+            title="关闭"
             aria-label="关闭聊天记录弹窗"
             onClick={onClose}
           >
-            <X size={15} />
+            <X size={16} strokeWidth={2} aria-hidden="true" />
           </button>
         </div>
 

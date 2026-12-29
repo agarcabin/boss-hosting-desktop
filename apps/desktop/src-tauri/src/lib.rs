@@ -52,6 +52,7 @@ pub struct AppState {
     pub legacy_conflicts: Mutex<Vec<String>>,
     pub exit_cleanup_started: AtomicBool,
     pub hud_visible: AtomicBool,
+    hud_required: AtomicBool,
     _single_instance: Mutex<Option<SingleInstanceGuard>>,
 }
 
@@ -76,12 +77,28 @@ async fn invoke_sidecar_rpc(
 
 #[tauri::command]
 async fn rpc_call(
+    app: AppHandle,
     state: State<'_, AppState>,
     method: String,
     params: Option<Value>,
 ) -> Result<Value, String> {
     let payload = params.unwrap_or_else(|| json!({}));
-    invoke_sidecar_rpc(state.sidecar.clone(), method, payload).await
+    let background = method == "run.switch_display" && payload["target"] == "background";
+    if background && app.get_webview_window(HUD_BAR_WINDOW_LABEL).is_none() {
+        return Err("悬浮看板不可用，已保留前台窗口".to_string());
+    }
+    let result = invoke_sidecar_rpc(state.sidecar.clone(), method, payload).await?;
+    if background && result["ok"] == true && result["background_hidden"] == true {
+        let _ = set_hud_bar_visible_inner(&app, true);
+        if !app.get_webview_window(HUD_BAR_WINDOW_LABEL)
+            .is_some_and(|window| window.is_visible().unwrap_or(false))
+        {
+            let _ = invoke_sidecar_rpc(state.sidecar.clone(), "run.switch_display".to_string(),
+                json!({"target":"show_taskbar"})).await;
+            return Err("悬浮看板未显示，已取消后台运行".to_string());
+        }
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -315,11 +332,21 @@ fn get_dock_status(state: State<'_, AppState>) -> Result<BossWindowEvent, String
     Ok(state.dock.current_status())
 }
 
+const SMART_BOSS_ARGS: [&str; 3] = ["--disable-features=CalculateNativeWinOcclusion", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"];
+
+fn smart_boss_launch(state: &AppState) -> bool {
+    state.sidecar.call_rpc("config.get", serde_json::json!({}))
+            .map(|cfg| cfg["behavior"]["smart_background"].as_bool().unwrap_or(true)
+                && !cfg["behavior"]["secondary_hosting"].as_bool().unwrap_or(false))
+            .unwrap_or(false)
+}
+
 #[tauri::command]
 async fn wake_boss_client(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        state.dock.wake_boss_client().or_else(|original| {
+        let smart = smart_boss_launch(&state);
+        state.dock.wake_boss_client(smart).or_else(|original| {
             let info = state.sidecar.call_rpc("system.find_boss", serde_json::json!({}))?;
             let path = std::path::Path::new(info["path"].as_str().unwrap_or(""));
             if !path.is_absolute() || !path.is_file()
@@ -327,8 +354,11 @@ async fn wake_boss_client(app: AppHandle) -> Result<String, String> {
             {
                 return Err(original);
             }
-            std::process::Command::new(path)
-                .current_dir(path.parent().ok_or(original)?)
+            let mut cmd = std::process::Command::new(path);
+            if smart {
+                cmd.args(SMART_BOSS_ARGS);
+            }
+            cmd.current_dir(path.parent().ok_or(original)?)
                 .spawn().map_err(|err| err.to_string())?;
             state.dock.request_boss_launch_focus();
             Ok(path.to_string_lossy().into_owned())
@@ -464,13 +494,22 @@ pub fn set_hud_bar_visible_inner<R: Runtime>(
     visible: bool,
 ) -> Result<bool, String> {
     let state = app.state::<AppState>();
+    // Recall, docking and the HUD close button must not hide an active session.
+    if !visible && state.hud_required.load(Ordering::SeqCst)
+        && !state.exit_cleanup_started.load(Ordering::SeqCst)
+    {
+        return Ok(true);
+    }
     let payload = state.hud_bar.set_visible(app, visible)?;
     state.hud_visible.store(payload.visible, Ordering::SeqCst);
     Ok(payload.visible)
 }
 
 #[tauri::command]
-fn set_hud_bar_visible(app: AppHandle, visible: bool) -> Result<bool, String> {
+fn set_hud_bar_visible(app: AppHandle, visible: bool, hosting: Option<bool>) -> Result<bool, String> {
+    if let Some(active) = hosting {
+        app.state::<AppState>().hud_required.store(active, Ordering::SeqCst);
+    }
     if !visible {
         app.state::<AppState>().dock.cancel_hud_restore();
     }
@@ -542,7 +581,7 @@ async fn restore_from_hud(
         if result["ok"] == true && result["display_target"] == "primary" {
             let _ = app.emit("event:display_sync", json!({
                 "display_target": "primary", "on_secondary_display": false,
-                "display_revision": result["display_revision"]
+                "display_revision": result["display_revision"], "background_hidden": false
             }));
         }
     }
@@ -737,6 +776,7 @@ fn run_application() {
         legacy_conflicts: Mutex::new(initial_conflicts.clone()),
         exit_cleanup_started: AtomicBool::new(false),
         hud_visible: AtomicBool::new(false),
+        hud_required: AtomicBool::new(false),
         _single_instance: Mutex::new(Some(single_guard)),
     };
 
@@ -748,7 +788,10 @@ fn run_application() {
                     api.prevent_close();
                     let _ = set_hud_bar_visible_inner(window.app_handle(), false);
                 } else if window.label() == "main" {
-                    run_exit_cleanup(window.app_handle());
+                    // The hidden HUD and tray can keep the runtime and instance
+                    // lock alive after the main WebView disappears.
+                    api.prevent_close();
+                    perform_safe_exit(window.app_handle());
                 }
             }
         })

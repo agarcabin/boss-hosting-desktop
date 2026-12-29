@@ -85,9 +85,15 @@ def validate_and_normalize_slots(raw_slots: Any) -> tuple[list[dict[str, Any]], 
         if not greet_enabled and not reply_enabled:
             return [], f"第 {idx} 个时段请至少勾选「打招呼」或「回复」中的一项"
 
+        keys = item.get("job_keys", [])
+        if not isinstance(keys, list) or len(keys) > 200 or any(
+            not isinstance(k, str) or not k.strip() or len(k) > 512 for k in keys
+        ):
+            return [], f"第 {idx} 个时段的岗位范围无效"
         normalized.append(
             {
                 "id": slot_id,
+                **({"job_keys": list(dict.fromkeys(keys))} if keys else {}),
                 "enabled": enabled,
                 "start_time": start_str,
                 "end_time": end_str,
@@ -96,6 +102,16 @@ def validate_and_normalize_slots(raw_slots: Any) -> tuple[list[dict[str, Any]], 
             }
         )
     return normalized, None
+
+
+def restrict_greetings(rows, keys):
+    """A missing selection must never fall back to greeting every job."""
+    if not keys:
+        return rows
+    selected = set(keys)
+    return [{**row, "auto_greet": bool(row.get("auto_greet") and (
+        ("id:" + str(row["boss_job_id"]) if row.get("boss_job_id") else row.get("boss_job_key")) in selected
+    ))} for row in rows]
 
 
 def _slot_match_instance(slot: dict[str, Any], now_dt: datetime) -> str | None:
@@ -377,6 +393,11 @@ class HostingScheduleStore:
         effective_slots = [s for s, _ in unaborted_matches] if unaborted_matches else active_slots
         greet_enabled = any(bool(s.get("greet_enabled")) for s in effective_slots) if effective_slots else False
         reply_enabled = all_day or any(s.get("reply_enabled") for s in effective_slots)
+        # Unrestricted slots dominate; otherwise the active ranges contribute a union.
+        greeting_slots = [s for s in effective_slots if s.get("greet_enabled")]
+        job_keys = sorted({key for s in greeting_slots for key in s["job_keys"]}) if (
+            unaborted_matches and greeting_slots and all(s.get("job_keys") for s in greeting_slots)
+        ) else []
         mode = resolve_mode_key(greet_enabled, reply_enabled)
         mode_label = format_mode_label(greet_enabled, reply_enabled) if mode else ""
         upcoming = [dict(s, reply_enabled=True) for s in enabled_slots] if all_day else enabled_slots
@@ -435,6 +456,7 @@ class HostingScheduleStore:
             "greet_enabled": bool(greet_enabled) if unaborted_matches else False,
             "reply_enabled": bool(reply_enabled) if active else False,
             "mode": mode if active else None,
+            "job_keys": job_keys,
             "next_greet": next_greet,
             "mode_label": mode_label,
             "window_label": window_label,

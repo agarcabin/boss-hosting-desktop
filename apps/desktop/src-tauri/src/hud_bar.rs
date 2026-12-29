@@ -170,9 +170,13 @@ impl HudBarController {
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let exp = g.sm.set_visible(visible);
+            g.sm.set_visible(visible);
+            if visible {
+                // Size the very first visible frame as a capsule, not a stretched strip.
+                g.sm.trigger_alert_peek(Instant::now(), Duration::from_millis(3500));
+            }
             self.inner.wake.notify_all();
-            exp
+            g.sm.is_expanded()
         };
         Self::apply_window_mode(app, visible, expanded, true);
         Ok(HudBarStatePayload { visible, expanded })
@@ -277,6 +281,8 @@ impl HudBarController {
             .spawn(move || {
                 let poll_interval = Duration::from_millis(HUD_BAR_POLL_INTERVAL_MS);
                 let mut last_applied_rect = None;
+                #[cfg(windows)]
+                let mut last_repair = Instant::now();
                 loop {
                     let (visible, expanded) = {
                         let mut g = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -298,7 +304,7 @@ impl HudBarController {
                                 .and_then(|w| w.hwnd().ok())
                                 .map(|h| h.0 as isize)
                                 .unwrap_or(0);
-                            if let Some(((cx, cy), mon)) =
+                            if let Some(((cx, cy), mon, actual)) =
                                 crate::dock_manager::read_hud_cursor_and_monitor(hud_hwnd_raw)
                             {
                                 let collapsed_rect = compute_hud_bar_collapsed_rect(mon);
@@ -327,16 +333,20 @@ impl HudBarController {
                                     compute_hud_bar_rect_for_mode(mon, target_expanded);
                                 let geometry_drifted = last_applied_rect != Some(desired_rect);
 
-                                if transition.is_some() || geometry_drifted {
+                                // WebView2 or a DPI change may move the HWND after the last resize.
+                                // Compare the actual top edge and centre, not just two requested rectangles.
+                                let repair = !target_expanded && actual != desired_rect
+                                    && last_repair.elapsed() >= Duration::from_millis(500);
+                                if transition.is_some() || geometry_drifted || repair {
+                                    last_repair = Instant::now();
                                     last_applied_rect = Some(desired_rect);
                                     let app_for_ui = app.clone();
                                     let _ = app.run_on_main_thread(move || {
-                                        let still_visible = app_for_ui
+                                        let current = app_for_ui
                                             .state::<crate::AppState>()
                                             .hud_bar
-                                            .current_state()
-                                            .visible;
-                                        if still_visible {
+                                            .current_state();
+                                        if current.visible && current.expanded == target_expanded {
                                             Self::apply_window_mode(
                                                 &app_for_ui,
                                                 true,

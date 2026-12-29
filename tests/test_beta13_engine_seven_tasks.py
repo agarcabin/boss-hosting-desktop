@@ -1467,12 +1467,16 @@ class TestTask6WordbookListFiltersTwoStage(unittest.TestCase):
         def sync():
             return loop._ensure_recommend_ready({"active_module":"recommend"}, force_job_sync=True)
         sync()
-        self.assertEqual(sync()["filter_sync"]["reason"], "filter_badge_unchanged")
+        self.assertEqual(sync()["filter_sync"]["reason"], "preserve_user_filters")
         self.assertEqual(apply.call_count, 1)
         for changed in [(1,2,"装配工",3), (1,2,"其他岗位",3), None]:
             stamp.return_value = changed
             sync()
-        self.assertEqual(apply.call_count, 4)
+        self.assertEqual(apply.call_count, 1)
+        loop.boss_job_title = "另一岗位"
+        loop.boss.select_recommend_job.return_value = {"ok": True, "switched": True}
+        sync()
+        self.assertEqual(apply.call_count, 2)
 
     def test_all_failed_ranges_are_explained(self):
         result = hr_job.evaluate_card_list_filters(["47岁", "期望 10-12K"], {
@@ -1601,7 +1605,8 @@ class TestTask7SecondaryDisplayOverlayCloseAndMixedDpiFix(unittest.TestCase):
                 self.fg_escapes += 1
                 return False
 
-            def send_escape_key_to_renderer(self, hwnd):
+            def send_escape_key_to_renderer(self, hwnd, *, ignore_composition=False):
+                self.ignore_composition = ignore_composition
                 self.bg_escapes += 1
                 return True
 
@@ -1643,7 +1648,8 @@ class TestTask7SecondaryDisplayOverlayCloseAndMixedDpiFix(unittest.TestCase):
         closed = adapter.dismiss_resume_overlay_fallback(overlay)
         self.assertTrue(closed, "dismiss_resume_overlay_fallback must succeed on secondary display even after win.rect update")
         self.assertEqual(backend.render_clicks, 1)
-        self.assertEqual(backend.fg_escapes, 1)
+        self.assertEqual(backend.fg_escapes, 0)
+        self.assertTrue(backend.ignore_composition)
         self.assertEqual(backend.bg_escapes, 1)
 
     def test_extract_resume_overlay_negative_y_monitor_and_delayed_iframe_canvas_only(self):

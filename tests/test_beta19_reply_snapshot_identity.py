@@ -21,7 +21,7 @@ from test_item92_chat_metadata import OBSERVED, _bubble, row_item
 
 class ReplySnapshotIdentityTests(unittest.TestCase):
     def test_composite_row_identity_is_preserved_through_every_segment(self):
-        for phase in ("model", "missing_row", "changed_turn", "receipt", "second_segment", "unchanged"):
+        for phase in ("model", "missing_row", "changed_turn", "receipt", "second_segment", "unchanged", "repaint", "receipt_repaint", "receipt_read_error"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
                 self._check_composite_reply(tmp, phase)
 
@@ -60,8 +60,17 @@ class ReplySnapshotIdentityTests(unittest.TestCase):
                 segments.append("Synthetic continuation")
             return {"action": "reply", "text": "Synthetic A reply", "segments": segments}
 
+        repainted = False
         def read_dialog():
-            nonlocal receipt_read
+            nonlocal receipt_read, repainted
+            if submits and not repainted and phase in ("receipt_repaint", "receipt_read_error"):
+                repainted = True
+                if phase == "receipt_read_error":
+                    raise OSError("provider invalidated")
+                return dict(boss.read_current_chat_dialog(), selected_row_id="")
+            if phase == "repaint" and receipt_read and not repainted:
+                repainted = True
+                return dict(boss.read_current_chat_dialog(), selected_row_id="")
             if submits:
                 receipt_read = True
             return boss.read_current_chat_dialog()
@@ -95,6 +104,12 @@ class ReplySnapshotIdentityTests(unittest.TestCase):
         ):
             result = controller.force_reply_current_dialog(preview_only=False)
         self.assertEqual(boss.current["conversation_id"], common)
+        if phase in ("repaint", "receipt_repaint", "receipt_read_error"):
+            self.assertTrue(repainted)
+            self.assertEqual(writes, [row_a, row_a])
+            self.assertEqual(submits, writes)
+            self.assertTrue(result["ok"])
+            return
         expected = [row_a] * {"unchanged": 2, "second_segment": 1, "receipt": 1}.get(phase, 0)
         self.assertEqual(writes, expected)
         self.assertEqual(submits, expected)

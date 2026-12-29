@@ -22,6 +22,7 @@ import json
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any, Callable, Protocol
 
 from adapters import boss_electron as be
@@ -509,7 +510,7 @@ def detect_anomaly_from_snapshot(
         reason = str(snapshot.screenshot_result.get("reason") or "blank_or_flat_frame")
         return build_alert(
             AnomalyCode.CAPTURE_BLACK_FRAME,
-            f"PrintWindow(PW_RENDERFULLCONTENT=2) 帧健康检查未通过（{reason}），已 fail-closed 暂停。",
+            f"简历画面读取失败（{reason}）。请还原 BOSS 窗口并完整移入一个屏幕，待画面稳定后继续。",
             boss_on_secondary_display=secondary,
             source="screenshot",
             matched_signal=reason,
@@ -867,6 +868,8 @@ class AnomalyMonitor:
         self._clock = clock_fn or (lambda: datetime.now(timezone.utc))
 
         self._lock = threading.RLock()
+        self._sample_lock = threading.RLock()
+        self._last_interactive_sample = -float("inf")
         self._rate_lock = threading.RLock()
         self._rate_epoch = 0
         self._active_alert: AnomalyAlert | None = None
@@ -1035,10 +1038,15 @@ class AnomalyMonitor:
         latched = self.active_alert if preflight else None
         need_frame = latched is not None and latched.code == AnomalyCode.CAPTURE_BLACK_FRAME
         need_selectors = latched is not None and latched.code == AnomalyCode.SELECTOR_MISMATCH
-        snapshot = self.collector.collect(
-            check_screenshot=check_screenshot or need_frame,
-            check_selectors=check_selectors or need_selectors,
-        )
+        # The foreground and background checks use the same live adapter.
+        # Never overlap two UIA tree walks, or share a previous sample with a click.
+        with self._sample_lock:
+            snapshot = self.collector.collect(
+                check_screenshot=check_screenshot or need_frame,
+                check_selectors=check_selectors or need_selectors,
+            )
+            if threading.current_thread() is not self._thread:
+                self._last_interactive_sample = time.monotonic()
         with self._lock:
             expect_authenticated = self._seen_workbench or active_at_start or preflight
         check_window_lost = self.window_lost_check_enabled()
@@ -1320,6 +1328,23 @@ class AnomalyMonitor:
             "active_alert": None,
         }
 
+    def _poll_unless_busy(self) -> None:
+        if not self._sample_lock.acquire(blocking=False):
+            return
+        try:
+            # Coalesce only a redundant background poll. A pre-action check
+            # always takes its own fresh sample. Never delay an active alert.
+            if (not self.active_alert and time.monotonic() - self._last_interactive_sample
+                    < min(.75, self.interval_seconds / 2)):
+                return
+        finally:
+            self._sample_lock.release()
+        if isinstance(self.collector, BossElectronSignalCollector):
+            with be.uia_observation(self.collector.boss, signals_only=True):
+                self.inspect_once()
+        else:
+            self.inspect_once()
+
     def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -1327,7 +1352,7 @@ class AnomalyMonitor:
                 # checks routes and native errors before acting. Avoid racing
                 # its live document bindings with a second full-tree traversal.
                 if not (self.foreground_check and self.foreground_check()):
-                    self.inspect_once()
+                    self._poll_unless_busy()
             except Exception:
                 # Never crash background watchdog thread on transient Win32/UIA glitches
                 pass

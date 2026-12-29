@@ -37,7 +37,8 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
       defaults.map((it) => it.id),
       [...ORDERED_SELF_CHECK_STEP_IDS],
     );
-    assert.equal(defaults.length, 10);
+    assert.equal(defaults.length, 11);
+    assert.equal(defaults[10].id, 'monthly_data');
     assert.equal(defaults[0].id, 'bootstrap_self_check');
     assert.equal(defaults[8].id, 'cloud_jobs');
     assert.equal(defaults[9].id, 'boss_published_jobs');
@@ -66,7 +67,7 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
     assert.equal(deriveVisualSelfCheckItems(q)[0].status, 'passed');
     assert.equal(deriveVisualSelfCheckItems(q)[1].status, 'running');
 
-    for (let step = 1; step < 9; step += 1) {
+    for (let step = 1; step < defaults.length - 1; step += 1) {
       t += SELF_CHECK_STEP_ANIMATION_MS;
       q = advanceVisualQueue(q, allPassedBackend, t, SELF_CHECK_STEP_ANIMATION_MS);
       assert.equal(q.cursor, step + 1);
@@ -393,9 +394,19 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
         }),
       );
       assert.doesNotMatch(replySettingsHtml, /data-testid="followup-reply-card"/);
+      const { JobsTab: CloudJobs } = await vite.ssrLoadModule('/src/components/JobsTab.tsx');
+      const pausedHtml = renderToStaticMarkup(createElement(CloudJobs, {
+        platformStatus: { authenticated: true, offline_mode: false },
+        jobs: [], selectedJobId: '', onNotify: () => {},
+        selectorCatalog: { items: [{ company_id: 11, company_name: '测试企业',
+          jobs: [{ job_id: 22, title: '待恢复岗位', status: 'paused', rag_sync: { rag_ready: false } }] }] },
+      }));
+      assert.match(pausedHtml, /待恢复岗位<\/span>.*cloud-pill--warn">临时停招/s);
+      assert.doesNotMatch(pausedHtml, /sselect__value">待恢复岗位/);
+
       const { FollowupPanel } = await vite.ssrLoadModule('/src/components/FollowupPanel.tsx');
       const followupHtml = renderToStaticMarkup(createElement(FollowupPanel, {
-        hostingRunning: false, isGuestOnline: false, onNotify: () => {},
+        isGuestOnline: false, onNotify: () => {},
       }));
       assert.match(followupHtml, /在招呼前进行一轮跟进.*在招呼结束后进行一轮跟进/s);
       assert.match(followupHtml, /data-testid="followup-reply-card"/);
@@ -407,9 +418,7 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
       assert.match(followupHtml, /对方已读未回/);
       assert.match(followupHtml, /我方未回/);
       assert.match(followupHtml, /在招呼结束后进行一轮跟进/);
-      assert.match(followupHtml, /启动跟进回复/);
-      assert.match(followupHtml, /自动跳过【送达】未读对话/);
-      assert.match(followupHtml, /自动向下翻页扫描/);
+      assert.doesNotMatch(followupHtml, /启动跟进回复|自动跳过【送达】|自动向下翻页扫描|card-body-toolbar/);
       assert.doesNotMatch(followupHtml, /仅只读补抓手机聊天记录/);
 
       const panelMod = (await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx')) as {

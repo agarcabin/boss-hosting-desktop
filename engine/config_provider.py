@@ -99,7 +99,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "boss_window_lost_check_enabled": True,
     "exit_with_boss": True,
     "keep_awake": True,
+    "prevent_lock": False,
+    "background_hosting": False,
     "secondary_hosting": False,
+    "smart_background": True,
     "auto_start_tray": False,
     "check_beta_updates": False,
     "reply_style": "自然亲切",
@@ -440,6 +443,8 @@ class LocalDesktopConfigProvider(ConfigProvider):
         if self.settings_file.is_file():
             data = json.loads(self.settings_file.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
+                if data.get("secondary_hosting") and "background_hosting" not in data:
+                    data.update(background_hosting=True, secondary_hosting=False, smart_background=True)
                 has_explicit_beta_pref = "check_beta_updates" in data
                 for key, value in data.items():
                     if key not in SENSITIVE_KEYS:
@@ -502,7 +507,10 @@ class LocalDesktopConfigProvider(ConfigProvider):
                 "boss_window_lost_check_enabled",
                 "exit_with_boss",
                 "keep_awake",
+                "prevent_lock",
+                "background_hosting",
                 "secondary_hosting",
+                "smart_background",
                 "followup_reply_peer_read_unreplied",
                 "followup_reply_we_unreplied",
                 "followup_before_greeting",

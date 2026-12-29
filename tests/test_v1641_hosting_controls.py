@@ -108,6 +108,7 @@ class CaptureRecoveryTests(unittest.TestCase):
         current = overlay(1)
         boss = _mock_capture_boss(current)
         loop = _capture_loop(boss)
+        loop._emit_log = Mock()  # Isolated loop has no clock or log sink.
         loop._stop_event = threading.Event()
         loop._before_capture = Mock(side_effect=[False, True])
         boss.capture_region_frame.side_effect = [

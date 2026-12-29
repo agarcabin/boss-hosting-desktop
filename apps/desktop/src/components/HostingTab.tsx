@@ -10,6 +10,8 @@ import {
   BarChart3,
   Bell,
   BellOff,
+  BriefcaseBusiness,
+  ChevronDown,
   CheckCircle2,
   ChevronRight,
   ClipboardCheck,
@@ -102,7 +104,7 @@ const DASHBOARD_SCOPES: ReadonlyArray<{ key: DashboardScope; label: string }> = 
 // check marker here so switching tabs and remounting HostingTab cannot trigger another check.
 let startupSelfCheckStarted = false;
 
-// Per-job mappings select the actions. A time range only sets the hours.
+// Empty job_keys means all jobs. The mapping still controls each job’s actions.
 function scheduledSlot(slot: HostingScheduleSlot): HostingScheduleSlot {
   return { ...slot, enabled: true, greet_enabled: true, reply_enabled: true };
 }
@@ -125,7 +127,7 @@ export interface HostingTabProps {
   hudVisible?: boolean;
   takeoverCount?: number;
   onClearManualReminders?: (scope: ClearManualReminderScope) => Promise<void>;
-  onToggleHudBar?: (visible: boolean) => Promise<void>;
+  onToggleHudBar?: (visible: boolean, hosting?: boolean) => Promise<void>;
   onOpenGreetingRecords?: () => void;
   onOpenReplyRecords?: () => void;
   onPublishedJobsChange: (
@@ -397,15 +399,15 @@ export function HostingTab({
     }
   }, [runStatus.phase]);
 
-  // Only toggle on session boundaries. A manual hide lasts across pause, resume and screen changes.
-  const hostingSession = busyAction === 'start' || isActiveRun || runStatus.phase === 'stopping'
-    || Boolean(scheduleStatus?.armed);
+  const hostingSession = busyAction === 'start' || busyAction === 'force_start' || isActiveRun
+    || runStatus.phase === 'stopping' || Boolean(scheduleStatus?.armed)
+    || (runStatus.phase === 'error' && !!(runStatus.active_alert || runStatus.run_id));
   const hudSession = useRef(false);
   useEffect(() => {
-    if (hudSession.current === hostingSession) return;
+    if (hudSession.current === hostingSession && !(hostingSession && !hudVisible)) return;
     hudSession.current = hostingSession;
-    void onToggleHudBar?.(hostingSession);
-  }, [hostingSession, onToggleHudBar]);
+    void onToggleHudBar?.(hostingSession, hostingSession);
+  }, [hostingSession, hudVisible, onToggleHudBar]);
 
   const bossNavigationDisabled = isRunning || busyAction !== null;
   const bossNavigationHint = '托管运行中，请先暂停后再执行自检或刷新本地岗位';
@@ -428,24 +430,34 @@ export function HostingTab({
     }
   }, [runStatus.pending_receipts]);
 
+  const [preventLock, setPreventLock] = useState(false);
   const [keepAwake, setKeepAwake] = useState<boolean | null>(null);
-  const [secondaryHosting, setSecondaryHosting] = useState(false);
+  const [smartBackground, setSmartBackground] = useState(true);
+  const [autoBackground, setAutoBackground] = useState(false);
+  const appliedBackground = useRef(false);
   const [savingPower, setSavingPower] = useState(false);
   useEffect(() => {
     let live = true;
     void ipc.configGet().then(cfg => {
       if (!live) return;
       setKeepAwake(cfg.behavior.keep_awake ?? true);
-      setSecondaryHosting(cfg.behavior.secondary_hosting ?? false);
+      setPreventLock(cfg.behavior.prevent_lock ?? false);
+      setAutoBackground(cfg.behavior.background_hosting ?? false);
+      setSmartBackground(cfg.behavior.smart_background ?? true);
     }).catch(() => { if (live) onNotify('无法读取托管选项', 'error'); });
     return () => { live = false; };
   }, [onNotify]);
-  const saveOption = async (key: 'keep_awake' | 'secondary_hosting', checked: boolean) => {
+  const saveOption = async (key: 'keep_awake' | 'prevent_lock' | 'smart_background' | 'background_hosting', checked: boolean) => {
     setSavingPower(true);
     try {
       const cfg = await ipc.configSave({ behavior: { [key]: checked } });
       if (key === 'keep_awake') setKeepAwake(cfg.behavior.keep_awake ?? checked);
-      else setSecondaryHosting(cfg.behavior.secondary_hosting ?? checked);
+      else if (key === 'prevent_lock') setPreventLock(cfg.behavior.prevent_lock ?? checked);
+      else if (key === 'smart_background') setSmartBackground(cfg.behavior.smart_background ?? checked);
+      else {
+        setAutoBackground(cfg.behavior.background_hosting ?? checked);
+        if (checked) setSmartBackground(true);
+      }
     } catch { onNotify('托管选项未保存', 'error'); }
     finally { setSavingPower(false); }
   };
@@ -792,6 +804,23 @@ export function HostingTab({
   const isOnSecondaryDisplay = Boolean(
     runStatus.on_secondary_display ?? (runStatus.display_target === 'secondary'),
   );
+  const restoreTaskbar = !isOnSecondaryDisplay && runStatus.background_hidden === true;
+  const backgroundOnPrimary = smartBackground || autoBackground;
+  useEffect(() => {
+    if (!hostingSession) { appliedBackground.current = false; return; }
+    if (!autoBackground || appliedBackground.current || !hudVisible || !isRunning || stopping ||
+        busyAction === 'stop' || runStatus.active_alert) return;
+    // Hide only after startup is confirmed and the recovery control is visible.
+    // A later manual return to the foreground lasts for the rest of this session.
+    appliedBackground.current = true;
+    if (isOnSecondaryDisplay || restoreTaskbar) return;
+    const revision = stopRevision.current;
+    void ipc.runSwitchDisplay('background').then(result => {
+      if (revision !== stopRevision.current) return;
+      if (result.ok === false) onNotify(result.message || '后台启动失败，保留前台运行', 'warn');
+    }).catch(() => onNotify('后台启动失败，保留前台运行', 'warn'));
+  }, [autoBackground, hostingSession, hudVisible, isRunning, isOnSecondaryDisplay, restoreTaskbar,
+    stopping, busyAction, runStatus.active_alert, onNotify]);
   const showVirtualDisplayInstall =
     !isOnSecondaryDisplay && secondaryDisplayAvailable === false && !selfCheck?.vdd_driver_installed;
 
@@ -889,6 +918,10 @@ export function HostingTab({
         return;
       }
       setSelfCheck(result);
+      // A transient catalog failure during login must not strand saved mappings.
+      if (isPlatformOnline && !isGuestOnline && !selectorCatalog) {
+        void onRefreshSelectorCatalog().catch(() => undefined);
+      }
       const bossClientMissing = result.items.some(
         (item) => item.key === 'boss_proc' && item.status === 'fail',
       );
@@ -1143,7 +1176,7 @@ export function HostingTab({
         }
         onPublishedJobsChange(jobs, meta);
         if ((accountLabel && meta.account_label && accountLabel !== meta.account_label) ||
-            configs.some(item => !item.boss_job_key?.startsWith('manual:') &&
+            configs.some(item => (item.auto_greet || item.auto_reply) && !item.boss_job_key?.startsWith('manual:') &&
               !jobs.some(job => job.key && job.key === item.boss_job_key))) {
           onNotify('今天的账号或岗位有变化，请核对映射后再启动', 'warn');
           return;
@@ -1489,9 +1522,9 @@ export function HostingTab({
     const revision = stopRevision.current;
     setBusyAction('display');
     try {
-      const desiredTarget: 'primary' | 'secondary' = isOnSecondaryDisplay
-        ? 'primary'
-        : 'secondary';
+      const desiredTarget = isOnSecondaryDisplay ? 'primary'
+        : restoreTaskbar ? 'primary'
+        : backgroundOnPrimary ? 'background' : 'secondary';
       const rawNext = await ipc.runSwitchDisplay(desiredTarget);
       if (revision !== stopRevision.current) return;
       const normalized = normalizeRunStatus(
@@ -1504,7 +1537,7 @@ export function HostingTab({
           setSelfCheck({ ...selfCheck, secondary_display_available: false });
         }
         onNotify(
-          rawNext.message || '切换副屏暂未完成，请确认外接副屏已连接或虚拟副屏已安装',
+          rawNext.message || '后台运行切换暂未完成，请确认外接副屏已连接或虚拟副屏已安装',
           'warn',
         );
       } else {
@@ -1882,6 +1915,11 @@ export function HostingTab({
     void persistSchedule(checked, nextSlots);
   };
 
+  const scheduleJobs = publishedJobs.filter(j => !j.status || j.status === 'active').map(j => ({
+    key: j.boss_job_id ? 'id:' + j.boss_job_id : j.boss_job_key || j.key,
+    title: j.boss_published_title || j.title,
+  })).filter(j => j.key);
+
   const handleAddScheduleSlot = () => {
     const nextSlots = [...scheduleSlots, createDefaultScheduleSlot(scheduleSlots)];
     setScheduleSlots(nextSlots);
@@ -1976,7 +2014,8 @@ export function HostingTab({
   const dashboardJob = runStatus.active_job_title || activeMapping?.boss_published_title || '待选定';
 
   const optionSummary = [
-    keepAwake && '禁止息屏', secondaryHosting && '副屏',
+    keepAwake && preventLock ? '防息屏和锁屏' : keepAwake ? '禁止息屏' : preventLock && '禁止锁屏',
+    autoBackground ? '后台托管' : smartBackground && '智能后台',
     reminderAccount && (reminder?.enabled || reminder?.schedule_enabled || reminder?.anomaly_enabled) && '小八提醒',
   ].filter(Boolean).join(' · ');
   const schedulePanelNode = (
@@ -2061,6 +2100,29 @@ export function HostingTab({
                   <Trash2 size={12} />
                 </button>
               </div>
+              {!isOfflineMode && <details className="schedule-job-scope">
+                <summary>
+                  <BriefcaseBusiness size={14} aria-hidden="true" />
+                  <span>{slot.job_keys?.length ? '指定岗位（' + slot.job_keys.length + '）' : '全部岗位'}</span>
+                  <ChevronDown className="scope-arrow" size={14} aria-hidden="true" />
+                </summary>
+                <div className="scope-choices">
+                <label><input type="checkbox" checked={!slot.job_keys?.length} disabled={scheduleLocked}
+                  onChange={() => handleUpdateScheduleSlot(slot.id, { job_keys: [] })} />全部岗位</label>
+                {Array.from(new Set([...scheduleJobs.map(j => j.key), ...(slot.job_keys || [])])).map(key => {
+                  const keys = slot.job_keys || [];
+                  const checked = keys.includes(key);
+                  return <label key={key}><input type="checkbox" checked={checked} disabled={scheduleLocked}
+                    onChange={() => handleUpdateScheduleSlot(slot.id, { job_keys: checked
+                      ? keys.filter(k => k !== key) : [...keys, key] })} />
+                    {scheduleJobs.find(j => j.key === key)?.title || '岗位已失效，请取消勾选'}</label>;
+                })}
+                </div>
+                <small>仅限自动招呼。未指定时使用全部已开启招呼的岗位。</small>
+              </details>}
+              {!isOfflineMode && !!slot.job_keys?.length && <div className="scope-preview">
+                {slot.job_keys.map(key => scheduleJobs.find(j => j.key === key)?.title || '岗位已失效').join('、')}
+              </div>}
             </div>
           ))}
         </div>
@@ -2266,7 +2328,7 @@ export function HostingTab({
           tourStep={tourStep}
           contactReminder={(
             <>
-            <FollowupPanel isGuestOnline={isGuestOnline} hostingRunning={isRunning || busyAction === 'start'} onNotify={onNotify} />
+            <FollowupPanel isGuestOnline={isGuestOnline} onNotify={onNotify} />
             <CollapsibleCard title="托管选项" className="hosting-options" defaultOpen={false}
               headerStatus={<span className="config-meta">{reminderError ? '提醒待检查' : optionSummary || '未开启'}</span>}
               icon={<Monitor size={15} className="text-brand" />}>
@@ -2278,11 +2340,23 @@ export function HostingTab({
                       onChange={event => void saveOption('keep_awake', event.currentTarget.checked)} />
                     托管时禁止息屏
                   </label>
-                  <label title="下次手动或定时启动托管时，自动将 BOSS 切到副屏">
-                    <input type="checkbox" checked={secondaryHosting}
+                  <label title="仅在执行托管时防止空闲自动锁屏，可能同时保持亮屏。手动锁屏和系统强制策略仍有效。">
+                    <input type="checkbox" checked={preventLock}
                       disabled={keepAwake === null || savingPower}
-                      onChange={event => void saveOption('secondary_hosting', event.currentTarget.checked)} />
-                    副屏托管
+                      onChange={event => void saveOption('prevent_lock', event.currentTarget.checked)} />
+                    托管时禁止锁屏
+                  </label>
+                  <label title="主屏优先。完全遮挡且画面持续挂起时，尝试切换到可用副屏。">
+                    <input type="checkbox" checked={smartBackground || autoBackground}
+                      disabled={autoBackground || isRunning || keepAwake === null || savingPower}
+                      onChange={event => void saveOption('smart_background', event.currentTarget.checked)} />
+                    智能后台
+                  </label>
+                  <label title="开始招呼或回复时自动隐藏 BOSS 窗口和任务栏图标">
+                    <input type="checkbox" checked={autoBackground}
+                      disabled={hostingSession || keepAwake === null || savingPower}
+                      onChange={event => void saveOption('background_hosting', event.currentTarget.checked)} />
+                    启动后台托管
                   </label>
                 </div>
                 {reminderAccount && <>
@@ -2292,13 +2366,11 @@ export function HostingTab({
                         !reminder ? '连接待检查' : reminder.bound ? '暂不可用' : '未绑定'}
                     </span>
                   </h4>
-                  <label className="schedule-notice">
+                  <label>
                     <input type="checkbox" checked={reminder?.schedule_enabled ?? false}
-                      aria-describedby="schedule-notice-hint" disabled={reminderBusy || !reminder}
+                      disabled={reminderBusy || !reminder}
                       onChange={event => void checkReminder(event.currentTarget.checked, 'schedule')} />
-                    <span>定时招呼进度与结束提醒
-                      <small id="schedule-notice-hint">运行满 5 分钟并算出剩余时长后提醒一次。未满 5 分钟手动结束不通知，异常提醒照常。</small>
-                    </span>
+                    <span>定时招呼进度与结束提醒</span>
                   </label>
                 </>}
                 {reminderAccount && <label>
@@ -2341,6 +2413,21 @@ export function HostingTab({
           startRef={startMapping}
           onStartHosting={handleStartHostingWithConfigs}
           onSaveJobOrder={handleSaveJobOrder}
+          deletionLocked={hostingSession || busyAction !== null}
+          onDeleteCard={async job => {
+            const key = job.boss_job_key || job.key;
+            const result = await ipc.platformJobConfigsSave({
+              items: [], boss_account_label: publishedJobsMeta?.account_label || '', delete_card_key: key,
+            });
+            if (!result.ok) throw new Error('岗位卡片删除失败');
+            setJobConfigs(result.items);
+            const remaining = publishedJobs.filter(item => (item.boss_job_key || item.key) !== key);
+            if (remaining.length !== publishedJobs.length) {
+              onPublishedJobsChange(remaining, publishedJobsMeta && {
+                ...publishedJobsMeta, total_count: remaining.length, active_count: remaining.length,
+              });
+            }
+          }}
           onNotify={onNotify}
         />
       )}
@@ -2700,8 +2787,10 @@ export function HostingTab({
               onClick={() => void handleSwitchDisplay()}
               title={
                 isOnSecondaryDisplay
-                  ? '将 BOSS 窗口召回主屏并收起悬浮看板'
-                  : '优先切到外接副屏，需要时自动开启虚拟副屏'
+                  ? '将 BOSS 窗口召回主屏'
+                  : restoreTaskbar ? '显示 BOSS 窗口和任务栏图标'
+                  : backgroundOnPrimary ? '隐藏 BOSS 窗口和任务栏图标，保留悬浮看板'
+                  : '移至副屏后台运行并隐藏 BOSS 任务栏图标，必要时创建虚拟屏'
               }
             >
               <Monitor size={13} />
@@ -2709,7 +2798,7 @@ export function HostingTab({
                 ? '切换中...'
                 : isOnSecondaryDisplay
                   ? '召回主屏'
-                  : '副屏运行'}
+                  : restoreTaskbar ? '前台运行' : '后台运行'}
             </button>
 
             <button
@@ -2738,11 +2827,11 @@ export function HostingTab({
               type="button"
               className={`btn btn-sm full-width hud-toggle-btn ${hudVisible ? 'btn-primary' : 'btn-secondary'}`}
               disabled={busyAction !== null}
-              aria-label={hudVisible ? '关闭悬浮看板' : '打开悬浮看板'}
-              onClick={() => void onToggleHudBar(!hudVisible)}
+              aria-label={hostingSession ? '展开悬浮看板' : hudVisible ? '关闭悬浮看板' : '打开悬浮看板'}
+              onClick={() => void onToggleHudBar(hostingSession || !hudVisible)}
             >
               <PanelTop size={13} />
-              {hudVisible ? '收起悬浮' : '悬浮看板'}
+              {hostingSession ? '展开悬浮' : hudVisible ? '收起悬浮' : '悬浮看板'}
             </button>
           )}
 

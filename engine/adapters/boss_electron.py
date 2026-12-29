@@ -1826,6 +1826,7 @@ class _RawViewRead:
         self.roots: dict[int, tuple[Any, Any]] = {}
         self.children: dict[int, list[Any] | None] = {}
         self.pending_docs: dict[tuple[int, ...], Any] = {}
+        self.properties: dict[tuple[int, str], Any] = {}
 
     def track_documents(self, documents):
         # The shell may already include the client and its recommendation
@@ -1869,21 +1870,106 @@ class _RawViewRead:
         return children
 
 
+# Only fixed action codes go into the trace. Never retain UI text, titles or resume data.
+_resume_close_steps: ContextVar[list[str] | None] = ContextVar("resume_close_steps", default=None)
+
+
+def _close_step(step: str) -> None:
+    steps = _resume_close_steps.get()
+    if steps is not None:
+        steps.append(step)
+
+
+def resume_close_mode(boss, hwnd: int) -> str:
+    """Re-evaluate at each dispatch, including after detect_state or a monitor change."""
+    win = getattr(boss, "bound_window", None)
+    if not hwnd or getattr(win, "hwnd", None) != hwnd:
+        return "unbound"
+    if getattr(win, "is_on_primary_monitor", None) is False:
+        return "secondary"
+    backend = getattr(boss, "backend", None)
+    if callable(getattr(backend, "noactivate_window_scope", None)):
+        import focus_guard
+        with contextlib.suppress(Exception):
+            foreground = focus_guard.foreground_window()
+            if foreground and foreground != hwnd:
+                return "background"
+    return "foreground"
+
+
+@dataclass
+class ResumeCloseTrace:
+    steps: list[str] = field(default_factory=list)
+    closed: bool = False
+
+
+@contextlib.contextmanager
+def resume_close_diagnostics(boss, source, log):
+    """Keep nested attempts and concurrent greeting / reply traces independent."""
+    trace = ResumeCloseTrace()
+    token = _resume_close_steps.set(trace.steps)
+    started = time.perf_counter()
+    win = getattr(boss, "bound_window", None)
+    hwnd = getattr(win, "hwnd", None)
+    initial = (hwnd, getattr(win, "rect", None))
+    mode = "unknown"
+    try:
+        mode = resume_close_mode(boss, hwnd)
+        yield trace
+    except Exception as exc:
+        trace.steps.append("error=" + type(exc).__name__)
+        raise
+    finally:
+        _resume_close_steps.reset(token)
+        if log and not trace.closed:
+            # Logging must never mask a stop, pause or original exception.
+            with contextlib.suppress(Exception):
+                win = getattr(boss, "bound_window", None)
+                changed = initial != (getattr(win, "hwnd", None), getattr(win, "rect", None))
+                elapsed = round((time.perf_counter() - started) * 1000)
+                log("warning", f"简历浮层关闭未确认 source={source} mode={mode} "
+                    f"window_changed={changed} elapsed_ms={elapsed} steps={','.join(trace.steps)}")
+
+
+def resume_close_action(boss, hwnd, action, name, *args, **kwargs):
+    """Scoped to verified BOSS renderer messages. Never bypass a desktop input guard."""
+    mode = resume_close_mode(boss, hwnd)
+    if mode == "unbound":
+        _close_step(name + ":unbound")
+        return False
+    if mode in ("secondary", "background"):
+        kwargs["ignore_composition"] = True
+    try:
+        ok = bool(action(hwnd, *args, **kwargs))
+    except Exception as exc:
+        _close_step(f"{name}:{mode}:{type(exc).__name__}")
+        raise
+    _close_step(f"{name}:{mode}:" + ("queued" if ok else "failed"))
+    return ok
+
+
 _uia_read_tree: ContextVar[_RawViewRead | None] = ContextVar("uia_read_tree", default=None)
 
 
 @contextlib.contextmanager
-def uia_observation(boss, *, reuse_current=False):
+def uia_observation(boss, *, reuse_current=False, signals_only=False):
     """Share document reads for the duration of one synchronous observation."""
     snapshot = getattr(getattr(boss, "backend", None), "snapshot_raw_tree", None)
     if not callable(snapshot):
         yield None
         return
     current = _uia_read_tree.get()
-    if reuse_current and current is not None and current.snapshot == snapshot:
+    if reuse_current and current is not None and getattr(current, "full_snapshot", current.snapshot) == snapshot:
         yield current
         return
     read = _RawViewRead(snapshot)
+    if signals_only:
+        # The full card reader still needs geometry, value and selection.
+        backend = boss.backend
+        compact = getattr(type(backend), "snapshot_signal_tree", None)
+        if callable(compact):
+            read.snapshot = backend.snapshot_signal_tree
+            read.full_snapshot = snapshot
     token = _uia_read_tree.set(read)
     try:
         yield read
@@ -1895,8 +1981,14 @@ def _element_prop(element: Any, attr: str, default: Any = None) -> Any:
     try:
         tree = _uia_read_tree.get()
         if tree is not None and id(element) in tree.children and attr in _UIA_READ_PROPERTIES:
-            attr = "Cached" + attr[7:]
-        val = getattr(element, attr)
+            # Called by several independent safety readers. References are held by
+            # the observation, so object ids cannot be recycled during this read.
+            key = (id(element), attr)
+            if key not in tree.properties:
+                tree.properties[key] = getattr(element, "Cached" + attr[7:])
+            val = tree.properties[key]
+        else:
+            val = getattr(element, attr)
         return default if val is None else val
     except Exception:
         return default
@@ -2131,7 +2223,7 @@ def find_element_by_automation_id_prefix(
     return None
 
 
-def _find_resume_dialog(recommend_doc_element, walker):
+def _find_resume_dialog(recommend_doc_element, walker, *, batch_children=None):
     """Locate the visible modal without entering its document or sidebar."""
     # Continue the shallow search instead of starting another walk from
     # the root on every closed / not-yet-open dialog poll. Chromium sometimes
@@ -2139,21 +2231,33 @@ def _find_resume_dialog(recommend_doc_element, walker):
     if not _is_live_element(recommend_doc_element):
         return None
     dialog = None
-    pending = deque([(recommend_doc_element, 0)])
+    # A fresh per-parent cache avoids a remote walk through every sibling.
+    # Never cache the list subtree, and never keep results across observations.
+    pending = deque([(recommend_doc_element, 0, None)])
     for _ in range(400):
         if not pending:
             break
-        node, depth = pending.popleft()
-        aid = _element_automation_id(node)
+        node, depth, props = pending.popleft()
+        aid = props[0] if props else _element_automation_id(node)
         if aid in ("recommend-list", "headerWrap"):
             continue
         if (aid.startswith(RESUME_DIALOG_AUTOMATION_ID_PREFIX)
                 and _element_control_type(node) == CT_GROUP and not _element_is_offscreen(node)):
+            if props and _element_automation_id(node) != aid:
+                return _find_resume_dialog(recommend_doc_element, walker)
             dialog = node
             break
-        if depth >= 4 and _element_is_offscreen(node):
+        if depth >= 4 and (props[1] if props else _element_is_offscreen(node)):
             continue
-        pending.extend((child, depth + 1) for child in iter_raw_children(node, walker, prefer_tail=depth < 4))
+        if batch_children is not None:
+            try:
+                batch = batch_children(node)
+                pending.extend((child, depth + 1, info) for child, info in batch)
+                continue
+            except Exception:
+                # A provider may reject a cache request during remount.
+                return _find_resume_dialog(recommend_doc_element, walker)
+        pending.extend((child, depth + 1, None) for child in iter_raw_children(node, walker, prefer_tail=depth < 4))
     if not _is_live_element(dialog):
         return None
 
@@ -2379,7 +2483,14 @@ def _parse_resume_dialog(dialog, *, walker, resume_doc_element, resume_doc_url, 
                 box = _element_bounds(node)
                 if (
                     depth < 3
-                    and box["width"] >= dw * 0.90
+                    and (
+                        box["width"] >= dw * 0.90
+                        or (box["width"] >= dw * 0.70
+                            and box["height"] >= dh * 0.98
+                            and abs(box["y"] - dy) <= 5
+                            and abs(2 * box["x"] + box["width"] - (2 * dx + dw)) <= 10
+                            and not _element_name(node).strip())
+                    )
                     and box["height"] >= dh * 0.90
                     and id(node) not in visited_shells
                 ):
@@ -2673,6 +2784,15 @@ def _parse_resume_dialog(dialog, *, walker, resume_doc_element, resume_doc_url, 
     )
 
 
+def _is_promo_card(group, texts):
+    # Match the promotion heading, never a candidate's standalone “热搜” tag.
+    labels = ("热搜牛人推荐", "热搜牛人相关推荐", "热搜牛人", "广告", "推广广告")
+    tokens = ["".join(text.split()) for text in (_element_name(group), *texts) if text]
+    return any(t in labels or t.startswith(("热搜牛人推荐", "热搜牛人相关推荐")) for t in tokens) or (
+        "热搜牛人推荐" in "".join(tokens[:4])
+    )
+
+
 def extract_recommend_cards(
     recommend_doc_element: Any,
     *,
@@ -2723,7 +2843,8 @@ def extract_recommend_cards(
             texts: list[str] = []
             candidate_names: set[str] = set()
             already_viewed = "has-viewed" in _element_class_name(group).split()
-            for desc in iter_raw_descendants(group, walker=walker, max_nodes=300):
+            descendants = iter_raw_descendants(group, walker=walker, max_nodes=300)
+            for desc in descendants:
                 ct = _element_control_type(desc)
                 if not _element_is_offscreen(desc):
                     classes = set(_element_class_name(desc).split())
@@ -2752,8 +2873,10 @@ def extract_recommend_cards(
                     txt = _element_name(desc).strip()
                     if txt:
                         texts.append(txt)
+            if _is_promo_card(group, texts) or (row is not group and _is_promo_card(row, ())):
+                continue
             if has_image and action_btn is not None:
-                card_nodes = iter_raw_descendants(group, walker=walker, max_nodes=40)
+                card_nodes = descendants[:40]
                 geek_ids = _extract_geek_ids(raw for raw, _ in _chat_native_id_sources(group, card_nodes))
                 # The greeting loop re-resolves and validates the selected body
                 # before dispatch. Avoid live pattern calls on every other card.
@@ -4337,6 +4460,43 @@ def _extract_boss_account_id(docs: list[Any], walker: Any, finder=None) -> str:
     return next(iter(ids)) if len(ids) == 1 else ""
 
 
+def _process_birth(pid: int) -> int:
+    """Windows process creation timestamp prevents session reuse after PID recycling."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return 0
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return 0
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _daily_workbench_scope(window, docs, surface):
+    # Never use an account label, window title or PID alone. A new renderer,
+    # sign-in document or app process invalidates the fallback across restarts.
+    visible = [d for d in docs if not d.is_offscreen]
+    shells = [d for d in visible if d.url.startswith("file:") and WORKBENCH_SHELL_RE.search(d.url)]
+    hosts = [d for d in visible if BOSS_CLIENT_HOST_URL_RE.match(d.url) or BOSS_CHAT_URL_RE.match(d.url)
+             or BOSS_RECOMMEND_HOST_URL_RE.match(d.url)]
+    if len(shells) != 1 or len(hosts) != 1 or not window.pid or not window.hwnd:
+        return ""
+    if any(not d.runtime_id for d in (shells[0], hosts[0])):
+        return ""
+    born = _process_birth(window.pid)
+    if not born:
+        return ""
+    parts = (window.pid, born, window.hwnd, shells[0].runtime_id, hosts[0].runtime_id, surface)
+    return "workbench:" + hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
 def _performance_account(adapter, docs, walker):
     """Observe id and display name from the same signed-in controls in one pass."""
     finder = getattr(adapter.backend, "find_account_controls", None)
@@ -5628,6 +5788,7 @@ class Win32BossBackend:
         import focus_guard
 
         if not ignore_composition and focus_guard.composition_visible():
+            _close_step("click:ime")
             return False
         self._enable_dpi()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -5691,6 +5852,7 @@ class Win32BossBackend:
         import focus_guard
 
         if not ignore_composition and focus_guard.composition_visible():
+            _close_step("click:ime")
             return False
         self._enable_dpi()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -5754,7 +5916,9 @@ class Win32BossBackend:
         finally:
             for h, old_ex in reversed(saved):
                 with contextlib.suppress(Exception):
-                    api.SetWindowLongW(h, gwl_exstyle, old_ex)
+                    # The background worker may have changed other bits mid-click.
+                    current = int(api.GetWindowLongW(h, gwl_exstyle) or 0)
+                    api.SetWindowLongW(h, gwl_exstyle, current & ~ws_ex_noactivate)
 
     def click_chat_point_direct(
         self, hwnd: int, element: Any, point: tuple[int, int] | None = None,
@@ -6368,6 +6532,63 @@ class Win32BossBackend:
                     handles.append(ch)
         return handles
 
+    def restore_background(self, win):
+        """Only restore a positively identified minimized BOSS window, never its tray."""
+        if os.name != "nt" or not win.is_visible or not win.is_iconic:
+            return False
+        api = ctypes.WinDLL("user32", use_last_error=True)
+        pid = wintypes.DWORD()
+        h = wintypes.HWND(win.hwnd)
+        api.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if (pid.value != win.pid or not api.IsWindowVisible(h) or not api.IsIconic(h)
+                or not api.IsWindowEnabled(h) or api.IsHungAppWindow(h)):
+            return False
+        foreground = api.GetForegroundWindow()
+        if not foreground or foreground == win.hwnd:
+            return False
+        with self.noactivate_window_scope(win.hwnd):
+            api.ShowWindow(h, 4)  # SW_SHOWNOACTIVATE
+            if not api.SetWindowPos(h, wintypes.HWND(1), 0, 0, 0, 0, 0x13):
+                return False
+            # Electron can request activation asynchronously during the restore animation.
+            # Keep WS_EX_NOACTIVATE through that interval, before touching accessibility.
+            time.sleep(.65)
+        return bool(api.GetForegroundWindow() != win.hwnd and api.IsWindowVisible(h) and not api.IsIconic(h))
+
+    def move_behind_to_secondary(self, win, monitor):
+        """Use only non-activating placement. Never force focus or maximize the foreground."""
+        if os.name != "nt" or not monitor or monitor.get("is_primary", True):
+            return False
+        left, top, right, bottom = monitor["work_rect"]
+        if right-left < MIN_MAIN_WINDOW_WIDTH or bottom-top < MIN_MAIN_WINDOW_HEIGHT:
+            return False
+        api = ctypes.WinDLL("user32", use_last_error=True)
+        h = wintypes.HWND(win.hwnd)
+        pid = wintypes.DWORD()
+        api.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if (pid.value != win.pid or not api.IsWindowVisible(h) or api.IsIconic(h)
+                or not api.IsWindowEnabled(h) or api.IsHungAppWindow(h) or api.GetForegroundWindow() == win.hwnd):
+            return False
+        with self.noactivate_window_scope(win.hwnd):
+            if not api.SetWindowPos(h, None, left, top, right-left, bottom-top, 0x214):
+                return False
+        return True
+
+
+    def renderer_parked(self, hwnd: int) -> bool:
+        """A fully occluded Chromium window can retain a stale accessible tree."""
+        if os.name != "nt" or not hwnd:
+            return False
+        api = ctypes.WinDLL("user32", use_last_error=True)
+        api.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        api.GetAncestor.restype = wintypes.HWND
+        if api.IsIconic(hwnd) or not api.IsWindowVisible(hwnd):
+            return False  # Minimize / window loss has its own pause protocol.
+        children = self.list_render_child_hwnds(hwnd)
+        return bool(children) and all(
+            not api.IsWindowVisible(child) and api.GetAncestor(child, 2) != hwnd for child in children
+        )
+
     def find_documents_for_hwnd(self, hwnd: int) -> list[DocumentInfo]:
         if os.name != "nt":
             return []
@@ -6389,7 +6610,8 @@ class Win32BossBackend:
         try:
             request = uia.CreateCacheRequest()
             request.TreeFilter = uia.RawViewCondition
-            request.AddProperty(30003)
+            for prop in (30003, 30005, 30011, 30012, 30022, 30045, 30107):
+                request.AddProperty(prop)
             account = uia.CreatePropertyConditionEx(30012, "ui-dropmenu-label", 2)
             arr = root.FindAllBuildCache(SCOPE_DESCENDANTS, uia.CreateOrCondition(cond, account), request)
             hits = [arr.GetElement(i) for i in range(arr.Length)]
@@ -6410,38 +6632,24 @@ class Win32BossBackend:
                 rid = tuple(int(v) for v in (node.GetRuntimeId() or ()))
             except Exception:
                 continue
-            url = ""
-            try:
-                val = node.GetCurrentPropertyValue(30045)
-                if isinstance(val, str):
-                    url = val
-            except Exception:
-                pass
-            cls_name = ""
-            try:
-                cls_name = str(node.CurrentClassName or "")
-            except Exception:
-                pass
-            offscreen = False
-            try:
-                offscreen = bool(node.CurrentIsOffscreen)
-            except Exception:
-                pass
-            provider = ""
-            try:
-                provider = str(node.GetCurrentPropertyValue(30107) or "")
-            except Exception:
-                pass
-            doc_name = ""
-            try:
-                doc_name = str(node.CurrentName or "")
-            except Exception:
-                pass
-            doc_auto_id = ""
-            try:
-                doc_auto_id = str(node.CurrentAutomationId or "")
-            except Exception:
-                pass
+            def prop(pid, attr=None, default=""):
+                # FindAllBuildCache already returned these properties. The HWND
+                # root and compatibility path can be uncached.
+                try:
+                    return getattr(node, "Cached"+attr) if attr else node.GetCachedPropertyValue(pid)
+                except Exception:
+                    try:
+                        return getattr(node, "Current"+attr) if attr else node.GetCurrentPropertyValue(pid)
+                    except Exception:
+                        return default
+
+            val = prop(30045)
+            url = val if isinstance(val, str) else ""
+            cls_name = str(prop(30012, "ClassName") or "")
+            offscreen = bool(prop(30022, "IsOffscreen", False))
+            provider = str(prop(30107) or "")
+            doc_name = str(prop(30005, "Name") or "")
+            doc_auto_id = str(prop(30011, "AutomationId") or "")
             docs.append(
                 DocumentInfo(
                     runtime_id=rid,
@@ -6463,6 +6671,18 @@ class Win32BossBackend:
             return None
         return self._get_uia().RawViewWalker
 
+    def snapshot_signal_tree(self, root: Any) -> Any:
+        # No bounds/value/selection requests for every row on an infinite list.
+        # Keep raw view and the entire tree, including embedded verification frames.
+        uia = self._get_uia()
+        request = uia.CreateCacheRequest()
+        request.TreeScope = 7
+        request.TreeFilter = uia.RawViewCondition
+        for attr, prop in _UIA_READ_PROPERTIES.items():
+            if attr != "CurrentBoundingRectangle":
+                request.AddProperty(prop)
+        return root.BuildUpdatedCache(request)
+
     def snapshot_raw_tree(self, root: Any) -> Any:
         uia = self._get_uia()
         request = uia.CreateCacheRequest()
@@ -6471,6 +6691,33 @@ class Win32BossBackend:
         for prop in (*_UIA_READ_PROPERTIES.values(), 30045, 30079):
             request.AddProperty(prop)
         return root.BuildUpdatedCache(request)
+
+    def dialog_child_reader(self):
+        uia = self._get_uia()
+        request = uia.CreateCacheRequest()
+        request.TreeScope = 3  # element and immediate children only, full live references
+        request.TreeFilter = uia.RawViewCondition
+        request.AddProperty(30011)
+        request.AddProperty(30022)
+
+        def children(parent):
+            items = parent.BuildUpdatedCache(request).GetCachedChildren()
+            if not items:
+                return []
+            result = []
+            for index in range(items.Length):
+                child = items.GetElement(index)
+                result.append((child, (child.CachedAutomationId or "", child.CachedIsOffscreen)))
+            return result
+        return children
+
+    def control_snapshot(self, live):
+        """One fresh cross-process read for the four pre-dispatch checks."""
+        request = self._get_uia().CreateCacheRequest()
+        request.TreeScope = 1
+        for prop in (30003, 30011, 30005, 30022):
+            request.AddProperty(prop)
+        return live.BuildUpdatedCache(request)
 
     def live_peer(self, node, walker):
         """Obtain a fresh RawView element, never dispatch on a BuildUpdatedCache result."""
@@ -6771,6 +7018,33 @@ class Win32BossBackend:
                     return
                 time.sleep(0.025)
 
+        # Physical display: leave display modes, scaling and Chromium child surfaces alone.
+        # Move via a maximized placement instead of restoring to a smaller window first.
+        if not target_is_primary and target_device:
+            import virtual_display
+            if not virtual_display.is_virtual_device(target_device):
+                was_zoomed = bool(user32.IsZoomed(int(hwnd)))
+                wp = WINDOWPLACEMENT()
+                wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+                wp.showCmd = sw_maximize
+                wp.rcNormalPosition = RECT(w_left, w_top, w_right, w_bottom)
+                user32.SetWindowPlacement(int(hwnd), ctypes.byref(wp))
+                user32.ShowWindow(int(hwnd), sw_maximize)
+                for attempt in range(12):
+                    time.sleep(0.05)
+                    on_primary, actual_device = _query_monitor_state()
+                    if actual_device == target_device and not on_primary and user32.IsZoomed(int(hwnd)):
+                        return {"ok": True, "state": "moved", "hwnd": int(hwnd), "was_zoomed": was_zoomed,
+                                "display_target": "secondary", "display": "副屏", "on_secondary_display": True,
+                                "device": actual_device, "target_device": target_device, "frame_sync": {},
+                                "rect": [w_left, w_top, w_right, w_bottom]}
+                    if attempt == 4:
+                        user32.SetWindowPos(int(hwnd), None, w_left, w_top, w_right - w_left,
+                                            w_bottom - w_top, swp_flags)
+                        user32.ShowWindow(int(hwnd), sw_maximize)
+                return {"ok": False, "code": "monitor_move_unconfirmed", "device": actual_device,
+                        "target_device": target_device, "message": "未能确认 BOSS 已在真实副屏最大化"}
+
         if user32.IsIconic(int(hwnd)):
             user32.ShowWindow(int(hwnd), SW_RESTORE)
             _wait_unzoomed(0.4)
@@ -6946,13 +7220,16 @@ class Win32BossBackend:
             user32.PostMessageW(targets[0], WM_KEYUP, VK_ESCAPE, 0xC0010001)
         return bool(queued)
 
-    def send_escape_key_to_renderer(self, hwnd: int, *, all_renderers: bool = False) -> bool:
+    def send_escape_key_to_renderer(
+        self, hwnd: int, *, all_renderers: bool = False, ignore_composition: bool = False,
+    ) -> bool:
         """Post VK_ESCAPE to BOSS's render child / top-level Aura window without stealing focus (guarded against IME)."""
         if os.name != "nt" or not int(hwnd or 0):
             return False
         import focus_guard
 
-        if focus_guard.composition_visible():
+        if not ignore_composition and focus_guard.composition_visible():
+            _close_step("esc:ime")
             return False
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.IsWindowVisible.argtypes = (wintypes.HWND,)
@@ -7129,7 +7406,10 @@ class Win32BossBackend:
         if not exe.is_file():
             raise FileNotFoundError(f"boss_exe_not_found:{exe}")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen([str(exe)], cwd=str(exe.parent), creationflags=flags)
+        smart = getattr(self, "smart_background_enabled", None)
+        from boss_startup import RENDER_ARGS
+        args = RENDER_ARGS if callable(smart) and smart() else ()
+        subprocess.Popen([str(exe), *args], cwd=str(exe.parent), creationflags=flags)
 
     def capture_print_window_bgra(
         self,
@@ -7484,6 +7764,14 @@ class BossElectronAdapter:
             }
 
         eligible = self.find_main_windows(procs)
+        restore = getattr(self, "restore_minimized_for_hosting", None)
+        previous = self.bound_window
+        if not eligible and previous and callable(restore):
+            minimized = [w for w in self.find_recoverable_boss_windows(procs)
+                         if w.is_visible and w.is_iconic and w.hwnd == previous.hwnd and w.pid == previous.pid]
+            if len(minimized) == 1 and restore(minimized[0]):
+                self.invalidate_operation_session()
+                eligible = self.find_main_windows(procs)
         if not eligible:
             self.invalidate_operation_session()
             recoverable = self.find_recoverable_boss_windows(procs)
@@ -8076,7 +8364,7 @@ class BossElectronAdapter:
         self.invalidate_operation_session()
         return None
 
-    def read_current_native_account_id(self) -> str:
+    def read_current_native_account_id(self, *, daily_check: bool = False) -> str:
         """Read the current account without changing the adapter's window binding."""
         windows = self.find_main_windows(self.backend.list_boss_processes())
         if len(windows) != 1:
@@ -8092,7 +8380,28 @@ class BossElectronAdapter:
         layers = self.classify_document_layers(docs)
         account_docs = [doc for doc in (layers.client_host, layers.shell) if doc is not None]
         finder = getattr(self.backend, "find_account_controls", None)
-        return _extract_boss_account_id(account_docs, self._resolve_walker(), finder) if account_docs else ""
+        if not daily_check:
+            return _extract_boss_account_id(account_docs, self._resolve_walker(), finder) if account_docs else ""
+        # Only the daily self-check may use workbench continuity. Business records,
+        # uploads and quotas still require their own account checks.
+        walker = self._resolve_walker()
+        controls = list(_visible_account_controls(account_docs, walker, finder))
+        ids = {value for _, node in controls if (value := _explicit_account_id(node))}
+        if ids:
+            return next(iter(ids)) if len(ids) == 1 else ""
+        if len(controls) > 1:
+            return ""
+        surface = []
+        if controls:
+            node = controls[0][1]
+            rid = tuple(node.GetRuntimeId() or ())
+            if not rid:
+                return ""
+            surface = [rid, _element_name(node).strip(), *(
+                _element_name(n).strip() for n in iter_raw_descendants(node, walker=walker, max_nodes=12)
+                if _element_control_type(n) == CT_TEXT and not _element_is_offscreen(n)
+            )]
+        return _daily_workbench_scope(windows[0], docs, surface)
 
     def read_bound_native_account_id(self) -> str:
         """Resolve the signed-in account control in the already bound BOSS workbench."""
@@ -8111,7 +8420,7 @@ class BossElectronAdapter:
                 root = read.bind(root)
             return reader(root, *args, walker=walker, **kwargs)
 
-    def _read_live_dialog(self, reader, dialog, *, walker, **kwargs):
+    def _read_live_dialog(self, reader, dialog, *, walker, for_send=False, **kwargs):
         """Batch the dialog fields, then reacquire only the controls used outside this read."""
         peer = getattr(self.backend, "live_peer", None)
         if callable(peer) and walker is not None and hasattr(dialog, "BuildUpdatedCache"):
@@ -8126,12 +8435,20 @@ class BossElectronAdapter:
                             "close_button", "next_button", "prev_button", "coworker_tab",
                             "my_progress_tab", "coworker_more_control",
                         ):
+                            if for_send and field_name in ("prev_button", "coworker_tab", "my_progress_tab", "coworker_more_control"):
+                                # The send path must not issue COM calls to unrelated tabs or
+                                # expose their stale handles. Keep identity, CTA, close and next live.
+                                setattr(overlay, field_name, None)
+                                continue
                             node = getattr(overlay, field_name)
                             if node is None or id(node) not in read.children:
                                 continue
                             live = peer(node, walker)
+                            current, prefix = live, "Current"
+                            if callable(getattr(type(self.backend), "control_snapshot", None)):
+                                current, prefix = self.backend.control_snapshot(live), "Cached"
                             for attr in ("ControlType", "AutomationId", "Name", "IsOffscreen"):
-                                if getattr(live, "Current" + attr) != getattr(node, "Cached" + attr):
+                                if getattr(current, prefix + attr) != getattr(node, "Cached" + attr):
                                     raise BossElectronError("resume_control_changed")
                             setattr(overlay, field_name, live)
                         if _element_automation_id(dialog) == overlay.dialog_automation_id and not _element_is_offscreen(dialog):
@@ -8145,7 +8462,12 @@ class BossElectronAdapter:
     def probe_resume_dialog(self):
         target = getattr(getattr(self, "bound_layers", None), "recommend_frame", None)
         root = target.element if isinstance(target, DocumentInfo) else target
-        return _find_resume_dialog(root, self._resolve_walker())
+        backend = getattr(self, "backend", None)
+        batch = None
+        if callable(getattr(type(backend), "dialog_child_reader", None)) and hasattr(root, "BuildUpdatedCache"):
+            with contextlib.suppress(Exception):
+                batch = backend.dialog_child_reader()
+        return _find_resume_dialog(root, self._resolve_walker(), batch_children=batch)
 
     def resume_surface_bounds(self, overlay: ResumeOverlay) -> dict[str, int] | None:
         """Read only the pinned live document/canvas. Never reuse cached geometry."""
@@ -8156,7 +8478,45 @@ class BossElectronAdapter:
                 or _resume_anchor(canvas, doc) != overlay.resume_anchor_id):
             return None
         bounds = _element_bounds(surface)
-        return bounds if _bounds_available(bounds) else None
+        return self._resume_physical_bounds(bounds) if _bounds_available(bounds) else None
+
+    def _resume_physical_bounds(self, bounds):
+        """Chromium may scale the embedded document origin, but not its extent."""
+        win = self.bound_window
+        layers = self.bound_layers
+        if (not win or win.is_on_primary_monitor or not layers.client_host
+                or not layers.shell or not layers.recommend_frame):
+            return bounds
+        shell = _element_bounds(layers.shell.element)
+        client = _element_bounds(layers.client_host.element)
+        frame = _element_bounds(layers.recommend_frame.element)
+        left, top, right, bottom = win.rect
+        if not all(_bounds_available(box) for box in (shell, client, frame)):
+            return bounds
+        # Only translate a full-width client under a verified, unshifted shell.
+        # No change to click coordinates or to the original capture dimensions.
+        dx = left - client["x"]
+        dy = bottom - (client["y"] + client["height"])
+        if abs(dx) <= 6 and abs(dy) <= 6:
+            return bounds
+        if (abs(shell["x"] - left) > 5 or abs(shell["y"] - top) > 5
+                or abs(shell["width"] - (right-left)) > 5 or abs(shell["height"] - (bottom-top)) > 5
+                or abs(client["width"] - (right-left)) > 5
+                or abs(frame["x"] + frame["width"] - client["x"] - client["width"]) > 5
+                or abs(frame["y"] - client["y"]) > 5 or abs(frame["height"] - client["height"]) > 5):
+            return bounds
+        ctx = self._resolve_crop_dpi_context(win.hwnd, win.rect)
+        dpi, primary = ctx.get("monitor_dpi"), ctx.get("primary_dpi")
+        if not dpi or not primary or dpi == primary or dpi != win.dpi:
+            return bounds
+        if (abs(left * (1 - dpi / primary) - dx) > 6 or abs(top * (1 - dpi / primary) - dy) > 6):
+            return bounds
+        if (bounds["x"] < frame["x"] - 4 or bounds["y"] < frame["y"] - 4
+                or bounds["x"] + bounds["width"] > frame["x"] + frame["width"] + 4
+                or bounds["y"] + bounds["height"] > frame["y"] + frame["height"] + 4
+                or self.backend.get_window_rect(win.hwnd) != win.rect):
+            return None
+        return dict(bounds, x=bounds["x"]+dx, y=bounds["y"]+dy)
 
     def probe_greeting_receipt(self, overlay: ResumeOverlay, *, dialog=None) -> str:
         """A re-render can replace the button while its old UIA peer still says 打招呼."""
@@ -8215,6 +8575,7 @@ class BossElectronAdapter:
         *,
         walker: Any = None,
         identity_only: bool = False,
+        for_send: bool = False,
         dialog: Any = None,
     ) -> ResumeOverlay | None:
         """Extract Gate 0.6 electronic resume overlay controls via RawViewWalker."""
@@ -8235,6 +8596,14 @@ class BossElectronAdapter:
         )
         names = tuple(sel.get("names") or GREETING_BUTTON_NAMES)
         account = self.read_bound_native_account_id()
+        if for_send and dialog is None and recommend_doc is None:
+            dialog = self.probe_resume_dialog()
+            if dialog is None:
+                return None
+
+        def read_for_send(reader, root, **options):
+            return self._read_live_dialog(reader, root, for_send=True, **options)
+
         # Each observation gets its own snapshot. Chromium can reject actions
         # on cached elements, so dispatchable reads must return live controls.
         overlay = extract_resume_overlay(
@@ -8244,7 +8613,7 @@ class BossElectronAdapter:
             resume_doc_url=res_url,
             greeting_names=names,
             dialog=dialog,
-            read_dialog=self._read_uia if identity_only else self._read_live_dialog,
+            read_dialog=self._read_uia if identity_only else read_for_send if for_send else self._read_live_dialog,
         )
         if overlay is not None:
             if self.read_bound_native_account_id() != account:
@@ -8704,6 +9073,7 @@ class BossElectronAdapter:
             frame = self.capture_region_frame(bounds, hwnd=win.hwnd)
             point = self._dark_mask_point(frame, bounds, cur.dialog_bounds, allow_left=not chat)
             if not point or not valid():
+                _close_step("mask:unsafe_or_missing")
                 return False
             # The first click may close asynchronously while PrintWindow is running.
             if not chat:
@@ -8714,7 +9084,7 @@ class BossElectronAdapter:
             if not valid() or not self._same_backdrop_resume(cur, read()) or not valid():
                 return False
             with self._noactivate_scope():
-                if not click(win.hwnd, *point):
+                if not resume_close_action(self, win.hwnd, click, "mask", *point):
                     return False
             self._sleep(.22)
             if not valid():
@@ -8738,12 +9108,9 @@ class BossElectronAdapter:
         bg_esc = getattr(backend, "send_escape_key_to_renderer", None)
         if callable(bg_esc):
             with contextlib.suppress(Exception):
-                try:
-                    sent = bool(bg_esc(win.hwnd, all_renderers=True))
-                except TypeError:
-                    sent = bool(bg_esc(win.hwnd))
+                sent = resume_close_action(self, win.hwnd, bg_esc, "chat_esc", all_renderers=True)
         esc_msg = getattr(backend, "send_escape_key_message", None)
-        if not sent and callable(esc_msg):
+        if not sent and callable(esc_msg) and resume_close_mode(self, win.hwnd) == "foreground":
             with contextlib.suppress(Exception):
                 sent = bool(esc_msg(win.hwnd))
         return sent
@@ -8765,8 +9132,9 @@ class BossElectronAdapter:
         click_render = getattr(getattr(self, "backend", None), "click_render_point_for_element", None)
         if win is not None and callable(click_render):
             with contextlib.suppress(Exception):
-                if click_render(win.hwnd, btn):
-                    return True
+                with self._noactivate_scope():
+                    if resume_close_action(self, win.hwnd, click_render, "chat_x", btn):
+                        return True
         return False
 
     def close_chat_online_resume(
@@ -8807,7 +9175,9 @@ class BossElectronAdapter:
                     and not (cancel_check_fn and cancel_check_fn()))
 
         if not safe():
+            _close_step("chat:window_identity_or_cancel")
             return False
+        _close_step("chat:x_present" if cur.close_button is not None else "chat:x_missing")
         if cur.close_button is not None and self._try_click_chat_overlay_close_button(cur):
             cur = _verify_closed()
             if cur is None:
@@ -8818,8 +9188,12 @@ class BossElectronAdapter:
             if cur is None:
                 return True
         if not safe():
+            _close_step("chat:window_identity_or_cancel")
             return False
-        return self.dismiss_resume_backdrop(cur, chat=True, cancel_check_fn=cancel_check_fn)
+        closed = self.dismiss_resume_backdrop(cur, chat=True, cancel_check_fn=cancel_check_fn)
+        if not closed:
+            _close_step("mask:unconfirmed")
+        return closed
 
     def read_resume_accessibility(
         self, overlay: ResumeOverlay, *, accept_text: Callable[[str], bool] | None = None,
@@ -9318,7 +9692,8 @@ class BossElectronAdapter:
                 }
 
         # Poll until recommend_frame mounts and headerWrap (and optionally initial cards) finish rendering
-        nav_deadline = started + max(0.5, float(timeout_s))
+        # Navigation and the initial state query must not consume the mount budget.
+        nav_deadline = monotonic_fn() + max(0.5, float(timeout_s))
         cards_deadline: float | None = None
         header_found = False
         current_job_title = ""
@@ -10775,6 +11150,20 @@ class BossElectronAdapter:
         ok, _ = self._click_element_bounds_safe(element, walker=walker)
         return bool(ok)
 
+    def _same_filter_frame(self, before, after, header, walker):
+        if not isinstance(before, DocumentInfo) or not isinstance(after, DocumentInfo):
+            return False
+        if (not before.source_hwnd or before.source_hwnd != after.source_hwnd
+                or not before.runtime_id or before.runtime_id != after.runtime_id
+                or not before.url or before.url != after.url
+                or before.is_offscreen or after.is_offscreen or not _is_live_element(after.element)):
+            return False
+        job = str(header.get("current_job_title") or "").strip()
+        if not job:
+            return False
+        live = self._extract_live_recommend_header(after, walker=walker)
+        return bool(live.get("found") and str(live.get("current_job_title") or "").strip() == job)
+
     def apply_recommend_filters(
         self,
         list_filters: dict[str, Any] | None,
@@ -10827,8 +11216,19 @@ class BossElectronAdapter:
 
         open_deadline = monotonic_fn() + min(2.2, max(0.6, float(timeout_s) * 0.45))
         panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
-        while not panel["open"] and monotonic_fn() < open_deadline:
+        # A single cold scan can exceed the entire deadline. Allow one fresh
+        # observation of the same job without clicking the toggle a second time.
+        first_poll = True
+        while not panel["open"] and (first_poll or monotonic_fn() < open_deadline):
+            first_poll = False
             sleep_fn(max(0.05, float(poll_interval_s)))
+            current = getattr(self.bound_layers, "recommend_frame", None)
+            if current is not rec_doc:
+                # detect_state rebuilds DocumentInfo on every watchdog tick.
+                # Rebind only to the same visible UIA document, window and job.
+                if not self._same_filter_frame(rec_doc, current, hdr, walker):
+                    return {"ok": False, "applied": False, "reason": "recommend_frame_changed", "vip_degraded": []}
+                rec_doc = current
             panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
         if not panel["open"]:
             return {"ok": False, "applied": False, "reason": "filter_panel_open_timeout", "vip_degraded": []}
@@ -11105,6 +11505,7 @@ class BossElectronAdapter:
             or self.detect_boss_app_error_window()
             or self.has_resume_rejection_prompt()
         ):
+            _close_step("fallback:window_module_or_prompt")
             return False
         if current is None:
             # The close button may finish while the fallback is checking the
@@ -11113,6 +11514,7 @@ class BossElectronAdapter:
             return bool(frame and not frame.is_offscreen and _is_live_element(frame.element)
                         and (not overlay.native_account_id or self.read_bound_native_account_id() == overlay.native_account_id))
         if not is_chat_overlay and not same_resume_dialog_for_close(overlay, current):
+            _close_step("fallback:identity_changed")
             return False
         if current.close_button is not None and _is_live_element(current.close_button):
             try:
@@ -11123,21 +11525,23 @@ class BossElectronAdapter:
             click_render = getattr(self.backend, "click_render_point_for_element", None)
             if callable(click_render):
                 try:
-                    if click_render(win.hwnd, current.close_button):
-                        return True
+                    with self._noactivate_scope():
+                        if resume_close_action(self, win.hwnd, click_render, "render_x", current.close_button):
+                            return True
                 except Exception:
                     pass
         esc_fn = getattr(self.backend, "send_escape_key_message", None)
-        if callable(esc_fn):
+        if callable(esc_fn) and resume_close_mode(self, win.hwnd) == "foreground":
             try:
                 if esc_fn(win.hwnd):
+                    _close_step("foreground_esc:queued")
                     return True
             except Exception:
                 pass
         bg_esc = getattr(self.backend, "send_escape_key_to_renderer", None)
         if callable(bg_esc):
             try:
-                return bool(bg_esc(win.hwnd))
+                return resume_close_action(self, win.hwnd, bg_esc, "esc")
             except Exception:
                 return False
         return False
@@ -15237,6 +15641,24 @@ class BossElectronAdapter:
                 return gate
 
             dialog = self.read_current_chat_dialog()
+            # A bubble append can temporarily detach the selected row. Only wait
+            # for missing metadata, never recover a mismatching identity or draft.
+            if (idx and last_receipt_dialog and locked_row_id and dialog.get("ok")
+                    and not dialog.get("selected_row_id") and not dialog.get("closed")
+                    and not dialog.get("draft") and not dialog.get("native_identity_conflict")
+                    and not latest_turn_recalled(dialog)
+                    and _chat_message_identity(dialog) == _chat_message_identity(last_receipt_dialog)
+                    and _chat_dialog_matches_expected(dialog, expected_name=locked_name,
+                        expected_job=locked_job, expected_conv_id=locked_conv_id,
+                        require_native_ids=True, **native_identity)[0]):
+                sleep_fn(.15)
+                gate = _check_abort_gates()
+                if gate is not None:
+                    return gate
+                dialog = self.read_current_chat_dialog()
+                if not dialog.get("selected_row_id"):
+                    return {"ok": False, "reason": "conversation_changed_before_send",
+                            "sent_texts": list(sent_texts)}
             if not dialog.get("ok"):
                 return {"ok": False, "reason": str(dialog.get("reason") or "dialog_unavailable"), "sent_texts": sent_texts}
             if dialog.get("closed"):
@@ -15456,7 +15878,17 @@ class BossElectronAdapter:
                 while True:
                     sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, deadline - monotonic_fn())))
                     poll_attempts += 1
-                    after = self.read_current_chat_dialog()
+                    try:
+                        after = self.read_current_chat_dialog()
+                    except Exception:
+                        if poll_attempts != 1:
+                            raise
+                        gate = _check_abort_gates()
+                        if gate is not None:
+                            return dict(gate, pending_verification=True, submit_unconfirmed=True)
+                        # A replaced UIA peer can fail on the very first observation.
+                        # Read only; the original submit and transcript remain pinned.
+                        continue
                     if after.get("ok"):
                         observed_messages = _chat_message_identity(after)
                         transcript_ok, appended_messages = _transcript_continuity(
@@ -15470,6 +15902,16 @@ class BossElectronAdapter:
                             after, receipt=True, allow_row_refresh=row_refresh,
                         )
                         if not matched_after:
+                            if (poll_attempts == 1 and locked_row_id and not after.get("selected_row_id")
+                                    and not after.get("native_identity_conflict") and not after.get("closed")
+                                    and not after.get("draft") and transcript_ok
+                                    and verify_dialog(after, receipt=True, allow_row_refresh=True)[0]):
+                                gate = _check_abort_gates()
+                                if gate is not None:
+                                    return dict(gate, pending_verification=True, submit_unconfirmed=True)
+                                # Missing selection during repaint is not a receipt.
+                                # Require the next sample to prove identity and delivery.
+                                continue
                             return {
                                 "ok": False,
                                 "reason": "conversation_changed_during_send",

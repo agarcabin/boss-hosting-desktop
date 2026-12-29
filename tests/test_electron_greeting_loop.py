@@ -398,6 +398,7 @@ class _PinnedHarness(_MockBossHarness):
     probe_resume_dialog = be.BossElectronAdapter.probe_resume_dialog
     probe_greeting_receipt = be.BossElectronAdapter.probe_greeting_receipt
     resume_surface_bounds = be.BossElectronAdapter.resume_surface_bounds
+    _resume_physical_bounds = be.BossElectronAdapter._resume_physical_bounds
     resume_control_current = be.BossElectronAdapter.resume_control_current
     _resolve_walker = be.BossElectronAdapter._resolve_walker
     full_reads = 0
@@ -407,7 +408,7 @@ class _PinnedHarness(_MockBossHarness):
         root = _ActionableNode(be.CT_DOCUMENT)
         if self.active_overlay is not None:
             root.raw_children = [self.active_overlay.dialog_element]
-        return type("Layers", (), {"recommend_frame": root})()
+        return be.DocumentLayers(recommend_frame=root)
 
     def read_bound_native_account_id(self):
         return "fixture-account"
@@ -621,6 +622,31 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         self.assertEqual(resumed.dry_run_eligible, 1)
         self.assertEqual(clear_harness.open_clicks, 1)
 
+    def test_long_list_rotates_before_scroll_without_revisiting_cards(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        harness = _MockBossHarness([
+            _CandidateFixture(f"test-{i}", [f"电子测试 {i+1}年"], f"电子测试经验编号{i}，熟练使用万用表与示波器。") for i in range(60)
+        ])
+        cards = harness._cards[:]
+        harness._cards = cards[:15]
+
+        counts = []
+        def rotate(_):
+            counts.append(harness.open_clicks)
+            start = min(harness.open_clicks, 45)
+            harness._cards = cards[start:start+15]
+            return True
+        harness.refresh_recommend_tab = Mock(side_effect=rotate)
+        harness.scroll_into_view = Mock(return_value={"ok": True})
+        loop = self._build_loop(profile, harness, dry_run=True)
+        loop.config.max_views = 100
+        result = loop.run()
+        self.assertEqual(result.stop_reason, "cards_exhausted")
+        self.assertEqual(result.dry_run_eligible, 60)
+        self.assertEqual(counts, [15, 30, 45, 60])
+        self.assertEqual(harness.scroll_into_view.call_count, loop.config.max_scroll_rounds_without_new_cards)
+        self.assertEqual((harness.open_clicks, harness.close_clicks, harness.greet_clicks), (60, 60, 0))
+
     def test_tail_refresh_keeps_seen_candidates_and_stops_after_unchanged_batch(self):
         profile = _write_job_md(self.tmp_dir, min_view_s=0)
         harness = _MockBossHarness([
@@ -785,6 +811,25 @@ class ElectronGreetingLoopTests(unittest.TestCase):
                     self.assertEqual(active_module, "recommend")
                 loop._auto_reply_handler.assert_called_once()
                 self.assertEqual((summary.replied, harness.greet_clicks), (0, 0))
+
+    def test_unmapped_badge_backs_off_but_new_badge_interrupts(self):
+        harness = _MockBossHarness([])
+        loop = self._build_loop(_write_job_md(self.tmp_dir), harness)
+        loop.config.auto_reply_enabled = True
+        harness.read_unread_chat_badge = Mock(return_value=1)
+        harness.detect_state = Mock(return_value={"active_module":"recommend"})
+        loop._auto_reply_handler = Mock(return_value={"outcomes":[{"reason":"job_not_mapped"}]})
+        summary = egl.LoopSummary(loop.run_id, "", "running", "", 1, False)
+        loop._maybe_interleave_auto_reply(summary, trigger="after_candidate")
+        self.clock.sleep(65)
+        loop._maybe_interleave_auto_reply(summary, trigger="after_candidate")
+        self.assertEqual(loop._auto_reply_handler.call_count,1)
+        harness.read_unread_chat_badge.return_value = 2
+        loop._maybe_interleave_auto_reply(summary, trigger="after_candidate")
+        self.assertEqual(loop._auto_reply_handler.call_count,2)
+        self.clock.sleep(181)
+        loop._maybe_interleave_auto_reply(summary, trigger="after_candidate")
+        self.assertEqual(loop._auto_reply_handler.call_count,3)
 
     def test_reply_requires_unread_badge_or_explicit_scan(self):
         harness = _MockBossHarness([])

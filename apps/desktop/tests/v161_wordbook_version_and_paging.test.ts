@@ -107,6 +107,7 @@ describe('1.6.1 job paging timeout budgets', () => {
   it('gives the paged BOSS read and the self-check an elastic budget', () => {
     assert.equal(getRpcTimeoutMs('boss.fetch_published_jobs'), JOB_PAGING_RPC_TIMEOUT_MS);
     assert.equal(getRpcTimeoutMs('system.self_check'), JOB_PAGING_RPC_TIMEOUT_MS);
+    assert.equal(getRpcTimeoutMs('updater.download'), 1_800_000);
     assert.ok(JOB_PAGING_RPC_TIMEOUT_MS >= 240_000);
     assert.equal(getRpcTimeoutMs('system.health'), 30_000);
   });

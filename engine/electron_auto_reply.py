@@ -130,6 +130,27 @@ def normalize_ledger_loose(text: Any) -> str:
     return re.sub(r"[^\w\u4e00-\u9fff]", "", raw).replace("_", "")
 
 
+def followup_snapshot(before, after):
+    """Attach a date only to a confirmed follow-up in the same unconverted chat."""
+    try:
+        if not before.get("ok") or not after.get("ok") or any(
+            d.get("native_identity_conflict") for d in (before, after)
+        ):
+            return after
+        shared = False
+        for key in ("native_account_id", "native_candidate_id", "native_conversation_id", "conversation_id"):
+            a, b = (str(d.get(key) or "").strip() for d in (before, after))
+            if a and b and a != b:
+                return after
+            if key != "native_account_id" and a and a == b:
+                shared = True
+        if not shared or any(extract_dialog_exchange_details(before).values()):
+            return after
+        return {**after, "_followup_day": datetime.now(CN_TZ).date().isoformat()}
+    except Exception:
+        return after
+
+
 def extract_dialog_exchange_details(
     dialog: dict[str, Any] | None,
     *,
@@ -671,6 +692,7 @@ class ElectronAutoReplyController:
         self._pending_retry_max_attempts: int = 3
         self._failed_conversation_cooldowns: dict[str, dict[str, Any]] = {}
         self._failed_conversation_cooldown_s: float = 75.0
+        self._unmapped_rows = {}
         self.last_empty_poll = None
         self._exchange_counts_cache: dict[str, dict[str, int]] = {}
         self._stats: dict[str, int] = {
@@ -2518,7 +2540,7 @@ class ElectronAutoReplyController:
         if d06_eligible:
             d06_captured = self._capture_chat_archive(
                 archive_scope,
-                dialog,
+                {**dialog, "_exchange_flags": obs_details},
                 cancel_check_fn=cancel_check_fn,
                 automatic_ids=automatic_ids,
                 auto_text_matcher=lambda txt, mid="": bool(ledger_matcher(txt, mid)),
@@ -2597,6 +2619,8 @@ class ElectronAutoReplyController:
                     or None
                 )
                 ingest_exchange_kwargs: dict[str, Any] = {}
+                if dialog.get("_followup_day"):
+                    ingest_exchange_kwargs["followup_day"] = dialog["_followup_day"]
                 if any(
                     bool(obs_details.get(k))
                     for k in ("wechat_exchanged", "phone_exchanged", "resume_exchanged")
@@ -3219,15 +3243,11 @@ class ElectronAutoReplyController:
                 close_fn = getattr(self.boss, "close_chat_online_resume", None)
                 if callable(close_fn):
                     try:
-                        closed_ok = bool(close_fn(opened_overlay))
-                        if not closed_ok:
-                            self._log("warning", f"自动补录电子简历后未能确认关闭在线简历浮层（{alias}）")
-                    except Exception as close_exc:
-                        close_err = llm_client.redact_pii(str(close_exc)).strip().replace("\r", " ").replace("\n", " ")[:200]
-                        self._log(
-                            "warning",
-                            f"自动补录电子简历关闭浮层异常（{alias}）：{type(close_exc).__name__}: {close_err}",
-                        )
+                        with be.resume_close_diagnostics(self.boss, "chat", self._log) as trace:
+                            trace.closed = bool(close_fn(opened_overlay))
+                    except Exception:
+                        # The scoped failure log contains the exception type without resume text.
+                        pass
 
     # ------------------------------------------------------------------ Auto Contact Exchange (WeChat -> Phone -> Resume)
 
@@ -3762,6 +3782,7 @@ class ElectronAutoReplyController:
         *,
         force: bool = False,
         preview_only: bool = False,
+        followup: bool = False,
         allow_active_mapping_fallback: bool = False,
         cancel_check_fn: Callable[[], str | None] | None = None,
         trace_id: str = "",
@@ -4564,7 +4585,7 @@ class ElectronAutoReplyController:
                 if post_dialog.get("ok") and not post_dialog.get("native_identity_conflict"):
                     post_dialog_for_flags = post_dialog
                     self.sync_opened_dialog_history(
-                        post_dialog,
+                        followup_snapshot(dialog, post_dialog) if followup else post_dialog,
                         mapping_info=mapping_info,
                         archive_scope=archive_scope,
                         name_owner=name_owner,
@@ -4718,7 +4739,21 @@ class ElectronAutoReplyController:
             # A previous failure may have cleared the badge. Never reuse an old UI element.
             cooldown_skipped_count = 0
             targets: list[dict[str, Any]] = []
+            # Standalone polling already sees the inbox. Ignore only an unchanged row,
+            # never a new preview, another account, or an explicit recovery attempt.
+            if trigger == "standalone_poll":
+                now = self._monotonic()
+                self._unmapped_rows = {k: due for k, due in self._unmapped_rows.items() if due > now}
+            def unmapped_key(row):
+                return (platform_session, str(row.get("conversation_id") or ""),
+                        str(row.get("job_title") or ""), str(row.get("preview") or row.get("last_message") or ""),
+                        str(row.get("unread_count") or ""))
             for row in unread_items:
+                if (trigger == "standalone_poll" and row.get("conversation_id")
+                        and row.get("conversation_id") not in pending_retry_ids
+                        and unmapped_key(row) in self._unmapped_rows):
+                    cooldown_skipped_count += 1
+                    continue
                 if self.manual_cooling(row):
                     key = self._manual_key(row)
                     if key:
@@ -4939,6 +4974,8 @@ class ElectronAutoReplyController:
                     if mapping_info.get("unmapped_reason") == "job_closed":
                         self._log("info", f"跳过已下架岗位会话：{alias}（{row_job}）")
                         continue
+                    if trigger == "standalone_poll" and row_conv_id:
+                        self._unmapped_rows[unmapped_key(item)] = self._monotonic() + 60
                     # Leave the unread badge and open budget untouched.
                     self._queue_skipped_handoff(item, platform_session,
                                                 mapping_info.get("unmapped_reason") or "job_not_mapped")

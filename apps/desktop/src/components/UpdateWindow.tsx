@@ -89,7 +89,7 @@ export function UpdateWindow() {
     <section aria-label="版本说明">{info?.release_notes?.replace(/\*\*/g, '') || (info ? '暂无版本说明' : error ? '暂无版本说明' : '正在读取版本信息…')}</section>
     <div role="status">
       {error ? <span className="update-error">{error}</span> : downloading ?
-        <>{progress?.stage === 'verifying' ? '正在校验安装包' : (progress?.use_alternate ? '备用下载中 ' : '正在下载 ') + (progress?.total_bytes ? Math.round(progress.percent) + '%' : ((progress?.downloaded_bytes || 0) / 1048576).toFixed(1) + ' MB')}
+        <>{progress?.stage === 'verifying' ? '正在校验安装包' : (progress?.use_alternate ? '镜像下载中 ' : '正在下载 ') + (progress?.total_bytes ? Math.round(progress.percent) + '%' : ((progress?.downloaded_bytes || 0) / 1048576).toFixed(1) + ' MB')}
           <progress max={100} value={progress?.percent || 0} /></> :
         ready ? '安装将关闭并重启桌面端。' : '下载完成后将校验安装包，确认后再安装。'}
     </div>

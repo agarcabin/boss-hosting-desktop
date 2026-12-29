@@ -13,6 +13,7 @@ from platform_client import VALID_STAGE_NAMES
 class TestBackdrop(TestCase):
     def setUp(self):
         self.adapter = a = be.BossElectronAdapter(backend=MagicMock(), sleep_fn=lambda _: None)
+        a.backend.noactivate_window_scope = None  # No implicit foreground state from the test desktop.
         a.bound_window = NS(hwnd=41, rect=(-1000, 20, 0, 620))
         a.bound_layers = NS(resume_frame=None, recommend_frame=NS(is_offscreen=False, element=object()))
         a.detect_state = Mock(return_value={"state":"workbench_ready", "active_module":"chat"})

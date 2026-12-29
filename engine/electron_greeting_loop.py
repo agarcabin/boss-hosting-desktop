@@ -50,7 +50,7 @@ _ENGINE_ROOT = str(Path(__file__).resolve().parent)
 if _ENGINE_ROOT not in sys.path:
     sys.path.insert(0, _ENGINE_ROOT)
 
-from adapters import boss_electron as be  # noqa: E402
+from adapters import boss_electron as be, recommend_region  # noqa: E402
 from candidate_names import full_name
 import anomaly_monitor as anomaly_mod  # noqa: E402
 import config_provider as cfg_mod  # noqa: E402
@@ -929,6 +929,7 @@ class ElectronGreetingLoop:
         auto_reply_due: Callable[[], bool] | None = None,
         ui_lock: threading.RLock | None = None,
         before_capture: Callable[[threading.Event], bool] | None = None,
+        smart_fallback: Callable[[Any], bool] | None = None,
         platform_reporter: Any | None = None,
         platform_client: Any | None = None,
         composition_visible_fn: Callable[[], bool] | None = None,
@@ -965,6 +966,7 @@ class ElectronGreetingLoop:
                 pass
         self._ui_lock = ui_lock or threading.RLock()
         self._before_capture = before_capture
+        self._smart_fallback = smart_fallback
         self._platform_reporter = platform_reporter
         self._platform_client = (
             platform_client
@@ -1945,16 +1947,18 @@ class ElectronGreetingLoop:
         if not skip_heavy:
             # Real-time read-only anomaly check (human verification, login expired, rate limit, window lost, etc.)
             scan_start = time.perf_counter()
-            with be.uia_observation(self.boss):
+            with be.uia_observation(self.boss, signals_only=True):
                 inspection = self.anomaly_monitor.inspect_once(
                     check_screenshot=check_screenshot, check_selectors=False, run_id=self._run_id,
                 )
+                inspected = time.perf_counter()
                 reason_prompt = getattr(self.boss, "has_resume_rejection_prompt", None)
                 rejected = not inspection.anomaly_detected and callable(reason_prompt) and reason_prompt()
             scan_time = time.perf_counter() - scan_start
             self._uia_scan_seconds = max(scan_time, getattr(self, "_uia_scan_seconds", 0.) * 0.7)
             if scan_time > 1 and getattr(self, "_on_log", None):
-                self._emit_log("info", f"页面异常及弹窗检查耗时 {scan_time:.2f}s")
+                self._emit_log("info", f"页面异常及弹窗检查耗时 {scan_time:.2f}s"
+                               f"（异常检测 {inspected-scan_start:.2f}s，拒绝弹窗 {scan_time-(inspected-scan_start):.2f}s）")
             if inspection.anomaly_detected and inspection.alert is not None:
                 self._pause_duration(inspection.alert.code.value)
                 alert_dict = inspection.alert.to_dict()
@@ -2259,6 +2263,16 @@ class ElectronGreetingLoop:
                 return extract()
         return extract()
 
+    def _wait_resume_sample(self, seconds: float) -> None:
+        """Short read-only polling delay. Action gates and periodic scans stay with the caller."""
+        until = self._monotonic() + seconds
+        while True:
+            left = until - self._monotonic()
+            if left <= 0:
+                return
+            self._sleep(min(.15, left))
+            self._pre_read_gate()
+
     def _wait_for_overlay_ready(
         self,
         *,
@@ -2275,14 +2289,17 @@ class ElectronGreetingLoop:
         saw_fresh = False
         saw_unverified_identity = False
         confirmation_granted = False
+        last_scan = self._monotonic()
+        pause = self._wait_resume_sample if fast else self._interruptible_sleep
         while True:
             sample_start = self._monotonic()
-            try:
-                # Compatibility adapters may require a second read-only sample.
-                self._pre_action_gate(allow_recent_scan=True, passive_read=bool(
-                    last_fresh_sig and getattr(self, "_uia_scan_seconds", 0.) >= 0.8))
-            except TypeError:
-                self._pre_action_gate()
+            # A read-only probe never renews the action gate. Later UI actions
+            # still require a recent scan, and send authorization requires a fresh one.
+            if fast and sample_start - last_scan < 2.5:
+                self._pre_read_gate()
+            else:
+                self._pre_action_gate_recent()
+                last_scan = self._monotonic()
             if fast:
                 dialog = self.boss.probe_resume_dialog()
                 overlay = None
@@ -2333,7 +2350,14 @@ class ElectronGreetingLoop:
             else:
                 last_fresh_sig = ""
             remaining = deadline - self._monotonic()
-            if remaining <= 0 or open_reads >= 2:
+            # A visible but mounting dialog is not an open failure. Give a
+            # single slow read one confirmation even when it used the deadline.
+            if (fast and open_reads == 1 and dialog is not None and remaining <= 0
+                    and not confirmation_granted):
+                confirmation_granted = True
+                remaining = 0.25
+                deadline = self._monotonic() + remaining
+            if remaining <= 0 or open_reads >= 5:
                 self._last_open_failure_reason = (
                     "resume_overlay_identity_unverified" if saw_unverified_identity
                     else "overlay_stuck_same_candidate" if saw_previous and not saw_fresh
@@ -2342,13 +2366,12 @@ class ElectronGreetingLoop:
                 return None
             elapsed = self._monotonic() - sample_start
             delay = min(remaining, max(0.04, self.config.poll_interval_s - elapsed))
-            if fast and open_reads == 1 and dialog is not None:
-                # Allow a mounting modal one render interval before the retry.
-                self._interruptible_sleep(min(remaining, max(0.35, delay)))
+            if fast and open_reads and dialog is not None:
+                pause(min(remaining, max(min(.75, .25 * open_reads), delay)))
             elif last_fresh_sig and elapsed >= self.config.poll_interval_s:
                 self._sleep(min(delay, 0.06))
             else:
-                self._interruptible_sleep(delay)
+                pause(delay)
 
     def _recover_existing_resume(
         self, card: be.RecommendCard, overlay: be.ResumeOverlay,
@@ -2377,12 +2400,99 @@ class ElectronGreetingLoop:
             return (None, None)
         return (getattr(win, "rect", None), getattr(win, "is_on_primary_monitor", None))
 
+    def _guard_region(self, *, configure=False):
+        with self._config_lock:
+            raw = self.job_cfg.get("list_filters")
+            target = self.boss_job_title
+        if not isinstance(raw, dict) or raw.get("region") is None:
+            if getattr(self, "_region_proof", None) and not configure:
+                self._pause_for_region("岗位区域配置已变化")
+            self._region_proof = None
+            return
+        try:
+            region = hr_job.normalize_list_filters(raw)["region"]
+            key = (target, region)
+            proof = getattr(self, "_region_proof", None)
+            if proof and proof[0] == key:
+                current = recommend_region.read(self.boss, target)
+                if not current.city and current.label == proof[1]:
+                    return
+                raise recommend_region.RegionError("当前区域已改变，请核对后继续")
+            if not configure:
+                raise recommend_region.RegionError("尚未核验当前岗位区域")
+            self._region_proof = None
+            client = self._platform_client
+            person = None
+            if callable(getattr(client, "operation_person_stamp", None)):
+                with contextlib.suppress(Exception):
+                    person = client.operation_person_stamp()
+            label, names = recommend_region.apply(self.boss, target, region, self._pre_action_gate)
+            with self._config_lock:
+                if (target != self.boss_job_title
+                        or hr_job.normalize_list_filters(self.job_cfg.get("list_filters")).get("region") != region):
+                    raise recommend_region.RegionError("核验期间岗位或区域配置已改变")
+            self._region_proof = (key, label)
+            self._emit_log("info", "已核对推荐区域：" + region["city"] + " · " + label)
+            if person and names and region["district"]:
+                try:
+                    client.sync_boss_region(region["city"], region["district"], names, person=person)
+                except Exception:
+                    self._emit_log("warning", "区域已核对，团队商圈同步失败")
+        except _LoopHalt:
+            raise
+        except (recommend_region.RegionError, hr_job.ConfigError) as exc:
+            self._pause_for_region(str(exc))
+        except Exception as exc:
+            self._pause_for_region("无法读取推荐区域：" + type(exc).__name__)
+
+    def _pause_for_region(self, reason):
+        self._region_proof = None
+        self._recommend_job_synced = False
+        self._emit_log("warning", "推荐区域核验失败，已暂停托管。" + reason)
+        self._freeze_run_with_reason("recommend_region_mismatch")
+        raise _LoopHalt("recommend_region_mismatch", state="paused")
+
+    def _wait_parked_renderer(self, summary):
+        win = getattr(self.boss, "bound_window", None)
+        backend = getattr(self.boss, "backend", None)
+        parked = getattr(type(backend), "renderer_parked", None)
+        if not win or not callable(parked) or not parked(backend, win.hwnd):
+            return False
+        if not getattr(self, "_waiting_renderer", False):
+            self._waiting_renderer = True
+            self._parked_polls = 0
+            detail = "BOSS 被完全遮挡，正在等待画面恢复。请露出部分窗口或使用副屏。"
+            self._emit_log("warning", detail)
+            self._emit_progress(summary, stage="waiting_renderer", detail=detail)
+        self._fresh_batch_cards_mono = -999.0
+        self._recommend_job_synced = self._recommend_filters_synced = False
+        self._region_proof = None
+        self._parked_polls = getattr(self, "_parked_polls", 0) + 1
+        fallback = getattr(self, "_smart_fallback", None)
+        if self._parked_polls == 3 and fallback and getattr(self, "_pending_close", None) is None:
+            self._pre_action_gate()
+            try:
+                fallback(win)
+            except Exception as exc:
+                self._emit_log("warning", f"智能后台切屏未完成，等待画面恢复 ({type(exc).__name__})")
+        self._interruptible_sleep(1.0)
+        return True
+
     def _scan_greeting_cards(self):
         extract = self.boss.extract_recommend_cards
         if (getattr(extract, "__func__", None) is be.BossElectronAdapter.extract_recommend_cards
                 and callable(getattr(self.boss, "dispatch_action_once", None))):
             return extract(resolve_actions=False)
         return extract()
+
+    def _pre_read_gate(self) -> None:
+        """Check stop, pause, ledger state and latched alerts during read-only work.
+        The next UI action has its own action gate. Never extend the clean timestamp.
+        """
+        try:
+            self._pre_action_gate(allow_recent_scan=True, passive_read=True)
+        except TypeError:
+            self._pre_action_gate()
 
     def _pre_action_gate_recent(self) -> None:
         try:
@@ -2395,7 +2505,14 @@ class ElectronGreetingLoop:
         self._health_stage = ("打开简历", self._monotonic())
         started = time.perf_counter()
         self._last_open_failure_reason = ""
+        self._background_open_queued = False
         self._pre_action_gate_recent()
+        if getattr(self, "_pending_close", None) is not None:
+            # An earlier caller may already have exhausted the close routes.
+            # Recheck the original dialog, even when a late close has since finished.
+            self._stuck_resume = self._pending_close
+            self._last_open_failure_reason = "previous_resume_overlay_not_closed"
+            return None
         self._stuck_resume = None
         self._stuck_hwnd = None
         self._stuck_stamp = None
@@ -2480,7 +2597,7 @@ class ElectronGreetingLoop:
             needs_post_scroll_check = False
             first_pass = True
             while True:
-                self._pre_action_gate_recent()
+                self._pre_read_gate()
                 if not first_pass:
                     late_overlay = self._read_if_present()
                     if late_overlay is not None:
@@ -2519,11 +2636,12 @@ class ElectronGreetingLoop:
                 reacquire_checked_overlay = False
                 self._sleep(min(0.12, self.config.poll_interval_s))
         elif not reacquired_visible and card.is_offscreen and card.scroll_item_supported:
+            self._pre_action_gate_recent()
             self.boss.scroll_into_view(card.element)
             reacquire_checked_overlay = False
             self._sleep(min(0.12, self.config.poll_interval_s))
 
-        self._pre_action_gate_recent()
+        self._pre_read_gate()
         late_overlay = None if (reacquired_visible and reacquire_checked_overlay) else self._read_if_present()
         if late_overlay is not None:
             recovered = self._recover_existing_resume(card, late_overlay)
@@ -2570,6 +2688,12 @@ class ElectronGreetingLoop:
         try:
             if retry:
                 click = getattr(self.boss, "click_resume_open_target", None)
+                if self._has_resume_probe() and self.boss.probe_resume_dialog() is not None:
+                    # A late modal can appear during the scan. Never click through it.
+                    return self._wait_for_overlay_ready(
+                        reject_sig=self._last_processed_overlay_sig, reject_overlay=self._last_processed_overlay,
+                        expected_card=card, expected_account=card.native_account_id,
+                    )
                 if not callable(click) or not click(card, open_target):
                     self._last_open_failure_reason = "resume_open_dispatch_failed"
                     return None
@@ -2579,39 +2703,21 @@ class ElectronGreetingLoop:
                 except be.BossElectronError as first_exc:
                     if not str(first_exc).startswith(("uia3_action_dispatch_failed", "uia3_no_supported_action_pattern")):
                         raise
-                    # Fast non-focus-stealing render click on the verified safe card body avoids
-                    # Chromium COM -2147220992 (UIA_E_ELEMENTNOTENABLED) and a ~10s full uncached scan.
-                    bg_click = getattr(self.boss, "click_resume_open_target_background", None)
-                    retried = False
-                    if callable(bg_click):
-                        with contextlib.suppress(be.BossElectronError):
-                            retried = bool(bg_click(card, open_target))
-                    if not retried:
-                        # Retry once with a fresh uncached live RawViewWalker card when bg click is unavailable.
-                        live_cards = None
-                        try:
-                            live_cards = self.boss.extract_recommend_cards(use_cache=False)
-                        except TypeError:
-                            live_cards = None
-                        if live_cards is not None and expected[0]:
-                            live_matches = [c for c in live_cards if _card_relocation_key(c) == expected]
-                            if len(live_matches) == 1 and live_matches[0].greeted:
-                                self._last_open_failure_reason = "already_greeted"
-                                return None
-                            if len(live_matches) == 1 and not live_matches[0].is_offscreen and not live_matches[0].already_viewed:
-                                live_card = live_matches[0]
-                                live_target = resolver(live_card) if callable(resolver) else be.resolve_card_open_target(live_card)
-                                if live_target is not None:
-                                    be.assert_safe_card_open_target(
-                                        live_target,
-                                        card_root=live_card.element,
-                                        action_button=live_card.action_button,
-                                        walker=walker,
-                                    )
-                                    (dispatch_once or self.boss.dispatch_action)(live_target)
-                                    retried = True
-                    if not retried:
-                        raise first_exc
+                    # Only an explicit rejection permits immediate background fallback.
+                    # An unknown error can follow delivery: wait for the original click.
+                    reason = str(first_exc)
+                    if "-2147220992" not in reason and not reason.startswith("uia3_no_supported_action_pattern"):
+                        raise
+                    self._pre_action_gate_recent()
+                    bg = getattr(self.boss, "click_resume_open_target_background", None)
+                    if (card.native_account_id and self._read_display_name_account() != card.native_account_id):
+                        self._last_open_failure_reason = "resume_card_reacquire_unverified"
+                        return None
+                    if not self._has_resume_probe() or self.boss.probe_resume_dialog() is None:
+                        if not callable(bg) or not bg(card, open_target):
+                            self._last_open_failure_reason = "resume_open_dispatch_failed"
+                            return None
+                        self._background_open_queued = True
         except be.BossElectronError as exc:
             if str(exc) == "foreground_input_deferred":
                 self._last_open_failure_reason = "foreground_input_deferred"
@@ -2692,33 +2798,54 @@ class ElectronGreetingLoop:
                 if clean == 2:
                     break
                 continue
-            if clean or attempted or not expected:
+            if clean or not expected:
                 return False
+            if attempted:
+                # A queued close may take another frame. Do not dispatch again.
+                if be._element_automation_id(dialog) != expected.dialog_automation_id:
+                    return False
+                continue
             live = self.boss.extract_resume_overlay(dialog=dialog)
             if not live or live.native_identity_conflict or expected.native_identity_conflict:
                 return False
             if not be.same_resume_dialog_for_close(expected, live):
                 # For a rebuilt dialog require BOTH stable native identities, never a name match.
-                previous = getattr(self, "_stuck_stamp", None)
-                if not (previous and previous != self._current_window_display_stamp()
+                if not (expected.dialog_automation_id and live.dialog_automation_id
                         and expected.dialog_automation_id != live.dialog_automation_id
                         and expected.native_account_id and expected.native_account_id == live.native_account_id
                         and expected.native_geek_id and expected.native_geek_id == live.native_geek_id):
                     return False
+            if not live.dialog_bounds:
+                return False
             key = (rect, live.dialog_automation_id, dict(live.dialog_bounds))
             if key != stable:
                 stable = key
                 continue
             attempted = True
-            if not self._close_resume_overlay(live) and self.boss.probe_resume_dialog() is not None:
-                return False
+            expected = live
+            self._close_resume_overlay(live)  # Follow with two clean observations even on a late close.
         else:
             return False
         self._fresh_batch_cards_mono = -999.0
+        self._pending_close = None
         return True
 
     def _close_resume_overlay(self, overlay: be.ResumeOverlay | None) -> bool:
+        with be.resume_close_diagnostics(self.boss, "greeting", self._emit_log) as trace:
+            original_window = getattr(getattr(self.boss, "bound_window", None), "hwnd", None)
+            original_stamp = self._current_window_display_stamp()
+            trace.closed = self._try_close_resume_overlay(overlay, trace.steps)
+            if trace.closed:
+                self._pending_close = None
+            elif overlay is not None and self._has_resume_probe():
+                self._pending_close = self._stuck_resume = overlay
+                self._stuck_hwnd = original_window
+                self._stuck_stamp = original_stamp
+            return trace.closed
+
+    def _try_close_resume_overlay(self, overlay: be.ResumeOverlay | None, steps: list[str]) -> bool:
         """Close the same resume once, using a fresh semantic control or guarded Escape."""
+        steps.append("gate")
         self._pre_action_gate_recent()
         fast = self._has_resume_probe()
         if fast:
@@ -2730,6 +2857,7 @@ class ElectronGreetingLoop:
             else:
                 target_ov = self.boss.extract_resume_overlay(dialog=dialog)
                 if target_ov is None:
+                    steps.append("dialog:unreadable")
                     return False
         else:
             target_ov = self.boss.extract_resume_overlay()
@@ -2748,6 +2876,7 @@ class ElectronGreetingLoop:
             while True:
                 if fast:
                     if surface_stamp() != initial_surface:
+                        steps.append("window_changed")
                         return False, None
                     if self._stop_event.is_set() or self._pause_event.is_set():
                         self._pre_action_gate_recent()
@@ -2755,6 +2884,7 @@ class ElectronGreetingLoop:
                     if dialog is None:
                         return True, None
                     if be._element_automation_id(dialog) != target_ov.dialog_automation_id:
+                        steps.append("dialog:replaced")
                         return False, None
                     remaining = until - self._monotonic()
                     if remaining > 0:
@@ -2763,19 +2893,30 @@ class ElectronGreetingLoop:
                     # Reacquire before using a fallback action on a stuck modal.
                     current = self.boss.extract_resume_overlay(dialog=dialog)
                     if current is None:
+                        # The modal disappeared between probe and full extraction.
+                        # Confirm two clean reads before treating this as a late close.
+                        if surface_stamp() == initial_surface and self.boss.probe_resume_dialog() is None:
+                            self._sleep(.12)
+                            if surface_stamp() == initial_surface and self.boss.probe_resume_dialog() is None:
+                                steps.append("late_close")
+                                return True, None
+                        steps.append("dialog:unreadable")
                         return False, None
                 else:
                     current = self.boss.extract_resume_overlay()
                 if current is None:
                     return True, None
                 if not be.same_resume_dialog_for_close(target_ov, current):
+                    steps.append("dialog:identity_changed")
                     return False, None
                 remaining = until - self._monotonic()
                 if remaining <= 0:
+                    steps.append("still_open")
                     return False, current
                 self._sleep(min(self.config.poll_interval_s, remaining))
 
         if not be.same_resume_dialog_for_close(overlay or target_ov, target_ov):
+            steps.append("dialog:identity_changed")
             return False
         dispatched = False
         dispatch_failed_uncertain = False
@@ -2786,6 +2927,11 @@ class ElectronGreetingLoop:
             except be.BossElectronError as exc:
                 dispatch_failed_uncertain = str(exc).startswith("uia3_action_dispatch_failed")
                 dispatched = dispatch_failed_uncertain
+                steps.append("uia:" + type(exc).__name__)
+        else:
+            steps.append("x:missing")
+        if target_ov.close_button is not None:
+            steps.append("uia:uncertain" if dispatch_failed_uncertain else "uia:queued" if dispatched else "uia:failed")
         if dispatched:
             initial_wait = 0.35 if dispatch_failed_uncertain else 1.5
             closed, unchanged = wait_for_close(min(deadline, self._monotonic() + initial_wait))
@@ -2796,18 +2942,23 @@ class ElectronGreetingLoop:
 
         self._pre_action_gate_recent()
         if surface_stamp() != initial_surface:
+            steps.append("window_changed")
             return False
         fallback = getattr(self.boss, "dismiss_resume_overlay_fallback", None)
         if dispatched and isinstance(self.boss, be.BossElectronAdapter):
             fallback_ok = fallback(unchanged, prefer_render=True)
         else:
             fallback_ok = bool(callable(fallback) and fallback(unchanged))
+        steps.append("fallback:queued" if fallback_ok else "fallback:failed")
+
         def mask_close(current):
             dismiss = getattr(self.boss, "dismiss_resume_backdrop", None)
             if not callable(dismiss) or not current or surface_stamp() != initial_surface:
+                steps.append("mask:unavailable_or_changed")
                 return False
             # Limit backdrop attempts per surface, not across a monitor change.
             if getattr(self, "_mask_close_stamp", None) == initial_surface:
+                steps.append("mask:already_attempted")
                 return False
             self._mask_close_stamp = initial_surface
 
@@ -2817,7 +2968,9 @@ class ElectronGreetingLoop:
             self._pre_action_gate()
             if surface_stamp() != initial_surface:
                 return False
-            return bool(dismiss(current, chat=False, cancel_check_fn=cancelled))
+            ok = bool(dismiss(current, chat=False, cancel_check_fn=cancelled))
+            steps.append("mask:closed" if ok else "mask:unconfirmed")
+            return ok
 
         if not fallback_ok:
             if not dispatched:
@@ -2827,12 +2980,24 @@ class ElectronGreetingLoop:
                 return closed
             if mask_close(remaining):
                 return True
-            closed, _ = wait_for_close(deadline)
+            closed, _ = wait_for_close(min(deadline, self._monotonic() + 1.5))
             return closed
         first_wait_until = min(deadline, self._monotonic() + 1.4)
         closed, still_open = wait_for_close(first_wait_until)
         if closed or still_open is None:
             return closed
+        if self._monotonic() >= deadline:
+            # Slow UIA calls can consume the polling budget before the fallback
+            # first returns. Verify the same dialog again, once, without a second Esc.
+            steps.append("fallback:budget_used")
+            if fast:
+                live = self._read_if_present()
+                if live is None:
+                    return self.boss.probe_resume_dialog() is None
+                if not be.same_resume_dialog_for_close(still_open, live):
+                    return False
+                still_open = live
+            return mask_close(still_open)
         if self._monotonic() < deadline:
             # Secondary/background resilience: if render click on close icon didn't dismiss yet,
             # send a non-focus-stealing background VK_ESCAPE before the remaining timeout expires.
@@ -2846,18 +3011,20 @@ class ElectronGreetingLoop:
                 if fast:
                     live = self._read_if_present()
                     if live is None:
+                        steps.append("retry:unreadable")
                         return self.boss.probe_resume_dialog() is None
                     if (not be.same_resume_dialog_for_close(still_open, live)
                             or self.boss.has_resume_rejection_prompt()
                             or self.boss.detect_boss_app_error_window()):
+                        steps.append("retry:identity_or_prompt")
                         return False
                 with contextlib.suppress(Exception):
-                    bg_esc(win.hwnd)
+                    be.resume_close_action(self.boss, win.hwnd, bg_esc, "retry_esc")
             closed, remaining = wait_for_close(min(deadline, self._monotonic()+.45))
             if not closed and remaining is not None:
                 if mask_close(remaining):
                     return True
-                closed, _ = wait_for_close(deadline)
+                closed, _ = wait_for_close(min(deadline, self._monotonic() + 1.5))
         return closed
 
     def _advance_overlay_to_next_candidate(self, current_overlay: be.ResumeOverlay) -> be.ResumeOverlay | None:
@@ -3205,12 +3372,15 @@ class ElectronGreetingLoop:
                 return str(read_account() or "")
         return ""
 
-    def _refresh_resume_identity(self, overlay: be.ResumeOverlay, *, read_only: bool = False) -> be.ResumeOverlay | None:
+    def _refresh_resume_identity(self, overlay: be.ResumeOverlay, *, read_only: bool = False, for_send: bool = False) -> be.ResumeOverlay | None:
         try:
             self._pre_action_gate(allow_recent_scan=True, passive_read=read_only)
         except TypeError:
             self._pre_action_gate()
-        current = self._observe_resume() if read_only else self.boss.extract_resume_overlay()
+        if for_send and getattr(self.boss.extract_resume_overlay, "__func__", None) is be.BossElectronAdapter.extract_resume_overlay:
+            current = self.boss.extract_resume_overlay(for_send=True)
+        else:
+            current = self._observe_resume() if read_only else self.boss.extract_resume_overlay()
         return current if _confirmed_resume_identity(overlay, current) else None
 
     def _greeting_surface(self):
@@ -3219,7 +3389,7 @@ class ElectronGreetingLoop:
 
     def _recheck_before_greet(self, expected, card, original_text, surface):
         """Only return a new, live control. A display move never proves identity."""
-        fresh = self._refresh_resume_identity(expected)
+        fresh = self._refresh_resume_identity(expected, for_send=True)
         if (fresh is not None and self._greeting_surface() == surface
                 and fresh.capture_bounds() == expected.capture_bounds()
                 and fresh.dialog_automation_id == expected.dialog_automation_id):
@@ -3256,7 +3426,7 @@ class ElectronGreetingLoop:
         if card is not None and not _card_allows_resume(card, live):
             return None
         self._interruptible_sleep(.15)
-        current = self._refresh_resume_identity(live)
+        current = self._refresh_resume_identity(live, for_send=True)
         if (current is None or self._greeting_surface() != stable
                 or current.capture_bounds() != live.capture_bounds()
                 or current.dialog_automation_id != live.dialog_automation_id):
@@ -3440,18 +3610,26 @@ class ElectronGreetingLoop:
             restore = getattr(self, "_before_capture", None)
             for attempt in range(2):
                 self._pre_action_gate_recent()
-                if restore and restore(self._stop_event):
-                    self._interruptible_sleep(.35)
+                restored = bool(restore and restore(self._stop_event))
+                if restored or attempt:
+                    # PrintWindow may briefly return a flat bitmap after a monitor
+                    # move. Never reuse crop coordinates or mix identities.
+                    self._interruptible_sleep(.35 if restored else .22)
                     self._pre_action_gate()
-                elif attempt:
-                    # Only retry a blank capture after a verified display move.
-                    break
+                    if attempt and self._refresh_resume_identity(overlay, read_only=True) is None:
+                        return Evidence("unknown", "identity", "resume_identity_changed_before_capture")
                 bounds = timed("核验", self._capture_bounds, overlay)
                 if bounds is None:
                     return Evidence("unknown", "identity", "resume_identity_changed_before_capture")
                 cap = timed("截图", self.boss.capture_region_frame, bounds, flags=be.PW_RENDERFULLCONTENT)
-                if cap.get("ok") or cap.get("reason") != "blank_or_flat_frame" or not restore:
+                if cap.get("ok"):
                     break
+                reason = str(cap.get("reason") or "").partition(":")[0]
+                if reason not in {"blank_or_flat_frame", "crop_outside_window_bounds",
+                                  "ambiguous_dpi_crop_bounds", "invalid_crop_bounds"}:
+                    break
+                if not attempt:
+                    self._emit_log("info", f"画面未稳定，复核身份与位置后重采一次 reason={reason}")
             if not cap.get("ok"):
                 insp = self.anomaly_monitor.report_capture_failure(
                     cap, boss_on_secondary_display=self.boss.is_on_secondary_display(), run_id=self._run_id,
@@ -4058,6 +4236,8 @@ class ElectronGreetingLoop:
             greet_started_mono = self._monotonic()
             greet_started_dt = self._clock()
             self._health_stage = ("核对身份及招呼", greet_started_mono)
+            if self.config.quota_store is None:
+                self._guard_region()
             # With quotas the authoritative read happens after authorization.
             if (not fast or self.config.quota_store is None or overlay.greeting_button is None
                     or overlay.greeting_button_name != "打招呼"):
@@ -4359,6 +4539,7 @@ class ElectronGreetingLoop:
                     return blocked
                 try:
                     self._pre_action_gate()
+                    self._guard_region()
                     self._quota_context()
                 except Exception:
                     store.resolve(account, token, "not-sent")
@@ -4656,6 +4837,16 @@ class ElectronGreetingLoop:
             if overlay is not None:
                 break
             fail_reason = self._last_open_failure_reason or "resume_overlay_not_opened"
+            if not retry and fail_reason in ("resume_card_reacquire_unverified", "resume_open_target_unavailable"):
+                self._record_resume_attempt(
+                    candidate_id, attempt_id, resume_acquisition.Evidence("failed", "open", fail_reason),
+                )
+                if not card.native_identity_conflict and not (card.native_account_id and
+                        card.native_account_id != self._read_display_name_account()):
+                    self._fresh_batch_cards_mono = -999.0
+                    self._interruptible_sleep(.18)
+                    continue
+                break
             if not retry and fail_reason in ("previous_resume_overlay_not_closed", "overlay_stuck_same_candidate"):
                 try:
                     recovered = self._recover_stuck_before_retry(card)
@@ -4691,7 +4882,8 @@ class ElectronGreetingLoop:
             self._record_resume_attempt(
                 candidate_id, attempt_id, resume_acquisition.Evidence("failed", "open", fail_reason),
             )
-            if fail_reason not in ("resume_open_dispatch_failed", "resume_overlay_open_timeout"):
+            if (fail_reason not in ("resume_open_dispatch_failed", "resume_overlay_open_timeout")
+                    or getattr(self, "_background_open_queued", False)):
                 break
         stage_timings.append(
             self._make_stage_timing(candidate_id, "open_resume", opened_at, open_started_dt)
@@ -4701,7 +4893,7 @@ class ElectronGreetingLoop:
                 summary.already_greeted_skipped += 1
                 card_decision = fail_reason
             else:
-                self._emit_log("warning", "已跳过当前候选人，继续托管 skip_issue=resume_open_failed")
+                self._emit_log("warning", f"已跳过当前候选人，继续托管 skip_issue=resume_open_failed reason={fail_reason}")
             summary.skipped += 1
             self._ledger_record_candidate(
                 candidate_id,
@@ -4836,6 +5028,8 @@ class ElectronGreetingLoop:
                 )
                 nav_result["job_switch"] = sw_res
 
+            if needs_nav or force_job_sync or nav_result.get("job_switch", {}).get("switched"):
+                self._region_proof = None
             # Stage 1: Sync wordbook list_filters onto BOSS Recommend top-right「筛选」panel
             sw_info = nav_result.get("job_switch") if isinstance(nav_result.get("job_switch"), dict) else {}
             job_ok = bool(sw_info.get("ok")) if sw_info else (not target_boss_job or self._recommend_job_synced)
@@ -4861,6 +5055,14 @@ class ElectronGreetingLoop:
                                 return read_stamp()
                         return None
 
+                    # Same job after a chat round: never override a user's changed filters.
+                    if (not self._pending_job_switch
+                            and getattr(self, "_filter_job", None) == target_boss_job
+                            and self._applied_list_filters == desired_filters):
+                        self._recommend_filters_synced = True
+                        nav_result["filter_sync"] = {"ok": True, "applied": False,
+                                                     "reason": "preserve_user_filters"}
+                        return nav_result
                     previous, self._filter_stamp = self._filter_stamp, None
                     if (previous is not None and not job_switched and not self._pending_job_switch
                             and desired_filters == self._applied_list_filters and live_stamp() == previous):
@@ -4890,6 +5092,7 @@ class ElectronGreetingLoop:
                     _, disp_zh = self._current_display_info()
                     if flt_res.get("ok"):
                         self._recommend_filters_synced = True
+                        self._filter_job = target_boss_job
                         self._applied_list_filters = dict(desired_filters)
                         stamp = live_stamp()
                         if stamp and (stamp[-1] > 0 or not hr_job.has_active_panel_list_filters(desired_filters)):
@@ -5064,7 +5267,8 @@ class ElectronGreetingLoop:
             self._recommend_job_synced = False
             self._recommend_filters_synced = False
             self._fresh_batch_cards_mono = -999.0
-        self._emit_log("info", "推荐列表已到底，已点击顶部「推荐」，等待新候选人")
+            self._region_proof = None
+        self._emit_log("info", "本批推荐已处理，已刷新列表并重新核对岗位和筛选条件")
         self._interruptible_sleep(1.2)
         return True
 
@@ -5155,8 +5359,13 @@ class ElectronGreetingLoop:
             due_check = getattr(self, "_auto_reply_due", None)
             recovery_due = bool(due_check and due_check())
             if unread <= 0 and not force_scan and not recovery_due:
+                self._unmapped_badge = 0
                 return False
             now_m = self._monotonic()
+            if (not force_scan and not recovery_due and unread > 0
+                    and unread == getattr(self, "_unmapped_badge", 0)
+                    and now_m < getattr(self, "_unmapped_until", 0.0)):
+                return False
             no_progress_until = float(getattr(self, "_auto_reply_no_progress_until", 0.0) or 0.0)
             no_progress_badge = int(getattr(self, "_auto_reply_no_progress_badge", 0) or 0)
             last_interleave = float(getattr(self, "_last_auto_reply_interleave_at", -999.0) or -999.0)
@@ -5225,6 +5434,13 @@ class ElectronGreetingLoop:
             # Record cooldown / boundary timestamps AFTER returning to Recommend page so the
             # window does not get consumed by navigation itself.
             finished_m = self._monotonic()
+            self._unmapped_badge = 0
+            if (unread > 0 and not replied_delta and isinstance(reply_res, dict)
+                    and outcomes and all(isinstance(o, dict) and o.get("reason") in
+                        ("job_not_mapped", "job_mapping_required", "ambiguous_job_title")
+                        for o in outcomes)):
+                self._unmapped_badge = unread
+                self._unmapped_until = finished_m + 180.0
             self._last_auto_reply_interleave_at = finished_m
             if replied_delta > 0:
                 self._auto_reply_no_progress_until = 0.0
@@ -5434,6 +5650,8 @@ class ElectronGreetingLoop:
                     self._emit_log("warning", "run_duration_finish_failed")
 
     def _run(self) -> LoopSummary:
+        self._region_proof = None
+        last_batch_refresh = 0
         self._stage_judged_hashes.clear()
         self._stage_opened_hashes.clear()
         run_id = self._ensure_run_record()
@@ -5509,6 +5727,7 @@ class ElectronGreetingLoop:
                             if overlay is not None:
                                 self._close_resume_overlay(overlay)
                 if force_entry_pending:
+                    self._guard_region()
                     force_entry_pending = False
                     consecutive_greetings = self._run_force_current_resume_entry(
                         summary,
@@ -5534,6 +5753,9 @@ class ElectronGreetingLoop:
                 # Pre-step safety gate before inspecting/scrolling cards
                 self._pre_action_gate_recent()
 
+                if self._wait_parked_renderer(summary):
+                    continue
+                self._waiting_renderer = False
                 # Check unread messages before scanning next batch of recommend cards
                 self._maybe_interleave_auto_reply(summary, trigger="batch_boundary")
 
@@ -5590,6 +5812,7 @@ class ElectronGreetingLoop:
                                 empty_scroll_rounds = 0
 
                         if not need_job_sync_recovery:
+                            self._guard_region(configure=True)
                             cards = self._scan_greeting_cards()
                             self._fresh_batch_cards_mono = self._monotonic()
                             self._fresh_batch_display_stamp = self._current_window_display_stamp()
@@ -5659,6 +5882,7 @@ class ElectronGreetingLoop:
                             mod_retry = self._infer_active_module(state_info)
                             if mod_retry != "recommend" or (layers_retry is not None and layers_retry.recommend_frame is None):
                                 self._ensure_recommend_ready(state_info)
+                            self._guard_region(configure=True)
                             cards = self._scan_greeting_cards()
                             self._fresh_batch_cards_mono = self._monotonic()
                             self._fresh_batch_display_stamp = self._current_window_display_stamp()
@@ -5699,6 +5923,15 @@ class ElectronGreetingLoop:
                             empty_scroll_rounds = 0
                             continue
                         break
+                    # Keep Chromium's accessibility tree bounded. Only rotate after
+                    # exhausting a batch, never mid-card or with a pending receipt.
+                    if (not refreshed_without_progress and not empty_scroll_rounds
+                            and len(cards) >= 15 and summary.viewed - last_batch_refresh >= 8
+                            and not pending_hashes and not getattr(self, "_pending_close", None)):
+                        last_batch_refresh = summary.viewed
+                        if self._refresh_exhausted_recommendations():
+                            refreshed_without_progress = True
+                            continue
                     empty_scroll_rounds += 1
                     if empty_scroll_rounds > self.config.max_scroll_rounds_without_new_cards:
                         # Never clear seen_candidates on refresh. An unchanged batch must terminate.
@@ -5730,6 +5963,8 @@ class ElectronGreetingLoop:
                 empty_scroll_rounds = 0
                 refreshed_without_progress = False
                 for card, visit_key in unseen:
+                    if self._wait_parked_renderer(summary):
+                        break  # Discard stale handles without consuming the candidate.
                     if visit_key in seen_candidates:
                         continue
                     if self.config.quota_store is not None:
@@ -5749,6 +5984,7 @@ class ElectronGreetingLoop:
 
                     with self._ui_lock:
                         self._pre_action_gate_recent()
+                        self._guard_region()
                         seen_candidates.add(visit_key)
                         try:
                             outcome = self._process_single_card(card, candidate_fingerprint(card), summary)

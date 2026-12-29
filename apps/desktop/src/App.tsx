@@ -566,7 +566,7 @@ export function App(): React.JSX.Element {
               if (!['downloading', 'verifying'].includes(progress.stage)) return prev;
               const amount = progress.total_bytes ? progress.percent + '%' : (progress.downloaded_bytes / 1048576).toFixed(1) + ' MB';
               return { ...prev, status: progress.stage, progress, message: progress.stage === 'verifying'
-                ? '正在校验安装包' : (progress.use_alternate ? '备用下载中 ' : '正在下载 ') + amount };
+                ? '正在校验安装包' : (progress.use_alternate ? 'GitHub 备用线路 ' : progress.route === 'github' ? 'GitHub 下载 ' : '平台直连下载 ') + amount };
             });
           }
           const version = upd.latest_version || upd.version;
@@ -974,11 +974,10 @@ export function App(): React.JSX.Element {
   }, [applyBossWindowEvent, platformHydrated, shouldShowAuthGate]);
 
   const handleToggleHudBar = useCallback(
-    async (visible: boolean) => {
+    async (visible: boolean, hosting?: boolean) => {
       try {
-        const next = await ipc.setHudBarVisible(visible);
+        const next = await ipc.setHudBarVisible(visible, hosting);
         setHudVisible(Boolean(next));
-        if (next) void ipc.hudBarAlertPeek(3500).catch(() => {});
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
@@ -1028,7 +1027,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '1.6.65';
+  const appVersion = hostInfo?.app_version ?? '1.6.80';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,

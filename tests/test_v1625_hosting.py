@@ -72,8 +72,16 @@ class HostingImprovements(unittest.TestCase):
     def test_config_persists_and_applies_without_restart(self):
         srv = self.server()
         self.assertTrue(srv._keep_awake)
+        self.assertFalse(srv._prevent_lock)
+        srv._rpc_config_save({"behavior": {"prevent_lock": True}})
+        self.assertTrue(srv._prevent_lock)
+        self.assertTrue(srv._keep_awake)
+        self.assertTrue(srv.provider.get_settings()["settings"]["prevent_lock"])
         srv._rpc_config_save({"behavior": {"keep_awake": False}})
         self.assertFalse(srv._keep_awake)
+        self.assertTrue(srv._rpc_config_get({})["behavior"]["prevent_lock"])
+        srv._rpc_config_save({"behavior": {"prevent_lock": False}})
+        self.assertFalse(srv._prevent_lock)
         self.assertFalse(srv._rpc_config_get({})["behavior"]["keep_awake"])
 
     def test_recall_does_not_suppress_new_turn(self):

@@ -192,6 +192,9 @@ class ChatArchive:
         return {
             "account_key": account_key,
             "conversation_key": conversation_key,
+            **({"followup_day": dialog["_followup_day"]} if dialog.get("_followup_day") else {}),
+            **{k: True for k in ("wechat_exchanged", "phone_exchanged", "resume_exchanged")
+               if (dialog.get("_exchange_flags") or {}).get(k)},
             "source_candidate_name": source_name,
             "source_name_masked": source_name_masked,
             "source_job_title": source_job,
@@ -204,15 +207,21 @@ class ChatArchive:
         record = self._build_metadata_record(scope, dialog, captured_at)
         if record is None:
             return 0
-        semantic = {k: v for k, v in record.items() if k != "captured_at"}
-        digest = hashlib.sha256(
-            json.dumps(semantic, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        ).hexdigest()
         conversation_key = record["conversation_key"]
         with closing(self._connect()) as db, db:
             row = db.execute(
-                "SELECT digest FROM conversations WHERE scope=? AND id=?", (scope, conversation_key),
+                "SELECT digest, payload FROM conversations WHERE scope=? AND id=?", (scope, conversation_key),
             ).fetchone()
+            # A later capture must not erase unacknowledged evidence from the same account.
+            if row and row[1]:
+                pending = json.loads(self.cipher.unprotect(row[1]))
+                for key in ("followup_day", "wechat_exchanged", "phone_exchanged", "resume_exchanged"):
+                    if pending.get(key):
+                        record[key] = pending[key]
+            semantic = {k: v for k, v in record.items() if k != "captured_at"}
+            digest = hashlib.sha256(
+                json.dumps(semantic, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
             if row is not None and row[0] == digest:
                 return 0
             blob = self.cipher.protect(json.dumps(record, ensure_ascii=False).encode("utf-8"))
@@ -287,10 +296,11 @@ class ChatArchive:
                 acknowledged = set()
             delivered = 0
             with db:
-                for conv_id, _, attempts in rows:
+                for conv_id, blob, attempts in rows:
                     if conv_id in acknowledged:
                         db.execute(
-                            "UPDATE conversations SET payload=NULL WHERE scope=? AND id=?", (scope, conv_id),
+                            "UPDATE conversations SET payload=NULL WHERE scope=? AND id=? AND payload=?",
+                            (scope, conv_id, blob),
                         )
                         delivered += 1
                     else:

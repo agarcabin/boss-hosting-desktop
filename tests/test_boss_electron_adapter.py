@@ -998,6 +998,14 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertIsNone(adapter.extract_resume_overlay(recommend_doc, walker=walker).close_button)
         dialog_node.raw_children.pop()
         dialog_node.raw_children.remove(close_group)
+        wide_dialog = dialog_node.CurrentBoundingRectangle
+        dialog_node.CurrentBoundingRectangle = {"x": 393, "y": 123, "width": 2021, "height": 1435}
+        inset = _MockUiaNode(be.CT_GROUP, bounds={"x": 508, "y": 123, "width": 1791, "height": 1435},
+                             children=[close_group])
+        dialog_node.raw_children.append(inset)
+        self.assertIs(adapter.extract_resume_overlay(recommend_doc, walker=walker).close_button, close_group)
+        dialog_node.raw_children.remove(inset)
+        dialog_node.CurrentBoundingRectangle = wide_dialog
         close_group.CurrentClassName = "close-btn"
         shell = _MockUiaNode(be.CT_GROUP, children=[close_group])
         shell.CurrentClassName = "lib-standard-resume"

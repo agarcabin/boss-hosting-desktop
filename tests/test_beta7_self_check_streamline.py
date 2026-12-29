@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import os
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
@@ -38,6 +39,7 @@ EXPECTED_9_SELF_CHECK_IDS = [
     "config",
     "cloud_jobs",
     "boss_published_jobs",
+    "monthly_data",
 ]
 
 
@@ -402,6 +404,7 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
             )
             # Keep operation identity synthetic, too, so the test never probes a live workbench.
             server.operation_counts.workbench = Mock(return_value=1)
+            server.boss.read_current_native_account_id = Mock(return_value="demo-native-id")
             # A failed foreground read must not cancel the rest of self-check.
             server.current_performance.start_snapshot = Mock(return_value=None)
             server.current_performance.awaiting_activation = Mock(return_value=False)
@@ -448,7 +451,7 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
                 self.assertIn("/selector/catalog 返回 5", details["cloud_jobs"])
                 self.assertTrue(details["boss_published_jobs"].startswith("职位管理页已读取 1 个开放岗位"))
                 if not platform_client._china_today_iso().endswith("-01"):
-                    self.assertIn("月报同步未完成", details["boss_published_jobs"])
+                    self.assertIn("月报同步未完成", details["monthly_data"])
                 self.assertNotIn("yesterday_performance", check_ids)
                 self.assertNotIn("desktop_update", check_ids)
 
@@ -474,6 +477,18 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
                 while not any(ev.get("has_update") for ev in update_events) and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertTrue(any(ev.get("latest_version") == "0.3.1-beta.99" for ev in update_events))
+                if os.name == "nt":
+                    # Repeat after a partial result, then after a fully successful one.
+                    server._sync_self_check_history = Mock(return_value={
+                        "ok": True, "uploaded": True, "history_complete": True, "history_days": 2})
+                    count = server.boss.fetch_published_jobs.call_count
+                    cached = server._rpc_system_self_check({"check_updates": False})
+                    self.assertTrue(cached["published_jobs_meta"]["daily_cached"])
+                    again = server._rpc_system_self_check({"check_updates": False})
+                    self.assertTrue(again["performance_sync"]["daily_cached"])
+                    self.assertEqual(server.boss.fetch_published_jobs.call_count, count)
+                    server._sync_self_check_history.assert_called_once()
+
             server.stop_retry_flush_worker()
 
     def test_background_yesterday_performance_respects_self_check_hosting_and_ui_locks(self) -> None:

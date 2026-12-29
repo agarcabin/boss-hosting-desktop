@@ -26,6 +26,125 @@ class TaskbarTests(unittest.TestCase):
     def sync(self):
         self.task._sync(self.button)
 
+    def test_mask_reapplied_after_external_change_and_released_on_secondary(self):
+        w = window()
+        self.button.sync(w, active=True, allow_primary=True)
+        self.tabs.is_concealed.return_value = False
+        self.button.sync(w, active=True, allow_primary=True)
+        self.assertEqual(self.tabs.conceal.call_count, 2)
+        w.is_on_primary_monitor = False
+        self.button.sync(w, active=True)
+        self.tabs.reveal.assert_called_once_with((10, 12))
+        self.assertIsNone(self.button.concealed)
+
+    def test_native_mask_rejects_other_layers_and_rolls_back_alpha_failure(self):
+        tabs = WindowsTabs.__new__(WindowsTabs)
+        tabs.matches = Mock(return_value=True)
+        api = tabs.user = Mock()
+        target = (10, 12)
+        api.IsIconic.return_value = False
+        api.GetWindowLongW.return_value = tabs._layered
+        api.GetPropW.return_value = None
+        with self.assertRaisesRegex(RuntimeError, 'existing_layer'):
+            tabs.conceal(target)
+        api.SetPropW.assert_not_called()
+        def set_style(hwnd, index, style):
+            api.GetWindowLongW.return_value = style
+        def set_marker(hwnd, key, value):
+            api.GetPropW.return_value = value
+            return True
+        api.SetPropW.side_effect = set_marker
+        api.SetWindowLongW.side_effect = set_style
+        api.GetWindowLongW.return_value = 0x120
+        api.SetLayeredWindowAttributes.return_value = False
+        with self.assertRaisesRegex(RuntimeError, 'alpha_failed'):
+            tabs.conceal(target)
+        self.assertEqual(api.GetWindowLongW.return_value, 0x120)
+        api.RemovePropW.assert_called_once_with(10, tabs._marker)
+
+    def test_recover_orphan_only_removes_our_bits(self):
+        tabs = WindowsTabs.__new__(WindowsTabs)
+        tabs.matches = Mock(return_value=True)
+        tabs.change = Mock()
+        api = tabs.user = Mock()
+        api.GetPropW.return_value = tabs._mask & ~0x20
+        api.GetWindowLongW.side_effect = [tabs._mask | 0x100, 0x120]
+        tabs.recover_interrupted((10, 12))
+        api.SetWindowLongW.assert_called_once_with(10, -20, 0x120)
+        tabs.change.assert_called_once_with(10, visible=True)
+
+    def test_explicit_primary_request_and_restore_without_an_active_run(self):
+        self.state[0] = False
+        self.tabs.context.side_effect = lambda hwnd, allow_primary=False: (1, 2, True) if allow_primary else None
+        self.task._thread = Mock()
+        def apply():
+            self.task._sync(self.button)
+        with patch.object(self.task, "refresh", side_effect=apply):
+            self.assertTrue(self.task.set_background(self.state[2]))
+            self.assertTrue(self.task.background)
+            self.sync()
+            self.assertTrue(self.task.set_background(None))
+            self.assertFalse(self.task.background)
+        self.assertEqual(self.tabs.change.call_args_list,
+                         [call(10, visible=False), call(10, visible=True)])
+
+    def test_primary_hiding_expires_on_stop_alert_or_new_binding(self):
+        self.task._thread = Mock()
+        self.tabs.context.side_effect = lambda hwnd, allow_primary=False: (1, 2, True) if allow_primary else None
+        for reason in ("stop", "alert", "pid", "missing", "exit"):
+            with self.subTest(reason=reason):
+                self.state[:] = [False, False, window()]
+                self.tabs.change.reset_mock()
+                with patch.object(self.task, "refresh", side_effect=self.sync):
+                    self.assertTrue(self.task.set_background(self.state[2]))
+                self.state[0] = True
+                self.sync()
+                if reason == "stop":
+                    self.state[0] = False
+                elif reason == "alert":
+                    self.state[1] = True
+                elif reason == "pid":
+                    self.state[2] = window()
+                    self.state[2].pid = 28
+                elif reason == "missing":
+                    self.state[2] = None
+                else:
+                    self.task.release()
+                self.sync()
+                self.assertFalse(self.task.background)
+                self.assertEqual(self.tabs.change.call_args_list,
+                                 [call(10, visible=False), call(10, visible=True)])
+
+    def test_timeout_does_not_apply_late_hide(self):
+        self.task._thread = Mock()
+        self.state[0] = False
+        self.assertFalse(self.task.set_background(self.state[2], timeout=0))
+        self.sync()
+        self.assertFalse(self.task.background)
+        self.tabs.change.assert_not_called()
+
+    def test_sidebar_background_uses_bound_window_without_switching_monitors(self):
+        with tempfile.TemporaryDirectory() as root:
+            srv = _make_server(Path(root))
+            win = window()
+            win.is_visible, win.is_iconic = True, False
+            srv.boss = Mock(bound_window=win)
+            task = srv._taskbar
+            task._thread = Mock()
+            with patch.object(task, "refresh", side_effect=lambda: task._sync(self.button)):
+                result = srv._rpc_run_switch_display({"target": "background", "hwnd": 99})
+                self.assertTrue(result["ok"])
+                self.assertTrue(result["background_hidden"])
+                self.assertFalse(result["on_secondary_display"])
+                self.tabs.change.assert_called_once_with(10, visible=False)
+                result = srv._rpc_run_switch_display({"target": "show_taskbar"})
+                self.assertTrue(result["ok"])
+                self.assertFalse(result["background_hidden"])
+                self.tabs.change.assert_called_with(10, visible=True)
+                win.is_iconic = True
+                self.assertFalse(srv._rpc_run_switch_display({"target": "background"})["ok"])
+                srv.boss.switch_display.assert_not_called()
+
     def test_primary_start_failed_switch_and_manual_moves(self):
         self.tabs.context.return_value = None
         for _ in range(3):
@@ -74,6 +193,7 @@ class TaskbarTests(unittest.TestCase):
         user.GetMonitorInfoW.side_effect = read_info
         for flags, expected in [(1, None), (0, (99, 23, True)), (1, None)]:
             self.assertEqual(tabs.context(10), expected)
+            self.assertEqual(tabs.context(10, allow_primary=True), (99, 23, True))
 
     def test_primary_during_preparation_and_all_hosting_modes(self):
         with tempfile.TemporaryDirectory() as root:

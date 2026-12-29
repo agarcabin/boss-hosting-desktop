@@ -1220,7 +1220,7 @@ class FollowUpController:
             if post_dialog.get("ok") and not post_dialog.get("native_identity_conflict"):
                 post_dialog_for_flags = post_dialog
                 self.auto_reply.sync_opened_dialog_history(
-                    post_dialog,
+                    ear.followup_snapshot(dialog, post_dialog),
                     mapping_info=mapping_info,
                     archive_scope=archive_scope,
                     name_owner=name_owner,
@@ -1676,6 +1676,7 @@ class FollowUpController:
                             res = self.auto_reply._execute_dialog_reply(
                                 dialog,
                                 mapping_info,
+                                followup=True,
                                 force=False,
                                 preview_only=False,
                                 allow_active_mapping_fallback=False,

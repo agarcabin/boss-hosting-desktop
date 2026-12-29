@@ -60,6 +60,8 @@ def _make_server(tmp_dir: Path) -> SidecarServer:
         provider=provider,
         auto_start_monitor=False,
     )
+    # No background report thread or HTTP request may outlive a fixture.
+    server._safe_auto_report = MagicMock()
     server.platform_client._offline_mode = False
     server.platform_client._access_token = "tok-test"
     server.platform_client._user = {"id": 42, "username": "hr_demo", "role": "recruiter"}
@@ -181,7 +183,221 @@ class FakeWalker:
         return self._parent.get(id(el))
 
 
+class TestIndependentJobReadiness(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.server = s = _make_server(self.root)
+        self.client = c = s.platform_client
+        s._published_jobs = [dict(key=f"key{i}", title=f"local{i}", status="active") for i in range(1, 6)]
+        s._published_jobs_meta = {"account_label": "test"}
+        s._published_jobs_date = platform_mod._china_today_iso()
+        c.sync_daily_mappings_batch = MagicMock()
+        self.rows = [dict(boss_job_key=f"key{i}", boss_published_title=f"local{i}", boss_account_label="test",
+            company_id=20, cloud_job_id=i, auto_greet=True, auto_reply=True, greet_target=2) for i in range(1, 6)]
+        self.jobs = [dict(job_id=i, title=f"cloud{i}", status="paused" if i == 3 else "active",
+            wordbook={"id": 100+i} if i in (2, 4, 5) else None, rag_sync={"rag_ready": i in (3, 4)})
+            for i in range(1, 6)]
+        self.catalog()
+        s.auto_reply_controller.start_standalone = MagicMock()
+        s._prepare_hosting_display = MagicMock()
+        s._idle_run_status = MagicMock(return_value={})
+
+    def catalog(self):
+        self.client._request_json = MagicMock(side_effect=[
+            {"items": [dict(company_id=20, company_name="example", jobs=self.jobs)]}, {"items": []}])
+        self.client.get_selector_catalog(include_paused=True)
+
+    def test_scheduled_actions_match_storage_and_snapshot(self):
+        snap = self.server._save_job_configs_internal(self.rows)
+        self.assertEqual((snap["auto_greet_job_count"], snap["auto_reply_job_count"], snap["total_greet_target"]),
+                         (3, 2, 6))
+        rows = self.server._selected_hosting_jobs()
+        self.assertEqual([(r["auto_greet"], r["auto_reply"]) for r in rows],
+                         [(False, False), (True, False), (False, True), (True, True), (True, False)])
+        self.assertEqual(rows[0]["company_name"], "example")
+        self.assertEqual(rows[0]["cloud_job_name"], "cloud1")
+        self.assertEqual(rows[0]["cloud_job_id"], 1)
+        self.assertFalse(self.client.daily_mappings_list()[0]["reply_enabled"])
+        self.jobs[3].update(wordbook=None, rag_sync={"rag_ready":False})
+        self.catalog()
+        refreshed = self.server._selected_hosting_jobs()
+        self.assertFalse(refreshed[3]["auto_reply"] or refreshed[3]["auto_greet"])
+        self.assertTrue(refreshed[1]["auto_greet"])
+
+    def test_unchecked_and_reply_only_do_not_require_any_book(self):
+        s = self.server
+        self.rows[0].update(auto_greet=False, auto_reply=False)
+        s._startup_wordbook = MagicMock(side_effect=AssertionError("no book expected"))
+        out = s._rpc_run_start({"job_configs": [self.rows[0], self.rows[2]]})
+        self.assertEqual(out["detail"], "reply_only_hosting_started")
+        s.auto_reply_controller.start_standalone.assert_called_once()
+        s._startup_wordbook.assert_not_called()
+
+    def test_book_removed_during_start_does_not_block_replies(self):
+        s = self.server
+        s._startup_wordbook = MagicMock(side_effect=platform_mod.PlatformClientError("empty", code="wordbook_empty"))
+        out = s._rpc_run_start({"job_configs": [self.rows[3]]})
+        self.assertEqual(out["detail"], "reply_only_hosting_started")
+        s.auto_reply_controller.start_standalone.assert_called_once()
+
+    def test_missing_primary_and_secondary_books_leave_valid_job(self):
+        s = self.server
+        missing = platform_mod.PlatformClientError("not found", code="wordbook_not_found")
+        s._startup_wordbook = MagicMock(side_effect=[
+            missing, {"job_id": 4, "cache_path": str(self.root/"demo.md")}, missing])
+        class ReachedLedger(Exception):
+            pass
+        with patch.object(ledger, "start", side_effect=ReachedLedger):
+            with self.assertRaises(ReachedLedger):
+                s._rpc_run_start({"job_configs": self.rows, "dry_run": True})
+        self.assertEqual([call.kwargs["job_id"] for call in s._startup_wordbook.call_args_list], [2, 4, 5])
+
+    def test_real_errors_still_block_and_no_action_is_rejected(self):
+        s = self.server
+        with self.assertRaises(protocol.ProtocolError) as err:
+            s._rpc_run_start({"job_configs": self.rows[:1]})
+        self.assertEqual(err.exception.message, "no_hosting_action_selected")
+        s._startup_wordbook = MagicMock(side_effect=platform_mod.PlatformClientError("expired", status_code=401))
+        with self.assertRaises(platform_mod.PlatformClientError):
+            s._rpc_run_start({"job_configs": self.rows})
+        s.auto_reply_controller.start_standalone.assert_not_called()
+
+
+class TestStartupRecovery(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.server = _make_server(self.root)
+        self.server.anomaly_monitor.active_alert_dict = lambda: None
+        self.server._published_jobs_date = platform_mod._china_today_iso()
+        self.server._published_jobs = [{"title": "demo"}]
+        self.server._rpc_schedule_config_save(dict(enabled=True, start_now=True, reply_scope="slots",
+            slots=[dict(id="am", start_time="06:00", end_time="09:00")]))
+        self.now = datetime(2026, 12, 23, 8, 59, 57, tzinfo=CN_TZ)
+
+    def test_transient_platform_failure_rechecks_plan_before_retry(self):
+        s = self.server
+        s.platform_client.verify_schedule_session = MagicMock(side_effect=[
+            platform_mod.PlatformClientError("private", code="network_error", retryable=True), None])
+        s._rpc_run_start = MagicMock()
+        result = s.check_hosting_schedule_tick(now=self.now)
+        self.assertEqual(result["reason"], "platform_unavailable")
+        self.assertIn("自动重试", result["status"]["notice"])
+        s.check_hosting_schedule_tick(now=self.now + timedelta(seconds=4))
+        s._rpc_run_start.assert_not_called()
+        self.assertEqual(s.platform_client.verify_schedule_session.call_count, 1)
+
+    def test_scheduler_fast_recovery_backoff_and_reset(self):
+        s = self.server
+        waits = []
+        def wait(delay):
+            waits.append(delay)
+            if len(waits) == 8:
+                s._hosting_sched_stop.set()
+        s._hosting_sched_wake.wait = wait
+        s.check_hosting_schedule_tick = MagicMock(side_effect=[
+            *[{"action": "start_failed", "reason": "platform_unavailable"}] * 5,
+            {"action": "started"}, {"action": "switch_failed", "reason": "platform_unavailable"}])
+        s._hosting_scheduler_loop()
+        self.assertEqual(waits, [12, 1, 2, 4, 8, 12, 12, 1])
+
+    def test_platform_errors_have_separate_safe_messages(self):
+        s = self.server
+        for code, expected in [(401, "platform_login"), (403, "platform_forbidden"),
+                               (429, "platform_busy"), (503, "platform_unavailable")]:
+            exc = platform_mod.PlatformClientError("private", code="private", status_code=code)
+            result = s._schedule_failure("start_failed", exc, {})
+            self.assertEqual(result["reason"], expected)
+            self.assertNotIn("private", str(result))
+        self.assertNotIn("private", str([e["message"] for e in s._snapshot_logs() if e["component"] == "schedule"]))
+
+    def test_startup_timeouts_apply_to_auth_and_secondary_wordbooks(self):
+        s = self.server
+        c = s.platform_client
+        c._request_json = MagicMock(return_value={})
+        c.verify_schedule_session()
+        self.assertLessEqual(c._request_json.call_args.kwargs["timeout_seconds"], 4)
+        c._request_json.reset_mock()
+        with self.assertRaises(platform_mod.PlatformClientError):
+            s._load_quota_profile({"job_id": 12, "wordbook_id": 3}, scheduled=True)
+        self.assertEqual(c._request_json.call_count, 3)
+        for call in c._request_json.call_args_list:
+            self.assertLessEqual(call.kwargs["timeout_seconds"], 4)
+
+    def test_workbench_cache_reopens_without_native_id_but_records_stay_unbound(self):
+        window = SimpleNamespace(pid=11, hwnd=22)
+        docs = [be.DocumentInfo((1, 2), "file:///app.html#/main/webview", 23),
+                be.DocumentInfo((1, 3), "https://www.zhipin.com/web/client/chat", 23)]
+        def attach(server):
+            adapter = be.BossElectronAdapter(backend=MagicMock())
+            adapter.find_main_windows = lambda *_: [window]
+            adapter.discover_documents = lambda *a, **kw: docs
+            server.boss = adapter
+        with patch.object(be, "_process_birth", return_value=123) as birth, \
+                patch.object(be, "_visible_account_controls", return_value=[]), \
+                patch.object(secrets_dpapi, "dpapi_protect", side_effect=lambda b: b), \
+                patch.object(secrets_dpapi, "dpapi_unprotect", side_effect=lambda b: b):
+            s = self.server
+            attach(s)
+            key = s._daily_check_key()
+            self.assertTrue(key[2].startswith("workbench:"))
+            self.assertEqual(s._read_record_identity(), "")
+            s._daily_check_save(key, "jobs", {"ok": True, "jobs": [{"title": "demo"}]})
+            s._daily_check_save(key, "monthly", {"uploaded": True, "history_complete": True})
+            other = _make_server(self.root)
+            attach(other)
+            read = lambda: other._daily_check_read(other._daily_check_key())
+            self.assertEqual(set(read()), {"jobs", "monthly"})
+            self.assertTrue(other._restore_daily_jobs(read())["daily_cached"])
+            birth.return_value = 124
+            self.assertFalse(read())
+            birth.return_value = 123
+            docs[1].runtime_id = (1, 4)
+            self.assertFalse(read())
+            docs[1].runtime_id = (1, 3)
+            docs.append(docs[1])
+            self.assertIsNone(other._daily_check_key())
+            docs.pop()
+            docs[1].url = "https://www.zhipin.com/web/user/login"
+            self.assertIsNone(other._daily_check_key())
+
+
 class TestHostingScheduleEngine(unittest.TestCase):
+    def test_slot_restricts_only_greetings_and_changes_at_boundary(self):
+        import hosting_schedule as schedule
+        rows=[dict(boss_job_id=k, auto_greet=True, auto_reply=True) for k in ("a","b")]
+        self.assertEqual([r["auto_greet"] for r in schedule.restrict_greetings(rows,["id:b"])],[False,True])
+        self.assertTrue(all(r["auto_reply"] for r in schedule.restrict_greetings(rows,["missing"])))
+        self.assertFalse(any(r["auto_greet"] for r in schedule.restrict_greetings(rows,["missing"])))
+        self.assertTrue(all(r["auto_greet"] for r in rows))
+        with tempfile.TemporaryDirectory() as td:
+            srv = _make_server(Path(td))
+            srv._schedule_can_operate_account = lambda: True
+            srv._has_blocking_anomaly_for_schedule = lambda: False
+            srv._current_hosting_runtime_state = lambda: ("idle", None)
+            srv._schedule_prepare_jobs = MagicMock(return_value=None)
+            srv._schedule_start_mode = MagicMock()
+            srv._schedule_stop_current_hosting = MagicMock()
+            acct=srv._schedule_account_key()
+            slots=[dict(id="am",start_time="09:00",end_time="11:00",job_keys=["id:a"]),
+                   dict(id="late",start_time="10:00",end_time="12:00",job_keys=["id:b"]),
+                   dict(id="all",start_time="11:00",end_time="12:00")]
+            srv.schedule_store.save_config(acct,enabled=True,slots=slots,armed=True)
+            def tick(h):
+                return srv.check_hosting_schedule_tick(now=datetime(2026,12,23,h,30,tzinfo=CN_TZ))
+            self.assertEqual(tick(9)["action"],"started")
+            self.assertEqual(srv._schedule_start_mode.call_args.kwargs["job_keys"],("id:a",))
+            srv._schedule_managed_run=True
+            srv._current_hosting_runtime_state=lambda: ("running","combined")
+            self.assertEqual(tick(10)["action"],"switched_mode")
+            self.assertEqual(srv._schedule_start_mode.call_args.kwargs["job_keys"],("id:a","id:b"))
+            self.assertEqual(tick(10)["action"],"already_running")
+            self.assertEqual(tick(11)["action"],"switched_mode")
+            self.assertNotIn("job_keys",srv._schedule_start_mode.call_args.kwargs)
+
     def test_edit_is_draft_until_explicit_start_in_both_reply_modes(self):
         for scope in ("slots", "all_day"):
             with self.subTest(scope=scope), tempfile.TemporaryDirectory() as td:
@@ -798,6 +1014,7 @@ class TestChatResumeNameErrorAndClose(unittest.TestCase):
         state = {"open": True, "steps": []}
 
         backend = MagicMock()
+        backend.noactivate_window_scope = None  # Exercise the guarded close without a live desktop.
         backend.click_render_point_for_element.side_effect = lambda hwnd, el: (state["steps"].append("render_close") or True)
 
         def fake_esc(hwnd, all_renderers=False):

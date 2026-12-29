@@ -136,6 +136,52 @@ class TestUpdaterLogic(unittest.TestCase):
         self.assertTrue(ok_beta)
         self.assertEqual(reason_beta, "update_available")
 
+    def test_official_installer_races_mirrors_and_rejects_bad_copies(self):
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as tmp:
+            body = b"verified test installer"
+            digest = hashlib.sha256(body).hexdigest()
+            primary = platform_client.DEFAULT_PLATFORM_BASE_URL + "/api/v1/desktop/updates/files/BossHostingDesktop-Setup-1.6.65-x64.exe"
+            feed = dict(source="database", latest_version="1.6.65", channel="stable",
+                        download_url=primary, sha256=digest)
+            calls = []
+            def download(url, dest, headers, timeout, callback):
+                calls.append(url)
+                self.assertNotIn("Authorization", headers)
+                if len(calls) == 1:
+                    dest.write_bytes(b"bad mirror")
+                elif len(calls) == 2:
+                    self.assertFalse(dest.exists())
+                    raise TimeoutError()
+                else:
+                    dest.write_bytes(body)
+            upd = updater.DesktopUpdater(platform_base_url_getter=lambda: platform_client.DEFAULT_PLATFORM_BASE_URL,
+                platform_token_getter=lambda: "synthetic", updates_dir=Path(tmp) / "updates",
+                install_dir=Path(tmp) / "install", current_version="1.6.64", current_channel="stable",
+                http_get_json=lambda *_: feed, http_download=download)
+            info = upd.check_for_updates()
+            def probe(req, **kwargs):
+                if req.has_header("Authorization") or platform_client.DEFAULT_PLATFORM_BASE_URL in req.full_url:
+                    raise AssertionError("unexpected mirror data")
+                if req.full_url.startswith("https://gh-proxy.com/"):
+                    raise TimeoutError()
+                response = MagicMock()
+                response.__enter__.return_value = response
+                response.status = 206
+                response.geturl.return_value = req.full_url
+                response.read.return_value = b"MZ" + bytes(262142)
+                return response
+            with patch.object(updater.urllib.request, "urlopen", side_effect=probe):
+                result = upd.download_and_prepare_update(info)
+            self.assertTrue(calls[0].startswith("https://gh-proxy.org/https://github.com/"))
+            self.assertTrue(calls[1].startswith("https://gh-proxy.com/https://github.com/"))
+            self.assertEqual(calls[2:], [primary])
+            self.assertEqual(result["sha256"], digest)
+            self.assertEqual(result["download_route"], "platform")
+            with patch.object(updater.urllib.request, "urlopen", side_effect=TimeoutError):
+                result = upd.download_and_prepare_update(info)
+            self.assertEqual(calls[3:], [primary])
+
     def test_alternate_download_uses_checked_digest_and_can_retry_primary(self):
         import hashlib
         with tempfile.TemporaryDirectory() as tmp:

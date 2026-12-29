@@ -77,7 +77,7 @@ export function JobsTab({
           comp.jobs,
           q,
           (j) => j.title,
-          (j) => [j.job_code, j.work_location, j.wordbook?.title || ''],
+          (j) => [j.job_code, j.work_location, j.wordbook?.title || '', j.status === 'paused' ? '临时停招' : ''],
         );
         if (matchedJobs.length === 0) return null;
         return { ...comp, jobs: matchedJobs };
@@ -229,6 +229,9 @@ export function JobsTab({
                         >
                           <div className="cloud-job-row__top">
                             <span className="cloud-job-row__title">{job.title}</span>
+                            {job.status === 'paused' && (
+                              <span className="cloud-pill cloud-pill--warn">临时停招</span>
+                            )}
                             {isMapped && (
                               <span className="cloud-pill cloud-pill--ok">
                                 <CheckCircle2 size={10} />

@@ -9,6 +9,7 @@ when a real second screen is active.
 from __future__ import annotations
 
 import ctypes
+import contextlib
 import json
 import os
 import re
@@ -578,8 +579,8 @@ def select_best_display_mode(
         return None
     exact = [(freq, w, h) for (w, h, freq) in supported_modes if w == tw and h == th]
     if exact:
-        # Prefer standard >=60Hz, highest refresh rate among exact matches.
-        freq, w, h = max(exact, key=lambda item: (1 if item[0] >= 60 else 0, item[0]))
+        # The virtual desktop is a capture surface. Avoid rendering at e.g. 240 Hz.
+        freq, w, h = min(exact, key=lambda item: (item[0] < 60, abs(item[0]-60)))
         return {"width": w, "height": h, "frequency": freq, "exact": True}
 
     target_ratio = tw / max(1, th)
@@ -599,7 +600,7 @@ def select_best_display_mode(
             round(abs((item[0] / max(1, item[1])) - target_ratio), 4),
             abs(item[0] * item[1] - target_area),
             0 if item[2] >= 60 else 1,
-            -item[2],
+            abs(item[2] - 60),
         ),
     )
     return {"width": best_w, "height": best_h, "frequency": best_freq, "exact": False}
@@ -849,7 +850,7 @@ def _match_primary_mode(device, primary):
     current = _devmode(device, ENUM_CURRENT_SETTINGS)
     if current is None:
         return dict(changed=False, reason="mode_unreadable")
-    if current.dmPelsWidth == width and current.dmPelsHeight == height:
+    if current.dmPelsWidth == width and current.dmPelsHeight == height and current.dmDisplayFrequency <= 60:
         return dict(changed=False, width=width, height=height, frequency=current.dmDisplayFrequency, exact=True)
     picked = select_best_display_mode(_supported_modes(device), width, height)
     if picked is None:
@@ -941,6 +942,17 @@ def sync_virtual_display_to_primary(
 
     meta = device_metadata if device_metadata is not None else display_device_metadata()
     managed = set(managed_devices) if managed_devices is not None else _managed_virtual_devices()
+
+    # A real secondary takes precedence even if an old virtual output remains connected.
+    if len(secondaries) > 1 and any(
+        not classify_display_device(str(m.get("device") or ""), metadata=meta,
+                                    managed_devices=managed, is_primary=False)["is_virtual"]
+        for m in secondaries
+    ):
+        return {"ok": True, "status": "physical_monitor_untouched", "changed": False,
+                "physical_monitors_untouched": True, "virtual_targets": [],
+                "physical_skipped": [m.get("device") for m in secondaries],
+                "message": "优先使用实体副屏，保持所有显示器原有分辨率"}
 
     if target_device is not None:
         if target_device == primary_device or bool((meta.get(target_device) or {}).get("is_primary_flag")):
@@ -1041,14 +1053,20 @@ def sync_virtual_display_to_primary(
         applied_w, applied_h = v_w, v_h
         res_error = ""
 
-        if not res_exact:
+        current_hz = 0
+        if res_exact:
+            with contextlib.suppress(Exception):
+                current_hz = int(get_current_mode(dev).dmDisplayFrequency)
+        if not res_exact or current_hz > 60:
             try:
                 modes = list(get_supported_modes(dev) or [])
                 picked = select_best_display_mode(modes, p_w, p_h)
-                if picked is None:
+                if res_exact and (not picked or not picked["exact"] or picked["frequency"] != 60):
+                    pass  # Never change resolution just to adjust refresh rate.
+                elif picked is None:
                     res_fallback = True
                     res_error = "no_supported_resolution_mode"
-                elif picked["width"] == v_w and picked["height"] == v_h:
+                elif picked["width"] == v_w and picked["height"] == v_h and not res_exact:
                     res_exact = bool(picked["exact"])
                     res_fallback = not res_exact
                 else:

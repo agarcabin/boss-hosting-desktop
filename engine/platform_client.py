@@ -208,6 +208,16 @@ def _china_today_iso() -> str:
     return datetime.now(timezone(timedelta(hours=8))).date().isoformat()
 
 
+def gate_job_actions(row):
+    # Older saved rows may not carry readiness until the first catalog arrives.
+    # Treat explicit negatives independently, never infer selection from availability.
+    if row.get("wordbook_ready") is False:
+        row.update(auto_greet=False, greet_target=0)
+    if row.get("rag_ready") is False:
+        row.update(auto_reply=False, reply_enabled=False)
+    return row
+
+
 class PlatformClientError(RuntimeError):
     """Structured error raised on platform HTTP or network failures."""
 
@@ -955,6 +965,9 @@ class PlatformClient:
         self._offline_mode: bool = False
         self._active_mapping: dict[str, Any] | None = None
         self._daily_mappings: dict[str, dict[str, Any]] = {}
+        self._selector_jobs = {}
+        self._selector_revision = None
+        self._selector_complete = False
         self._job_sort_order: list[str] = []
         self._active_wordbook: dict[str, Any] | None = None
         self._wordbook_versions: dict[str, dict[str, Any]] = {}
@@ -1149,7 +1162,7 @@ class PlatformClient:
     @property
     def active_mapping(self) -> dict[str, Any] | None:
         with self._lock:
-            return dict(self._active_mapping) if self._active_mapping else None
+            return self.apply_job_readiness(self._active_mapping) if self._active_mapping else None
 
     @property
     def pending_queue_size(self) -> int:
@@ -1344,7 +1357,7 @@ class PlatformClient:
                 return (1_000_000 + orig_idx, orig_idx)
 
             indexed.sort(key=_rank)
-            return [dict(v) for _, v in indexed]
+            return [self.apply_job_readiness(v) for _, v in indexed]
 
     def status(self) -> dict[str, Any]:
         """Return strictly sanitized platform status (never exposes plaintext access token or password)."""
@@ -1365,7 +1378,7 @@ class PlatformClient:
                 "cloud_ai_ready": self.can_use_cloud_ai(),
                 "rag_profile": self.effective_rag_profile(),
                 "cloud_rag_ready": self.can_use_cloud_rag(),
-                "active_mapping": dict(self._active_mapping) if self._active_mapping else None,
+                "active_mapping": self.active_mapping,
                 "daily_mappings": self.daily_mappings_list(),
                 "active_wordbook": dict(self._active_wordbook) if self._active_wordbook else None,
                 "pending_queue_size": len(self._retry_queue),
@@ -1440,7 +1453,7 @@ class PlatformClient:
         }
         return mapping.get(code, f"平台返回错误（{code} / HTTP {status}）")
 
-    def maintain_session(self) -> None:
+    def maintain_session(self, *, timeout_seconds: float = 8) -> None:
         with self._lock:
             if not self.is_authenticated or self._offline_mode or self._logging_out:
                 return
@@ -1448,7 +1461,7 @@ class PlatformClient:
             due = time.monotonic() - self._login_time >= 11 * 3600
         # Validate before proactive renewal so revoked sessions stay revoked.
         try:
-            self._request_json("GET", "/auth/me", timeout_seconds=8, expected_revision=stamp[1])
+            self._request_json("GET", "/auth/me", timeout_seconds=min(timeout_seconds, self.timeout_seconds), expected_revision=stamp[1])
             if due:
                 self._renew_desktop(stamp, token)
         except PlatformClientError as exc:
@@ -1474,7 +1487,7 @@ class PlatformClient:
             stamp, checked = getattr(self, "_verified_session", (None, 0))
             if stamp == self.reply_session_stamp() and time.monotonic() - checked < 60:
                 return
-        self.maintain_session()
+        self.maintain_session(timeout_seconds=4)
 
     def session_monitor(self, stop: threading.Event) -> None:
         delay = backoff = 5
@@ -1984,14 +1997,39 @@ class PlatformClient:
 
     # ------------------------------------------------------------------ Unified Selector, Mappings & Wordbooks
 
-    def get_selector_catalog(self, *, active_only: bool = True) -> dict[str, Any]:
+    def apply_job_readiness(self, mapping):
+        """Return an effective mapping. Bindings survive if one or both actions are unavailable."""
+        row = dict(mapping)
+        job_id = row.get("cloud_job_id") or row.get("job_id")
+        with self._lock:
+            if job_id and self._selector_revision == self._reply_session_revision:
+                selected = self._selector_jobs.get(str(job_id))
+                if selected:
+                    row.update(selected)
+                elif self._selector_complete:
+                    row.update(wordbook_ready=False, rag_ready=False)
+        return gate_job_actions(row)
+
+    def get_selector_catalog(self, *, active_only: bool = True, include_paused: bool = False) -> dict[str, Any]:
+        revision = self.reply_session_stamp()[1]
         resp = self._request_json(
             "GET",
             "/selector/catalog",
-            query={"active_only": "true" if active_only else "false"},
+            query={"active_only": "true" if active_only and not include_paused else "false"},
             auth_required=True,
         )
         items = resp.get("items") if isinstance(resp.get("items"), list) else []
+        if include_paused:
+            # The server's all-status endpoint includes filled roles and inactive companies.
+            visible = []
+            for company in items:
+                if not isinstance(company, dict) or company.get("status", "active") != "active":
+                    continue
+                jobs = [job for job in company.get("jobs") or []
+                        if isinstance(job, dict) and job.get("status", "active") in ("active", "paused")]
+                if jobs:
+                    visible.append(dict(company, jobs=jobs))
+            items = visible
         # The selector describes team publications. Resolve the current actor's
         # effective source by exact wordbook ID, independently of catalog order.
         try:
@@ -2031,6 +2069,31 @@ class PlatformClient:
                     book["effective_source"] = "personal_override"
                 elif source == "team_published":
                     book["effective_source"] = source
+        # The self-check's active-only list must not discard paused jobs from the editor.
+        lookup = {}
+        for company in items:
+            if not isinstance(company, dict):
+                continue
+            for job in company.get("jobs") or []:
+                if not isinstance(job, dict) or not job.get("job_id"):
+                    continue
+                book = job.get("wordbook") or {}
+                rag = job.get("rag_sync") or {}
+                lookup[str(job["job_id"])] = {
+                    "company_id": company.get("company_id"), "company_name": company.get("company_name") or "",
+                    "job_title": job.get("title") or "", "cloud_job_name": job.get("title") or "",
+                    "wordbook_id": book.get("id"),
+                    "wordbook_ready": bool(book.get("id")) and job.get("wordbook_ready") is not False,
+                    "rag_ready": rag.get("rag_ready", job.get("rag_ready")) is True,
+                }
+        with self._lock:
+            if revision != self._reply_session_revision:
+                raise PlatformClientError("登录状态已变化", code="session_changed")
+            if include_paused or self._selector_revision != revision:
+                self._selector_jobs = {}
+                self._selector_complete = include_paused
+            self._selector_jobs.update(lookup)
+            self._selector_revision = revision
         job_count = sum(len(comp.get("jobs") or []) for comp in items if isinstance(comp, dict))
         return {
             "items": items,
@@ -2233,6 +2296,26 @@ class PlatformClient:
             self._persist_session()
         return {"ok": True, "count": len(resp_items), **resp}
 
+    def remove_local_job_card(self, key: str, title: str, label: str) -> None:
+        """Forget only this local binding. Never call the BOSS/cloud job APIs."""
+        with self._lock:
+            def matches(row):
+                if not row or (label and row.get("boss_account_label") not in (None, "", label)):
+                    return False
+                if row.get("boss_job_key"):
+                    return row["boss_job_key"] == key
+                return not key.startswith("manual:") and row.get("boss_published_title") == title
+
+            removed = [t for t, row in self._daily_mappings.items() if matches(row)]
+            for t in removed:
+                del self._daily_mappings[t]
+            if matches(self._active_mapping):
+                self._active_mapping = None
+                self._active_wordbook = None
+            tokens = {key, *("title:" + t for t in removed)}
+            self._job_sort_order = [item for item in self._job_sort_order if item not in tokens]
+            self._persist_session()
+
     def save_local_job_configs(
         self,
         configs: list[dict[str, Any]],
@@ -2274,6 +2357,8 @@ class PlatformClient:
                 merged["auto_greet"] = bool(merged.get("auto_greet", False))
                 merged["greet_target"] = max(0, int(merged.get("greet_target") or 0))
                 self._daily_mappings[title] = merged
+                if (self._active_mapping or {}).get("boss_published_title") == title:
+                    self._active_mapping = dict(merged) if merged.get("job_id") else None
                 saved.append(dict(merged))
             if new_order_keys:
                 for prev_k in self._job_sort_order:
@@ -2316,9 +2401,9 @@ class PlatformClient:
                                 merged_item["auto_reply"] = bool(item.get("reply_enabled", True))
                             else:
                                 merged_item["reply_enabled"] = bool(merged_item["auto_reply"])
-                            merged_item.setdefault("cloud_job_id", item.get("job_id"))
-                            if item.get("job_title") and not merged_item.get("cloud_job_name"):
-                                merged_item["cloud_job_name"] = str(item["job_title"])
+                            merged_item["cloud_job_id"] = item["job_id"]
+                            if item.get("job_title") or item.get("mapped_job_title"):
+                                merged_item["cloud_job_name"] = str(item.get("job_title") or item["mapped_job_title"])
                             self._daily_mappings[title] = merged_item
                     if self._daily_mappings:
                         self._persist_session()
@@ -2336,6 +2421,11 @@ class PlatformClient:
             "items": items,
             "active_mapping": self.active_mapping,
         }
+
+    def sync_boss_region(self, city, district, areas, *, person):
+        return self._request_json("PUT", "/boss-regions",
+                                  body={"city": city, "district": district, "areas": areas},
+                                  operation_person=person, timeout_seconds=3)
 
     def sync_wordbooks(
         self,
@@ -2617,6 +2707,9 @@ class PlatformClient:
         if raw and hr_job.is_hr(raw):
             try:
                 hr_job.parse(raw)
+                # A stale cached comment must not supersede the effective cloud region.
+                if isinstance(cfg.get("list_filters"), dict):
+                    raw = hr_job._LIST_FILTERS_COMMENT_RE.sub("", raw).rstrip()
                 if "<!-- boss_list_filters:" not in raw:
                     return f"{raw}\n\n{lf_comment}\n"
                 return raw
@@ -2760,6 +2853,7 @@ class PlatformClient:
         wordbook_id: int | None = None,
         cache_dir: Path | str | None = None,
         ensure_hr_format: bool = False,
+        startup: bool = False,
     ) -> dict[str, Any]:
         """Fetch live cloud wordbook markdown for the mapped job (personal draft > team published vN)
         and cache it to ``%LOCALAPPDATA%\\BossHostingDesktop\\cloud_wordbooks\\job_<id>.md``.
@@ -2770,17 +2864,29 @@ class PlatformClient:
             int(active_map["job_id"]) if active_map.get("job_id") is not None else None
         )
         resolved_wb_id = int(wordbook_id) if wordbook_id is not None else (
-            int(active_map["wordbook_id"]) if active_map.get("wordbook_id") is not None else None
+            int(active_map["wordbook_id"]) if active_map.get("wordbook_id") is not None
+            and (job_id is None or str(active_map.get("job_id")) == str(resolved_job_id)) else None
         )
         if resolved_job_id is None and resolved_wb_id is None:
             raise ValueError("job_id_or_wordbook_id_required")
 
         matched: dict[str, Any] | None = None
 
+        # A slow alternate endpoint must not multiply the startup delay.
+        deadline = time.monotonic() + 6 if startup else None
+
+        def request(method, path, **kwargs):
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise PlatformClientError("云端词库读取超时", code="network_error", retryable=True)
+                kwargs["timeout_seconds"] = min(remaining, self.timeout_seconds, 4)
+            return self._request_json(method, path, **kwargs)
+
         # 1. Prefer direct detail endpoint when wordbook_id is known (returns both my_override & published)
         if resolved_wb_id is not None:
             try:
-                detail = self._request_json("GET", f"/wordbooks/{resolved_wb_id}", auth_required=True)
+                detail = request("GET", f"/wordbooks/{resolved_wb_id}", auth_required=True)
                 if isinstance(detail, dict) and (
                     detail.get("id") is not None
                     or detail.get("wordbook_id") is not None
@@ -2797,7 +2903,7 @@ class PlatformClient:
         # 2. Fallback / primary lookup via /wordbooks/effective
         if matched is None:
             try:
-                eff_resp = self._request_json("GET", "/wordbooks/effective", auth_required=True)
+                eff_resp = request("GET", "/wordbooks/effective", auth_required=True)
                 eff_items = eff_resp.get("items") if isinstance(eff_resp.get("items"), list) else []
                 for item in eff_items:
                     if not isinstance(item, dict):
@@ -2816,7 +2922,7 @@ class PlatformClient:
 
         # 3. Fallback via GET /wordbooks?job_id=<id> -> optional detail fetch for personal override
         if matched is None and resolved_job_id is not None:
-            list_resp = self._request_json(
+            list_resp = request(
                 "GET",
                 "/wordbooks",
                 query={"job_id": resolved_job_id},
@@ -2832,13 +2938,18 @@ class PlatformClient:
                     if cand_wb_id is not None:
                         resolved_wb_id = int(cand_wb_id)
                         try:
-                            detail = self._request_json("GET", f"/wordbooks/{resolved_wb_id}", auth_required=True)
+                            detail = request("GET", f"/wordbooks/{resolved_wb_id}", auth_required=True)
                             if isinstance(detail, dict) and detail:
                                 matched = detail
-                        except PlatformClientError:
-                            pass
+                        except PlatformClientError as exc:
+                            if startup and exc.status_code not in (403, 404):
+                                raise
                     break
 
+        if matched is not None and resolved_job_id is not None and matched.get("job_id") is not None:
+            if str(matched["job_id"]) != str(resolved_job_id):
+                raise PlatformClientError("云端词库与当前岗位不一致，请重新核对映射",
+                                          status_code=409, code="wordbook_job_mismatch")
         if matched is None:
             raise PlatformClientError(
                 "云端未找到该映射岗位对应的实时词库",
@@ -2889,7 +3000,7 @@ class PlatformClient:
             }
         )
         cfg_with_filters = dict(cfg_json) if isinstance(cfg_json, dict) else {}
-        cfg_with_filters.setdefault("list_filters", resolved_list_filters)
+        cfg_with_filters["list_filters"] = resolved_list_filters
         lf_comment = f"<!-- boss_list_filters: {json.dumps(resolved_list_filters, ensure_ascii=False, sort_keys=True)} -->"
 
         if ensure_hr_format:
@@ -3749,6 +3860,7 @@ class PlatformClient:
         exchanged_wechat: str | None = None,
         exchanged_phone: str | None = None,
         exchanged_resume: str | None = None,
+        followup_day: str | None = None,
         timeout_seconds: float | None = None,
         enqueue_on_failure: bool = True,
         candidate_owner: str | None = None,
@@ -3807,6 +3919,9 @@ class PlatformClient:
             "messages": normalized_msgs,
         }
         extra_exchange_keys: list[str] = []
+        if followup_day:
+            body["followup_day"] = followup_day
+            extra_exchange_keys.append("followup_day")
         for b_key, b_val in (
             ("wechat_exchanged", wechat_exchanged),
             ("phone_exchanged", phone_exchanged),
@@ -4960,12 +5075,27 @@ class PlatformTelemetryReporter:
             self._worker.join(timeout=max(0.1, float(timeout_s)))
 
     def _run_worker(self) -> None:
+        # Retry the persisted event batch, never recreate the event or block the
+        # UI/record queue in a sleep. Shutdown leaves unsent rows in the ledger.
+        retry_at = 0.0
+        failures = 0
         while True:
-            if self._flush_requested.is_set():
+            now = time.monotonic()
+            if (not retry_at and self._flush_requested.is_set()) or (retry_at and now >= retry_at):
                 self._flush_requested.clear()
+                retry_at = 0.0
                 try:
                     self.client.flush_run_telemetry(on_rejected=self._on_warning)
+                    failures = 0
                 except Exception as exc:
+                    if isinstance(exc, (TimeoutError, ConnectionError)) or (
+                        isinstance(exc, PlatformClientError) and exc.status_code not in (401, 403)
+                        and (exc.retryable or exc.code == "network_error")
+                    ):
+                        failures += 1
+                        retry_at = time.monotonic() + min(30, 2 ** min(failures, 5))
+                    else:
+                        failures = 0
                     if self._on_error is not None:
                         try:
                             self._on_error(f"run_telemetry:flush_failed {telemetry_error_summary(exc)}")

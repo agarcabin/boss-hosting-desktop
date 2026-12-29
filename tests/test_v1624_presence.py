@@ -96,3 +96,70 @@ class TestPresence(unittest.TestCase):
             srv._watch_hosting()
         self.assertEqual([f for _, f in events], [0x80000003, 0x80000000])
         self.assertEqual(events[0][0], events[1][0])
+
+
+class LockGuardTests(unittest.TestCase):
+    def setUp(self):
+        from keep_awake import IdleLockGuard
+        self.user = Mock()
+        self.kernel = Mock()
+        self.kernel.GetTickCount.return_value = 45000
+        self.user.GetLastInputInfo.side_effect = lambda p: setattr(p._obj, "tick", self.last_input) or 1
+        self.last_input = 1000
+        self.allowed = Mock(return_value=True)
+        self.interactive = Mock(return_value=True)
+        self.guard = IdleLockGuard(self.user, self.kernel, self.allowed, self.interactive)
+        self.events = []
+        def send(n, ptr, size):
+            event = ptr._obj
+            self.events.append((n, event.kind, event.mouse.flags, event.mouse.dx, event.mouse.dy, event.mouse.data, size))
+            return 1
+        self.user.SendInput.side_effect = send
+
+    def test_inactive_recent_and_rate_limit(self):
+        self.guard.tick(False)
+        self.user.GetLastInputInfo.assert_not_called()
+        self.last_input = 40000
+        self.guard.tick(True)
+        self.last_input = 45001
+        self.guard.tick(True)
+        self.assertFalse(self.events)
+        self.last_input = 5000
+        self.guard.tick(True)
+        self.guard.tick(True)
+        self.assertEqual(self.events[0][:6], (1, 0, 1, 0, 0, 0))
+        self.assertIn(self.events[0][-1], (28, 40))
+        self.assertEqual(len(self.events), 1)
+        self.kernel.GetTickCount.return_value = 66000
+        self.guard.tick(False)
+        self.assertEqual(len(self.events), 1)
+        self.guard.tick(True)
+        self.assertEqual(len(self.events), 2)
+
+    def test_policy_and_secure_desktop(self):
+        self.interactive.return_value = False
+        self.guard.tick(True)
+        self.allowed.assert_not_called()
+        self.interactive.return_value = True
+        self.allowed.return_value = False
+        self.kernel.GetTickCount.return_value = 70000
+        with self.assertRaises(OSError):
+            self.guard.tick(True)
+        self.assertFalse(self.events)
+
+    def test_presence_lifecycle(self):
+        srv = SidecarServer.__new__(SidecarServer)
+        srv.platform_client = Mock()
+        srv.platform_client.candidate_name_scope.return_value = ""
+        srv._presence_stop = Mock()
+        srv._prevent_lock = True
+        srv._keep_awake = False
+        states = ["idle", "starting", "waiting", "greeting_only", "combined", "reply_only",
+                  "paused", "alert", "retrying", "idle"]
+        srv._presence_stop.is_set.side_effect = [False]*len(states)+[True]
+        srv._hosting_snapshot = Mock(side_effect=[(s != "idle", {"state":s}) for s in states])
+        with patch("hosting_sidecar.server.IdleLockGuard") as guard, patch("hosting_sidecar.server.KeepAwake") as power:
+            srv._watch_hosting()
+        self.assertEqual([c.args[0] for c in guard.return_value.tick.call_args_list],
+                         [False]*3+[True]*3+[False]*4)
+        self.assertFalse(any(c.args[0] for c in power.return_value.set_running.call_args_list))

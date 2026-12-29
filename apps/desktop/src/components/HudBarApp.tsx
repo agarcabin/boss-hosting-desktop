@@ -5,7 +5,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BellOff,
-  ChevronUp,
   Monitor,
   Pause,
   Play,
@@ -387,12 +386,7 @@ export function HudBarApp({
     }
   };
 
-  const canRestore = isCriticalAlert || runStatus.on_secondary_display;
   const handleRestorePrimary = async () => {
-    if (!canRestore) {
-      await ipc.setHudBarVisible(false);
-      return;
-    }
     setBusy('restore');
     try {
       if (isCriticalAlert) {
@@ -402,9 +396,13 @@ export function HudBarApp({
           // Fall through to restoreFromHud
         }
       }
-      await ipc.restoreFromHud();
+      const result = await ipc.restoreFromHud();
+      if (result.ok !== false && runStatus.phase === 'idle' && !schedule?.armed) {
+        await ipc.setHudBarVisible(false);
+      }
     } catch {
-      await ipc.setHudBarVisible(false);
+      // Keep the recovery control accessible if the host is reconnecting.
+      void ipc.hudBarAlertPeek(3500).catch(() => {});
     } finally {
       setBusy(null);
     }
@@ -447,7 +445,9 @@ export function HudBarApp({
       normalizedTicker !== normalizedStatusLabel &&
       (isCriticalAlert || normalizedTicker !== '待机中'),
   );
-  const isCollapsedRender = !expanded || (viewportHeight > 0 && viewportHeight <= 24);
+  // Native size can arrive before the HUD event and before IPC hydration.
+  // The strip must never stretch to fill an already expanded window.
+  const isCollapsedRender = viewportHeight > 0 ? viewportHeight <= 24 : !expanded;
 
   if (isCollapsedRender) {
     return (
@@ -528,9 +528,10 @@ export function HudBarApp({
           <span className="hud-metric__k">回</span>
           <strong>{runStatus.stats.replied}</strong>
         </span>
-        <span className="hud-metric hud-metric--review">
-          <span className="hud-metric__k">人</span>
-          <strong>{reviewUnreadCount}</strong>
+        <span className="hud-metric hud-metric--contact" title="本次已交换微信或电话的人数（同一人只计一次）"
+          aria-label={`本次已交换微信或电话 ${runStatus.stats.contact_exchanged ?? 0} 人`}>
+          <span className="hud-metric__k">微</span>
+          <strong>{runStatus.stats.contact_exchanged ?? 0}</strong>
         </span>
       </div>
 
@@ -578,10 +579,10 @@ export function HudBarApp({
           className={`hud-btn ${isCriticalAlert ? 'hud-btn--alert' : 'hud-btn--primary'}`}
           disabled={busy !== null}
           onClick={() => void handleRestorePrimary()}
-          title={isCriticalAlert ? '将 BOSS 召回主屏处理异常' : canRestore ? '切回主屏并恢复侧栏' : '收起悬浮看板'}
+          title={isCriticalAlert ? '将 BOSS 召回主屏处理异常' : runStatus.on_secondary_display ? '切回主屏并恢复侧栏' : '显示 BOSS 窗口、任务栏图标和托管侧栏'}
         >
-          {isCriticalAlert ? <RotateCcw size={11} /> : canRestore ? <Monitor size={11} /> : <ChevronUp size={11} />}
-          <span>{isCriticalAlert ? '召回主屏处理' : canRestore ? '切回主屏' : '收起悬浮'}</span>
+          {isCriticalAlert ? <RotateCcw size={11} /> : <Monitor size={11} />}
+          <span>{isCriticalAlert ? '召回主屏处理' : runStatus.on_secondary_display ? '切回主屏' : '前台运行'}</span>
         </button>
       </div>
     </div>

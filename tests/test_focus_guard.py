@@ -199,7 +199,8 @@ class FocusGuardTests(unittest.TestCase):
         loop.config = SimpleNamespace(focus_timeout_seconds=0.3)
         loop._stop_event = threading.Event()
         loop._pause_event = threading.Event()
-        loop._composition_visible = lambda: True
+        loop._skip_current = threading.Event()
+        loop._composition_visible = Mock(side_effect=AssertionError("background must not query IME"))
         loop._foreground_window = lambda: 9999
         loop._monotonic = Mock(side_effect=[0.0, 0.5, 1.0])
         loop._sleep = Mock(side_effect=AssertionError("zero-focus secondary loop must not sleep for IME"))

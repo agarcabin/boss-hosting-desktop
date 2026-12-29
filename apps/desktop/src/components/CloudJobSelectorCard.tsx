@@ -88,7 +88,7 @@ export function CloudJobSelectorCard({
     }
     const compJobs = matchedComp?.jobs ?? [];
     const matchedJob =
-      compJobs.find((j) => j.job_id === (activeMapping?.job_id ?? jobId)) ?? compJobs[0];
+      compJobs.find((j) => j.job_id === (activeMapping?.job_id ?? jobId)) ?? compJobs.find((j) => j.status !== 'paused');
     if (matchedJob && matchedJob.job_id !== jobId) {
       setJobId(matchedJob.job_id);
       setBossPublishedTitle(
@@ -103,7 +103,7 @@ export function CloudJobSelectorCard({
   );
   const companyJobs = selectedCompany?.jobs ?? [];
   const selectedJob = useMemo(
-    () => companyJobs.find((j) => j.job_id === jobId) ?? companyJobs[0] ?? null,
+    () => companyJobs.find((j) => j.job_id === jobId) ?? companyJobs.find((j) => j.status !== 'paused') ?? null,
     [companyJobs, jobId],
   );
 
@@ -124,8 +124,9 @@ export function CloudJobSelectorCard({
         value: String(job.job_id),
         label: job.title,
         sublabel: job.salary_structure || job.work_location || undefined,
-        badge: job.wordbook ? mappingWordbookLabel(job.wordbook) : '待绑定',
-        badgeTone: job.rag_sync.rag_ready ? 'ok' : 'brand',
+        badge: job.status === 'paused' ? '临时停招' :
+          job.wordbook ? mappingWordbookLabel(job.wordbook) : '待绑定',
+        badgeTone: job.status === 'paused' ? 'warn' : job.rag_sync?.rag_ready ? 'ok' : 'brand',
         keywords: [job.job_code, job.work_location, job.wordbook?.title || ''].filter(Boolean),
       })),
     [companyJobs],
@@ -233,8 +234,10 @@ export function CloudJobSelectorCard({
     const nextCompanyId = Number(rawCompanyId);
     setCompanyId(nextCompanyId);
     const comp = companies.find((c) => c.company_id === nextCompanyId);
-    const firstJob = comp?.jobs[0] ?? null;
+    // Opening a company must never silently bind a paused job.
+    const firstJob = comp?.jobs.find((j) => j.status !== 'paused') ?? null;
     setJobId(firstJob ? firstJob.job_id : '');
+    if (!firstJob) setBossPublishedTitle('');
     if (firstJob) {
       setBossPublishedTitle(firstJob.title);
       void commitMapping(nextCompanyId, firstJob.job_id, firstJob.title);

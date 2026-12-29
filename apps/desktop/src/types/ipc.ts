@@ -229,6 +229,9 @@ export interface JobConfigItem {
   boss_salary?: string;
   boss_job_status?: string;
   company_id: number | null;
+  company_name?: string;
+  wordbook_ready?: boolean;
+  rag_ready?: boolean;
   cloud_job_id: number | null;
   job_id?: number | null;
   cloud_job_name?: string;
@@ -360,7 +363,10 @@ export interface BehaviorConfig {
   boss_window_lost_check_enabled?: boolean;
   exit_with_boss?: boolean;
   keep_awake?: boolean;
+  prevent_lock?: boolean;
+  background_hosting?: boolean;
   secondary_hosting?: boolean;
+  smart_background?: boolean;
   auto_start_tray: boolean;
   check_beta_updates?: boolean;
 }
@@ -428,6 +434,7 @@ export interface ScopedRunMetrics {
   review: number;
   replied: number;
   exchanged?: number;
+  contact_exchanged?: number;
   pending_takeover: number;
 }
 
@@ -448,6 +455,7 @@ export interface TodayStats {
   review_unread?: number;
   review_total?: number;
   exchanged?: number;
+  contact_exchanged?: number;
   pending_takeover?: number;
 }
 
@@ -840,6 +848,7 @@ export interface RunStatusResult {
   total_greet_target?: number;
   current_step: string;
   on_secondary_display: boolean;
+  background_hidden?: boolean;
   display?: 'primary' | 'secondary' | string;
   display_target?: 'primary' | 'secondary';
   monitor_count?: number;
@@ -1054,6 +1063,13 @@ export interface PlatformLoginPrefs {
 }
 
 export interface DailyMappingResult {
+  company_name?: string;
+  mapped_company_name?: string;
+  cloud_job_name?: string;
+  mapped_job_title?: string;
+  job_title?: string;
+  wordbook_ready?: boolean;
+  rag_ready?: boolean;
   id: number;
   mapping_date: string;
   recruiter_id?: number;
@@ -1162,6 +1178,8 @@ export interface SelectorRagSyncInfo {
 }
 
 export interface SelectorJobItem {
+  wordbook_ready?: boolean;
+  rag_ready?: boolean;
   job_id: number;
   job_code: string;
   title: string;
@@ -1251,6 +1269,7 @@ export interface WordbooksSyncResult {
 }
 
 export interface UpdateProgress {
+  route?: 'platform' | 'github' | 'mirror';
   use_alternate?: boolean;
   stage: 'idle' | 'downloading' | 'verifying' | 'ready_to_restart' | 'error' | string;
   version?: string;
@@ -1377,6 +1396,7 @@ export interface ErrorReportFlushResult {
 }
 
 export interface HostingScheduleSlot {
+  job_keys?: string[];
   id: string;
   enabled: boolean;
   start_time: string;

@@ -1,6 +1,6 @@
 import { FocusSafeInput } from './FocusSafeField';
 import { useEffect, useState } from 'react';
-import { Play, Square, Send } from 'lucide-react';
+import { Square, Send } from 'lucide-react';
 import type { FollowupConfig, FollowupDateRange, FollowupStatusResult } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { CollapsibleCard } from './CollapsibleCard';
@@ -68,9 +68,8 @@ function followupStateBadge(state: string): { label: string; tone: 'neutral' | '
   }
 }
 
-export function FollowupPanel({ isGuestOnline, onNotify, hostingRunning }: {
+export function FollowupPanel({ isGuestOnline, onNotify }: {
   isGuestOnline: boolean;
-  hostingRunning: boolean;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }) {
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -154,49 +153,6 @@ export function FollowupPanel({ isGuestOnline, onNotify, hostingRunning }: {
     }
   };
 
-  const handleFollowupStart = async () => {
-    if (isGuestOnline) {
-      onNotify('当前账号无法启动跟进回复', 'warn');
-      return;
-    }
-    if (
-      followupConfig.followup_at_time_enabled &&
-      !isValidFollowupTime(followupConfig.followup_at_time)
-    ) {
-      onNotify('定时跟进时间格式错误，请输入 24 小时制 HH:MM（如 18:00）', 'warn');
-      return;
-    }
-    setBusyAction('followup_start');
-    try {
-      await ipc.followupConfigSave({
-        date_range: followupConfig.date_range,
-        reply_peer_read_unreplied: followupConfig.reply_peer_read_unreplied,
-        reply_we_unreplied: followupConfig.reply_we_unreplied,
-        followup_before_greeting: followupConfig.followup_before_greeting,
-        followup_after_greeting: followupConfig.followup_after_greeting,
-        followup_at_time_enabled: followupConfig.followup_at_time_enabled,
-        ...(isValidFollowupTime(followupConfig.followup_at_time)
-          ? { followup_at_time: followupConfig.followup_at_time.trim() }
-          : {}),
-      });
-      const res = await ipc.followupStart({
-        date_range: followupConfig.date_range,
-        reply_peer_read_unreplied: followupConfig.reply_peer_read_unreplied,
-        reply_we_unreplied: followupConfig.reply_we_unreplied,
-        trigger: 'manual',
-      });
-      setFollowupStatus(res);
-      onNotify(
-        res.already_running ? '跟进回复正在运行中' : res.message || '已启动跟进回复',
-        'info',
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   const handleFollowupStop = async () => {
     setBusyAction('followup_stop');
     try {
@@ -236,13 +192,6 @@ export function FollowupPanel({ isGuestOnline, onNotify, hostingRunning }: {
       ariaLabel="跟进回复面板"
       testId="followup-reply-card"
     >
-      <div className="card-body-toolbar">
-        <span className={`collapsible-card__summary collapsible-card__summary--${followupBadge.tone}`}>
-          {followupRunning
-            ? `${followupBadge.label} · 已跟进 ${followupRepliedTotal}`
-            : followupBadge.label}
-        </span>
-      </div>
       <div className="followup-trigger-box" data-testid="reply-followup-triggers">
         <label className="job-action-check followup-trigger-row">
           <input
@@ -350,22 +299,8 @@ export function FollowupPanel({ isGuestOnline, onNotify, hostingRunning }: {
         </label>
       </div>
 
-      <div className="followup-legend-hint">
-        自动跳过【送达】未读对话，并自动向下翻页扫描设定日期范围内的【已读】未回（询问顾虑并引导加微）与待回复对话
-      </div>
-
-      <div className="followup-action-row">
-        {!followupRunning ? (
-          <button
-            type="button"
-            className="btn btn-primary btn-sm full-width"
-            disabled={busyAction !== null || isGuestOnline || hostingRunning || saving || !loaded}
-            onClick={() => void handleFollowupStart()}
-          >
-            <Play size={13} />
-            {busyAction === 'followup_start' ? '正在启动跟进回复...' : '启动跟进回复'}
-          </button>
-        ) : (
+      {followupRunning && (
+        <div className="followup-action-row">
           <button
             type="button"
             className="btn btn-danger btn-sm full-width"
@@ -377,8 +312,8 @@ export function FollowupPanel({ isGuestOnline, onNotify, hostingRunning }: {
               ? '正在停止跟进...'
               : '停止跟进'}
           </button>
-        )}
-      </div>
+        </div>
+      )}
 
       {followupStatus && (
         <div className="followup-status-box" data-testid="followup-status-box">

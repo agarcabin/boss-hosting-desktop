@@ -240,7 +240,7 @@ export function SearchableSelect({
           >
             {selectedOption ? selectedOption.label : placeholder}
           </span>
-          {selectedOption?.badge && !compact && (
+          {selectedOption?.badge && (!compact || selectedOption.badgeTone === 'warn') && (
             <span className={`sselect__inline-badge sselect__inline-badge--${selectedOption.badgeTone || 'muted'}`}>
               {selectedOption.badge}
             </span>

@@ -218,6 +218,7 @@ class Beta3OverlayCloseAndCanvasTests(unittest.TestCase):
 
         # 2) dismiss_resume_overlay_fallback tries fresh UIA close -> render click -> bg escape
         backend = Mock()
+        backend.noactivate_window_scope = None  # Exercise the guarded foreground fallback.
         backend.click_render_point_for_element.return_value = False
         backend.send_escape_key_message.return_value = False
         backend.send_escape_key_to_renderer.return_value = True

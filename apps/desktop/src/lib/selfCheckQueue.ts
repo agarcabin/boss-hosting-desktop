@@ -16,6 +16,7 @@ export const ORDERED_SELF_CHECK_STEP_IDS = [
   'config',
   'cloud_jobs',
   'boss_published_jobs',
+  'monthly_data',
 ] as const;
 
 export function isBootstrapSelfCheckStep(item: Pick<SelfCheckProgressItem, 'id' | 'key'> | undefined): boolean {
@@ -141,6 +142,10 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
       status: 'pending',
       detail: '等待检查',
       will_navigate: true,
+    },
+    {
+      id: 'monthly_data', key: 'monthly_data', title: '当月数据', label: '当月数据',
+      status: 'pending', detail: '等待检查', will_navigate: true,
     },
   ];
 }

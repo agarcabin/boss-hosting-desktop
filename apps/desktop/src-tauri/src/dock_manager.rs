@@ -906,10 +906,10 @@ impl DockManager {
 
     /// Wake or launch the BOSS official desktop client using Electron single-instance protocol.
     /// Reuses an existing visible/iconic BOSS window when present to avoid duplicate-instance dialogs.
-    pub fn wake_boss_client(&self) -> Result<String, String> {
+    pub fn wake_boss_client(&self, smart: bool) -> Result<String, String> {
         #[cfg(windows)]
         {
-            win_imp::launch_or_wake_boss_client(self)
+            win_imp::launch_or_wake_boss_client(self, smart)
         }
         #[cfg(not(windows))]
         {
@@ -1097,7 +1097,7 @@ pub fn position_hud_bar_window_for_mode(
 #[cfg(windows)]
 pub fn read_hud_cursor_and_monitor(
     hud_hwnd_raw: isize,
-) -> Option<((i32, i32), crate::dock_geometry::MonitorWorkArea)> {
+) -> Option<((i32, i32), crate::dock_geometry::MonitorWorkArea, crate::dock_geometry::Rect)> {
     win_imp::read_hud_cursor_and_monitor(hud_hwnd_raw)
 }
 
@@ -1366,6 +1366,28 @@ mod win_imp {
         // reads must still invalidate the write and be observed on the next pass.
         let gesture = MOVE_SIZE.lock().ok().and_then(|mut events| events.take());
         let (mut boss_running, mut snapshot) = find_boss_main_window();
+        // The sidecar keeps the BOSS HWND rendered for UIA and PrintWindow.
+        // Suppress the dock without unpinning or resizing the capture surface.
+        if let Some(snap) = &snapshot {
+            let boss = HWND(snap.hwnd as *mut c_void);
+            let masked = unsafe {
+                !windows::Win32::UI::WindowsAndMessaging::GetPropW(
+                    boss, w!("BossHostingDesktop.Background.v1"),
+                ).is_invalid()
+            };
+            if masked {
+                let Ok(g) = inner.lock() else { return 150 };
+                let sidebar = HWND(g.sidebar_hwnd as *mut c_void);
+                let hide = !g.standalone_auth && !g.bootstrap_hold;
+                drop(g);
+                if hide {
+                    if unsafe { IsWindowVisible(sidebar).as_bool() } {
+                        unsafe { let _ = ShowWindow(sidebar, SW_HIDE); }
+                    }
+                    return 150;
+                }
+            }
+        }
         let focus = inner.lock().ok().and_then(|mut g| {
             g.take_launch_focus(snapshot.as_ref(), std::time::Instant::now())
         });
@@ -1919,7 +1941,7 @@ mod win_imp {
         }
     }
 
-    pub fn read_hud_cursor_and_monitor(hud_hwnd_raw: isize) -> Option<((i32, i32), MonitorWorkArea)> {
+    pub fn read_hud_cursor_and_monitor(hud_hwnd_raw: isize) -> Option<((i32, i32), MonitorWorkArea, Rect)> {
         unsafe {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_err() {
@@ -1931,7 +1953,9 @@ mod win_imp {
                 HWND::default()
             };
             let mon = read_hud_target_monitor(hwnd, hud_hwnd_raw == 0);
-            Some(((pt.x, pt.y), mon))
+            let mut bounds = RECT::default();
+            GetWindowRect(hwnd, &mut bounds).ok()?;
+            Some(((pt.x, pt.y), mon, Rect::new(bounds.left, bounds.top, bounds.right, bounds.bottom)))
         }
     }
 
@@ -3018,7 +3042,7 @@ mod win_imp {
         (ctx.boss_running, ctx.candidates.into_iter().next())
     }
 
-    pub fn launch_or_wake_boss_client(dock: &super::DockManager) -> Result<String, String> {
+    pub fn launch_or_wake_boss_client(dock: &super::DockManager, smart: bool) -> Result<String, String> {
         let (_, existing) = find_boss_main_window();
         if let Some(snap) = existing {
             if snap.is_iconic {
@@ -3033,12 +3057,12 @@ mod win_imp {
             signal_reconcile_now();
             return Ok(format!("reused_existing_boss_hwnd:{}", snap.hwnd));
         }
-        let path = launch_boss_client()?;
+        let path = launch_boss_client(smart)?;
         dock.request_boss_launch_focus();
         Ok(path)
     }
 
-    pub fn launch_boss_client() -> Result<String, String> {
+    pub fn launch_boss_client(smart: bool) -> Result<String, String> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(custom) = std::env::var("BOSS_ZHIPIN_EXE") {
             if !custom.trim().is_empty() {
@@ -3097,6 +3121,9 @@ mod win_imp {
         };
 
         let mut cmd = std::process::Command::new(&path);
+        if smart {
+            cmd.args(crate::SMART_BOSS_ARGS);
+        }
         if let Some(parent) = path.parent() {
             cmd.current_dir(parent);
         }

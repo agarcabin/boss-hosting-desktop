@@ -115,6 +115,30 @@ class Beta15MetricsAndAlertsTests(unittest.TestCase):
             secrets_store=secrets_dpapi.SecretsStore(self.root / "secrets.dpapi", in_memory=True),
         )
 
+    def test_hud_contacts_exclude_resumes_pending_and_old_phone(self):
+        from unittest.mock import patch
+        srv = self._make_server()
+        now = _cn_now()
+        srv._started_at = now.timestamp() - 60
+        history = []
+        def add(key, **flags):
+            history.append((now.timestamp(), now.date().isoformat(), {
+                "conversation_key": key, "sent_at": now.isoformat(), **flags,
+            }))
+        add("both", wechat_exchanged=True, phone_exchanged=True)
+        add("both", phone_exchanged=True)
+        add("only-phone", phone_exchanged=True)
+        add("only-wechat", wechat_exchanged=True)
+        add("resume", resume_exchanged=True)
+        add("prior", phone_exchanged=True, sent_at=(now - timedelta(days=2)).isoformat())
+        add("prior", resume_exchanged=True)
+        add("pending", wechat_exchanged=True, exchange_action={"kind": "wechat", "state": "exchange_sent"})
+        with patch.object(srv, "_iter_deduped_sent_replies", return_value=history):
+            with contextlib.closing(srv._open_ledger()) as db:
+                session = srv._compute_metrics_by_scope(db, record_owner="demo")["session"]
+        self.assertEqual(session["contact_exchanged"], 3)
+        self.assertEqual(session["exchanged"], 5)
+
     def _make_server(self) -> SidecarServer:
         srv = SidecarServer(
             bearer_token="a" * 64,

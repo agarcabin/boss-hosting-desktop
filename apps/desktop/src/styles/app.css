@@ -4490,8 +4490,10 @@ body.is-hud-window #root {
 }
 
 .hud-strip {
+  position: relative;
   width: 100%;
   height: 100%;
+  max-height: 8px;
   display: flex;
   align-items: stretch;
   border-radius: 0 0 6px 6px;
@@ -4554,8 +4556,8 @@ body.is-hud-window #root {
   18%, 100% { transform: translateX(100%); }
 }
 .hud-strip__status {
-  width: 56px;
-  min-width: 24%;
+  width: 100%;
+  min-width: 0;
   height: 100%;
   flex-shrink: 0;
   border-radius: 0 0 0 5px;
@@ -4593,7 +4595,9 @@ body.is-hud-window #root {
 }
 
 .hud-strip__body {
-  flex: 1;
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4753,8 +4757,8 @@ body.is-hud-window #root {
   color: #4ade80;
 }
 
-.hud-metric--review strong {
-  color: #fbbf24;
+.hud-metric--contact strong {
+  color: #5eead4;
 }
 
 .hud-capsule__stage {
@@ -6312,17 +6316,6 @@ body.is-hud-window #root {
   gap: 8px 14px;
 }
 
-.followup-legend-hint {
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--text-secondary);
-  background: #f8fafc;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 6px 8px;
-  word-break: break-word;
-}
-
 .followup-status-box {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -6708,11 +6701,34 @@ body.is-hud-window #root {
 }
 
 .chat-modal-head {
+  display: flex;
+  flex: none;
+  justify-content: space-between;
   padding: 10px 12px;
   border-bottom: 1px solid var(--border);
   align-items: flex-start;
   gap: 8px;
 }
+
+.chat-modal-close {
+  appearance: none;
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  margin: -3px -4px 0 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-muted);
+  border: 0;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.chat-modal-close:hover { color: var(--text-primary); background: #eef2f6; }
+.chat-modal-close:active { background: #e2e8f0; }
+.chat-modal-close:focus-visible { outline: 2px solid #0f766e; outline-offset: 1px; }
 
 .chat-modal-title-wrap {
   min-width: 0;
@@ -6729,7 +6745,10 @@ body.is-hud-window #root {
   gap: 6px;
 }
 
+.chat-modal-title-row > svg, .chat-modal-title-row > .collapsible-card__summary { flex: none; }
 .chat-modal-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 14px;
   font-weight: 800;
   color: var(--text-primary);
@@ -6949,8 +6968,6 @@ body.is-hud-window #root {
 }
 .hosting-preferences label { white-space: nowrap; }
 .xiaoba-preference label:has(:disabled) { cursor: default; color: var(--text-muted); }
-.xiaoba-preference .schedule-notice { align-items: flex-start; padding: 8px 0; }
-.xiaoba-preference .schedule-notice input { margin-top: 2px; }
 .xiaoba-preference small {
   display: block;
   margin-top: 4px;
@@ -7140,13 +7157,14 @@ body.is-hud-window #root {
 .boss-map-row .greet-target-control { margin-left: 0; }
 .boss-map-row .job-action-check:has(:disabled) { color: var(--text-muted); cursor: default; }
 @container (max-width: 308px) {
-  .boss-mapping-card .card-body-toolbar .btn-inline svg { display: none; }
+  .boss-mapping-card .card-body-toolbar .btn-inline .btn { font-size: 11px; gap: 2px; }
+  .boss-mapping-card .card-body-toolbar .btn-inline svg { display: block; flex: none; width: 13px; height: 13px; }
   .hosting-config .collapsible-card__header { padding-inline: 5px; }
   .hosting-config .collapsible-card__trigger { gap: 3px; }
   .hosting-config .collapsible-card__summary { font-size: 11px; padding-inline: 6px; }
 }
 @container (max-width: 280px) {
-  .boss-mapping-card .card-body-toolbar .btn-inline .btn { font-size: 11px; }
+  .boss-mapping-card .card-body-toolbar .btn-inline .btn { flex-direction: column; font-size: 11px; padding: 5px 0; }
   .boss-map-row .job-hosting-controls { display: grid; grid-template-columns: 1fr 1fr; }
   .boss-map-row .greet-target-control { grid-column: 1 / 3; }
   .boss-map-row .greet-target-control__label { margin-right: auto; }
@@ -7161,6 +7179,30 @@ body.is-hud-window #root {
 }
 .hosting-config .schedule-greet-row { display: block; }
 .hosting-config .schedule-reply-scope { grid-template-columns: auto minmax(0, 1fr); }
+.schedule-job-scope {
+  margin: 6px 0; color: #334155; font-size: 12px;
+  border: 1px solid #d5dee8; border-radius: 8px; background: #fff;
+}
+.schedule-job-scope summary {
+  display: flex; align-items: center; gap: 7px;
+  padding: 7px 9px; list-style: none; cursor: pointer; border-radius: 7px;
+}
+.schedule-job-scope summary::-webkit-details-marker { display: none; }
+.schedule-job-scope summary:hover, .schedule-job-scope[open] summary { background: #effaf8; color: #08756f; }
+.schedule-job-scope summary:focus-visible { outline: 2px solid #0d9488; }
+.scope-arrow { margin-left: auto; }
+.schedule-job-scope[open] .scope-arrow { transform: rotate(180deg); }
+.scope-choices { display: grid; gap: 2px; max-height: 200px; overflow: auto; padding: 4px; }
+.scope-choices label {
+  display: flex; align-items: center; gap: 7px; padding: 6px; border-radius: 5px;
+  white-space: normal; overflow-wrap: anywhere; cursor: pointer;
+}
+.scope-choices label:has(:checked) { background: #e2f6f2; color: #08655f; font-weight: 600; }
+.scope-choices label:has(:disabled) { cursor: default; }
+.scope-choices input { flex: none; margin: 0; accent-color: #0d9488; }
+.schedule-job-scope small, .scope-preview { display: block; color: #576a81; padding: 3px 8px 7px; overflow-wrap: anywhere; }
+.scope-preview { font-size: 11px; }
+.schedule-job-scope[open] + .scope-preview { display: none; }
 .hosting-config .schedule-slot-row { padding: 0; background: none; border: 0; }
 .hosting-config .schedule-slot-list { gap: 7px; }
 .hosting-config .schedule-panel__head .btn { color: var(--brand); border: none; background: transparent; }
@@ -7174,7 +7216,6 @@ body.is-hud-window #root {
   font-size: 13px; font-weight: 500;
 }
 .hosting-config .xiaoba-preference input { order: 1; }
-.hosting-config .xiaoba-preference .schedule-notice { align-items: flex-start; }
 .hosting-config .followup-trigger-row { width: 100%; }
 .hosting-config .followup-trigger-row input { order: 1; }
 .hosting-config .followup-trigger-time-row .job-action-check {
@@ -7202,3 +7243,10 @@ body.is-hud-window #root {
 @media (prefers-reduced-motion: reduce) {
   .hosting-config input, .hosting-config input::before { transition: none !important; }
 }
+
+.boss-map-row__head.editing-name > :is(.mapping-toggle,.boss-map-drag-handle) { display: none; }
+.boss-map-row__head.editing-name > .boss-map-row__title-line { width: 100%; flex: 1; }
+.editing-name .delete-local-card { color: #b42318; background: #fff; border: 1px solid #f3c3bf; gap: 3px; }
+.editing-name .delete-local-card:hover { background: #fff1ef; }
+.mapping-delete-confirm { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; width: 100%; }
+.mapping-delete-confirm span { width: 100%; white-space: normal; overflow-wrap: anywhere; font-size: 12px; line-height: 1.6; }

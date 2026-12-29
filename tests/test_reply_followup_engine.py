@@ -1644,6 +1644,14 @@ class Task4SchedulingAndIPCTests(unittest.TestCase):
                 self.assertTrue(st0["ok"])
                 self.assertEqual(st0["state"], "idle")
 
+                # The completed status precedes the worker's last progress broadcast.
+                # Keep a reference until its final SQLite reads have finished on Windows.
+                workers = []
+                run_once = server.followup_controller.run_once
+                def tracked_run(**kwargs):
+                    workers.append(threading.current_thread())
+                    return run_once(**kwargs)
+                server.followup_controller.run_once = tracked_run
                 started = server._rpc_followup_start({"date_range": "today"})
                 self.assertTrue(started["ok"])
                 # Wait briefly for empty list run to complete
@@ -1652,6 +1660,9 @@ class Task4SchedulingAndIPCTests(unittest.TestCase):
                     time.sleep(0.02)
                 st1 = server._rpc_followup_status({})
                 self.assertEqual(st1["state"], "completed")
+                self.assertEqual(len(workers), 1)
+                workers[0].join(timeout=3)
+                self.assertFalse(workers[0].is_alive())
 
                 stopped = server._rpc_followup_stop({})
                 self.assertTrue(stopped["ok"])

@@ -64,6 +64,59 @@ def _make_server(tmp: Path) -> SidecarServer:
 
 
 class TestBeta17DisplayRecordsAndSelfCheck(unittest.TestCase):
+    def test_daily_cache_scoped_and_delete_local_only(self):
+        from unittest.mock import Mock, patch
+        from hosting_sidecar import server as srvmod
+        with tempfile.TemporaryDirectory() as td, patch.object(secrets_dpapi, "dpapi_protect", side_effect=lambda x:x), \
+                patch.object(secrets_dpapi, "dpapi_unprotect", side_effect=lambda x:x):
+            root = Path(td)
+            s = _make_server(root)
+            s.boss.read_current_native_account_id = Mock(return_value="test-account")
+            key = s._daily_check_key()
+            self.assertTrue(key)
+            jobs = [{"key": i, "title": i, "status": "active"} for i in ("alpha", "beta")]
+            s._daily_check_save(key, "jobs", {"ok": True, "jobs": jobs, "account_label": "test"})
+            s._daily_check_save(key, "monthly", {"uploaded": True})
+            other = _make_server(root)
+            other.boss.read_current_native_account_id = Mock(return_value="test-account")
+            self.assertEqual(other._daily_check_key(), key)
+            self.assertEqual(set(other._daily_check_read(key)), {"jobs", "monthly"})
+            self.assertFalse(other._daily_check_read((key[0], key[1], "different")))
+            self.assertFalse(other._daily_check_read((key[0], "different", key[2])))
+            with patch.object(srvmod.platform_mod, "_china_today_iso", return_value="2088-04-02"):
+                self.assertFalse(other._daily_check_read(other._daily_check_key()))
+            s._restore_daily_jobs(s._daily_check_read(key))
+            s.platform_client._persist_session = Mock()
+            s.platform_client.save_local_job_configs([
+                {"boss_published_title": i, "boss_job_key": i, "auto_greet": True,
+                 "greet_target": 3, "job_id": 11} for i in ("alpha", "beta")], active_title="alpha")
+            payload = {"delete_card_key": "alpha", "boss_account_label": "test"}
+            with self.assertRaises(ValueError):
+                s._rpc_platform_job_configs_save({**payload, "boss_account_label": "other"})
+            with patch.object(s, "is_hosting_active", return_value=True), self.assertRaises(ValueError):
+                s._rpc_platform_job_configs_save(payload)
+            s._rpc_platform_job_configs_save(payload)
+            self.assertNotIn("alpha", s.platform_client._daily_mappings)
+            self.assertIn("beta", s.platform_client._daily_mappings)
+            self.assertFalse(s.platform_client.active_mapping)
+            cached = other._daily_check_read(key)
+            self.assertTrue(cached["monthly"]["uploaded"])
+            other._restore_daily_jobs(cached)
+            self.assertEqual([r["title"] for r in other._cached_open_jobs_list()], ["beta"])
+            other._daily_check_file(key).write_bytes(b"bad cache")
+            self.assertEqual(other._daily_check_read(key), {})
+
+    def test_background_setting_and_legacy_preference(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root/"settings.json").write_text('{"secondary_hosting":true}', encoding="utf8")
+            s = _make_server(root)
+            cfg = s.provider.get_settings()["settings"]
+            self.assertTrue(cfg["background_hosting"])
+            self.assertFalse(cfg["secondary_hosting"])
+            s.provider.save_settings({"background_hosting": False})
+            self.assertFalse(s.provider.get_settings()["settings"]["background_hosting"])
+
     def test_slow_display_switch_never_blocks_schedule_save_or_record_rpcs(self) -> None:
         self.assertIn("run.switch_display", ASYNC_RPC_METHODS)
         with tempfile.TemporaryDirectory() as td:
@@ -76,6 +129,8 @@ class TestBeta17DisplayRecordsAndSelfCheck(unittest.TestCase):
                 release.wait(5.0)
                 return {"ok": True, "display_target": "secondary", "on_secondary_display": True}
 
+            # Keep this transport test independent of the live desktop's UIA latency.
+            srv.boss.detect_state = lambda **_: {"state": "not_running", "main_process_count": 0}
             srv._methods["run.switch_display"] = slow_switch
             s_conn, c_conn = protocol.make_in_memory_pair()
             worker = threading.Thread(target=srv.serve_connection, args=(s_conn,), daemon=True)
@@ -327,8 +382,8 @@ class TestBeta17DisplayRecordsAndSelfCheck(unittest.TestCase):
                 self.assertNotIn(forbidden, combined)
 
     def test_beta_version_alignment(self) -> None:
-        expected = "1.6.65"
-        expected_manifest = "1.6.65.0"
+        expected = "1.6.80"
+        expected_manifest = "1.6.80.0"
         pkg = json.loads((REPO_ROOT / "apps" / "desktop" / "package.json").read_text(encoding="utf-8"))
         pkg_lock = json.loads((REPO_ROOT / "apps" / "desktop" / "package-lock.json").read_text(encoding="utf-8"))
         tauri_conf = json.loads((REPO_ROOT / "apps" / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))

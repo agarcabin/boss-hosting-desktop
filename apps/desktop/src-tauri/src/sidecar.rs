@@ -33,7 +33,8 @@ pub const JOB_PAGING_RPC_TIMEOUT_SECS: u64 = 360;
 /// Record reads surface queue or transport delays sooner.
 pub fn rpc_timeout_for_method(method: &str) -> Duration {
     match method {
-        "system.self_check" | "boss.fetch_published_jobs" | "updater.download" => {
+        "updater.download" => Duration::from_secs(1800),
+        "system.self_check" | "boss.fetch_published_jobs" => {
             Duration::from_secs(JOB_PAGING_RPC_TIMEOUT_SECS)
         }
         "boss.fetch_daily_performance"
@@ -893,6 +894,22 @@ mod win_pipe {
                                     Duration::from_secs(2),
                                 );
                             });
+                        } else if method == "event.boss_render_relaunch" {
+                            // The old process is gone. Launch outside the sidecar job so BOSS
+                            // survives a subsequent desktop exit. Never accept extra arguments.
+                            use tauri::Manager;
+                            let path = std::path::Path::new(params["path"].as_str().unwrap_or(""));
+                            if path.is_absolute() && path.is_file()
+                                && path.file_name().and_then(|n| n.to_str()).unwrap_or("").eq_ignore_ascii_case("boss-zhipin.exe")
+                            {
+                                if let Some(parent) = path.parent() {
+                                    if std::process::Command::new(path).current_dir(parent)
+                                        .args(crate::SMART_BOSS_ARGS).spawn().is_ok()
+                                    {
+                                        app.state::<crate::AppState>().dock.request_boss_launch_focus();
+                                    }
+                                }
+                            }
                         } else if method == "event.boss_workbench_ready" {
                             use tauri::Manager;
                             if let (Some(pid), Some(hwnd)) = (params["pid"].as_u64(), params["hwnd"].as_i64()) {
@@ -1022,7 +1039,8 @@ mod tests {
 
     #[test]
     fn test_rpc_timeout_for_method_grants_two_minutes_to_long_running_rpcs() {
-        for paging_method in ["system.self_check", "boss.fetch_published_jobs", "updater.download"] {
+        assert_eq!(rpc_timeout_for_method("updater.download"), Duration::from_secs(1800));
+        for paging_method in ["system.self_check", "boss.fetch_published_jobs"] {
             assert_eq!(
                 rpc_timeout_for_method(paging_method),
                 Duration::from_secs(360),

@@ -41,6 +41,25 @@ class StartupTests(unittest.TestCase):
         clock.start()
         self.addCleanup(clock.stop)
 
+    def test_restart_before_workbench_ready_and_verify_once(self):
+        s = self.server
+        s._render_startup_pending = True
+        s._render_startup_status = ""
+        s._render_restarting = threading.Event()
+        s._smart_background_enabled = lambda: True
+        s._can_restart_for_rendering = lambda: True
+        s.log = Mock()
+        s.boss.detect_state.side_effect = [workbench(1), {"state": "not_running"},
+                                             workbench(2), workbench(2)]
+        with patch("boss_startup.ensure_rendering", return_value="launched") as start, \
+                patch("boss_startup._inspect", return_value=("ready", None)) as verify:
+            self.assertTrue(s._wait_startup_workbench())
+            start.assert_called_once()
+            verify.assert_called_once()
+        self.assertFalse(s._render_restarting.is_set())
+        self.assertEqual(s._render_startup_status, "restarted")
+        s.emit_event.assert_called_once_with("event.boss_workbench_ready", {"pid": 17, "hwnd": 2})
+
     def test_waits_for_visible_workbench_and_stable_bounds(self):
         s = self.server
         s.boss.detect_state.side_effect = [
@@ -136,3 +155,93 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(stats["sample_count"], 5)
             self.assertEqual(stats["recommended_duration_ms"], 38000)
             self.assertEqual(s._load_timings(s._self_check_timings_path), [30000] * 4 + [240000])
+
+
+class RenderStartupTests(unittest.TestCase):
+    def setUp(self):
+        import boss_startup
+        from types import SimpleNamespace
+        self.bs = boss_startup
+        self.adapter = Mock()
+        self.stop = threading.Event()
+        self.launch = Mock(return_value=1)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.exe = Path(temp.name) / "boss-zhipin.exe"
+        self.exe.touch()
+        self.process = SimpleNamespace(pid=23, exe=self.exe.name, path=str(self.exe))
+        self.win = SimpleNamespace(pid=23, hwnd=99)
+        self.adapter.backend.list_boss_processes.return_value = [self.process]
+        self.adapter.find_recoverable_boss_windows.return_value = [self.win]
+        for name, attr, value in [
+                ("boss_startup._arguments", "args", [str(self.exe)]),
+                ("adapters.boss_electron._process_birth", "birth", 112),
+                ("boss_startup._close_one", "close", True),
+                ("boss_install.same_session", "same", True)]:
+            p = patch(name, return_value=value)
+            setattr(self, attr, p.start())
+            self.addCleanup(p.stop)
+
+    def check(self, allow=True):
+        return self.bs.ensure_rendering(self.adapter, lambda: allow, Mock(), self.stop, self.launch)
+
+    def test_partial_args_restart_and_wait_for_old_process(self):
+        self.args.return_value += list(self.bs.RENDER_ARGS[:2])
+        self.adapter.backend.list_boss_processes.side_effect = [[self.process], [self.process], []]
+        self.assertEqual(self.check(), "launched")
+        self.close.assert_called_once_with(23, 112)
+        self.launch.assert_called_once_with(self.exe)
+        self.adapter.backend.launch_exe.assert_not_called()
+
+    def test_already_enabled_does_not_restart(self):
+        self.args.return_value += ["--disable-features=A,CalculateNativeWinOcclusion,B", *self.bs.RENDER_ARGS[1:]]
+        self.assertEqual(self.check(), "ready")
+        self.close.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_busy_pid_changed_and_child_are_not_closed(self):
+        self.assertEqual(self.check(False), "busy")
+        self.args.return_value.append("--type=renderer")
+        self.assertEqual(self.check(), "unknown")
+        self.args.return_value.pop()
+        self.birth.side_effect = [23, 23, 24]
+        self.assertEqual(self.check(), "changed")
+        self.close.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_unknown_or_multiple_windows_do_not_restart(self):
+        self.adapter.find_recoverable_boss_windows.return_value = [self.win, self.win]
+        self.assertEqual(self.check(), "unknown")
+        self.adapter.backend.list_boss_processes.return_value = []
+        self.assertEqual(self.check(), "absent")
+        self.close.assert_not_called()
+
+    def test_refused_quit_never_launches_a_second_copy(self):
+        self.close.return_value = False
+        with patch("boss_startup.time.monotonic", side_effect=[0, 3]):
+            self.assertEqual(self.check(), "exit_pending")
+        self.launch.assert_not_called()
+
+    def test_guard_blocks_running_paused_anomaly_and_setting_off(self):
+        s = SidecarServer.__new__(SidecarServer)
+        s._smart_background_enabled = Mock(return_value=True)
+        s._desktop_connections = {object()}
+        s._exit_cleaned_up = False
+        s._presence_stop = s._terminating = threading.Event()
+        s._active_run_id = None
+        s._reply_only_hosting_active = False
+        s.auto_reply_controller = Mock()
+        s.followup_controller = Mock()
+        guards = [Mock(return_value=False) for _ in range(4)]
+        (s.has_active_loop, s.auto_reply_controller.is_standalone_active_or_stopping,
+         s.followup_controller.is_running, s._has_blocking_anomaly_for_schedule) = guards
+        self.assertTrue(s._can_restart_for_rendering())
+        for flag in guards:
+            flag.return_value = True
+            self.assertFalse(s._can_restart_for_rendering())
+            flag.return_value = False
+        s._active_run_id = "paused"
+        self.assertFalse(s._can_restart_for_rendering())
+        s._active_run_id = None
+        s._smart_background_enabled.return_value = False
+        self.assertFalse(s._can_restart_for_rendering())

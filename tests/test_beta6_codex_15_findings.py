@@ -1458,11 +1458,17 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                 sleep_fn=lambda _s: None,
                 on_log=lambda _level, message: logs.append(message),
             )
+            from unittest.mock import Mock
+            handoffs = Mock(wraps=ctrl._queue_skipped_handoff)
+            ctrl._queue_skipped_handoff = handoffs
             res = ctrl.process_unread_round(trigger="poll")
             self.assertEqual(res["replied_count"], 0)
             self.assertEqual(len(platform.kb_queries), 0, "Must NEVER query active_mapping KB for missing/unmapped job!")
             self.assertEqual([o["reason"] for o in res["outcomes"]], ["missing_job_title", "job_not_mapped"])
-            self.assertTrue(all(o["action"] == "manual" for o in res["outcomes"]))
+            # Since 1.6.62 the reminder is separate from the manual conversation lock.
+            self.assertEqual([o["action"] for o in res["outcomes"]], ["skipped", "skipped"])
+            self.assertEqual([call.args[-1] for call in handoffs.call_args_list],
+                             ["missing_job_title", "job_not_mapped"])
             diagnostics = [
                 json.loads(message.split(" ", 1)[1])
                 for message in logs if message.startswith("reply_job_diagnostic ")

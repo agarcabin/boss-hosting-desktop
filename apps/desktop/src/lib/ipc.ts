@@ -109,7 +109,8 @@ const LONG_RUNNING_RPC_METHODS = new Set<string>([
 ]);
 
 export function getRpcTimeoutMs(method: string): number {
-  if (method === 'updater.download' || JOB_PAGING_RPC_METHODS.has(method)) return JOB_PAGING_RPC_TIMEOUT_MS;
+  if (method === 'updater.download') return 1_800_000;
+  if (JOB_PAGING_RPC_METHODS.has(method)) return JOB_PAGING_RPC_TIMEOUT_MS;
   return LONG_RUNNING_RPC_METHODS.has(method) ? LONG_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS;
 }
 
@@ -201,6 +202,7 @@ function normalizeScopedMetrics(
     review: num(obj.review, fallback?.review ?? 0),
     replied: num(obj.replied, fallback?.replied ?? 0),
     exchanged: num(obj.exchanged, fallback?.exchanged ?? 0),
+    contact_exchanged: num(obj.contact_exchanged, fallback?.contact_exchanged ?? 0),
     pending_takeover: num(obj.pending_takeover, fallback?.pending_takeover ?? 0),
   };
 }
@@ -309,6 +311,7 @@ export function normalizeRunStatus(
             ? rawStats.takeover
             : (sessionScope?.review ?? fallback.stats.review_unread ?? fallback.stats.review ?? fallback.stats.takeover),
     exchanged: rawStats.exchanged ?? sessionScope?.exchanged ?? fallback.stats.exchanged ?? 0,
+    contact_exchanged: rawStats.contact_exchanged ?? sessionScope?.contact_exchanged ?? fallback.stats.contact_exchanged ?? 0,
     pending_takeover:
       typeof rawStats.pending_takeover === 'number'
         ? rawStats.pending_takeover
@@ -353,6 +356,8 @@ export function normalizeRunStatus(
     phase: rawPhase,
     state: rawPhase,
     on_secondary_display: onSecondary,
+    background_hidden: staleDisplay ? fallback.background_hidden :
+      (raw.background_hidden ?? fallback.background_hidden ?? false),
     display_target: onSecondary ? 'secondary' : 'primary',
     display_revision: staleDisplay ? fallback.display_revision : raw.display_revision ?? fallback.display_revision,
     pause_reason:
@@ -868,9 +873,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '1.6.65',
+        app_version: '1.6.80',
         release_channel: 'stable',
-        sidecar_version: '1.6.65',
+        sidecar_version: '1.6.80',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -1207,6 +1212,10 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           detail: `已拉取 ${previewState.publishedJobs.length} 个已发布在招岗位（账号：演示BOSS账号）`,
           will_navigate: true,
           duration_ms: 420,
+        },
+        {
+          id: 'monthly_data', key: 'monthly_data', title: '当月数据', label: '当月数据',
+          status: 'passed', detail: '今日已完成同步，无需重复读取', will_navigate: false, duration_ms: 1,
         },
       ];
       const checkedAt = new Date().toLocaleTimeString();
@@ -1586,11 +1595,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 
     case 'run.stop':
       previewState.runStatus.phase = 'idle';
+      previewState.runStatus.background_hidden = false;
       previewState.runStatus.current_step = '已安全终止';
       return structuredClone(previewState.runStatus) as T;
 
     case 'run.switch_display': {
       const requested = typeof params.target === 'string' ? params.target : '';
+      if (requested === 'background' || requested === 'show_taskbar') {
+        previewState.runStatus.background_hidden = requested === 'background';
+        return { ...structuredClone(previewState.runStatus), ok: true,
+          message: requested === 'background' ? '已隐藏 BOSS 窗口和任务栏图标' : '已恢复 BOSS 窗口和任务栏图标' } as T;
+      }
+      previewState.runStatus.background_hidden = false;
       const nextSecondary =
         requested === 'secondary'
           ? true
@@ -1949,6 +1965,11 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     }
 
     case 'platform.job_configs.save': {
+      if (params.delete_card_key) {
+        previewState.publishedJobs = previewState.publishedJobs.filter(job =>
+          (job.boss_job_key || job.key) !== params.delete_card_key);
+        params = { ...params, items: previewState.jobConfigs.filter(job => job.boss_job_key !== params.delete_card_key) };
+      }
       const rawItems = Array.isArray(params.items)
         ? (params.items as JobConfigItem[])
         : Array.isArray(params.job_configs)
@@ -2103,7 +2124,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '1.6.65',
+        current_version: '1.6.80',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -2127,18 +2148,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '1.6.65',
+        current_version: '1.6.80',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '1.6.65',
+        latest_version: '1.6.80',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v1.6.65（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v1.6.80（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -2146,12 +2167,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '1.6.65',
+        current_version: '1.6.80',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '1.6.65',
+        latest_version: '1.6.80',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -2161,7 +2182,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '1.6.65',
+        version: '1.6.80',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -2179,7 +2200,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '1.6.65',
+        app_version: '1.6.80',
         release_channel: 'stable',
         pending_count: 0,
         online_ready: true,
@@ -2728,11 +2749,12 @@ export const ipc = {
   runPause: () => rpcCall<RunStatusResult>('run.pause'),
   runResume: () => rpcCall<RunStatusResult>('run.resume'),
   runStop: (endSchedule = false) => rpcCall<RunStatusResult>('run.stop', { end_schedule: endSchedule }),
-  runSwitchDisplay: async (target?: 'primary' | 'secondary') => {
+  runSwitchDisplay: async (target?: 'primary' | 'secondary' | 'background' | 'show_taskbar') => {
     const res = await rpcCall<RunStatusResult>('run.switch_display', { target, source: 'sidebar' });
     if (
       isTauriRuntime() &&
       res.ok !== false &&
+      target !== 'background' && target !== 'show_taskbar' &&
       (target === 'primary' || (!res.on_secondary_display && res.display_target === 'primary'))
     ) {
       await invoke('focus_boss_on_primary').catch(() => {});
@@ -2897,6 +2919,7 @@ export const ipc = {
     boss_account_label?: string;
     mapping_date?: string;
     items: JobConfigItem[];
+    delete_card_key?: string;
     order_only?: boolean;
     order_keys?: string[];
     followup_before_greeting?: boolean;
@@ -2921,6 +2944,7 @@ export const ipc = {
   platformSelectorCatalog: (options?: { active_only?: boolean }) =>
     rpcCall<SelectorCatalogResult>('platform.selector_catalog', {
       active_only: options?.active_only ?? true,
+      include_paused: options?.active_only == null,
     }),
   platformConfirmMapping: (payload: DailyMappingPayload) =>
     rpcCall<DailyMappingResult>(
@@ -2941,9 +2965,9 @@ export const ipc = {
     rpcCall<PlatformRetryQueueFlushResult>('platform.retry_queue.flush'),
 
   // --- Top Floating HUD Bar Window ---
-  setHudBarVisible: async (visible: boolean): Promise<boolean> => {
+  setHudBarVisible: async (visible: boolean, hosting?: boolean): Promise<boolean> => {
     if (isTauriRuntime()) {
-      return invoke<boolean>('set_hud_bar_visible', { visible });
+      return invoke<boolean>('set_hud_bar_visible', { visible, hosting });
     }
     emitPreviewEvent('onHudState', { visible, expanded: false });
     return visible;
@@ -3251,7 +3275,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '1.6.65',
+      app_version: '1.6.80',
       release_channel: 'stable',
       sidecar_connected: true,
       legacy_conflicts: [],
