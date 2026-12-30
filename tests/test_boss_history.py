@@ -55,6 +55,8 @@ class BossHistoryTests(unittest.TestCase):
         self.assertFalse(save(rows[-1:]))
         self.assertFalse(save(rows[:-1]))
         self.assertTrue(save(rows))
+        self.assertTrue(SidecarServer._save_monthly_backfill(
+            server, {"scopes": [{"items": rows}], "skipped_count": 5}, ("synthetic", 1), "2026-12-24"))
         server._save_boss_history.return_value = False
         self.assertFalse(save(rows))
 

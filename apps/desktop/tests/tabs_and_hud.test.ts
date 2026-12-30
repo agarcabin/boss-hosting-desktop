@@ -6,6 +6,17 @@ import { describe, it } from 'node:test';
 const DESKTOP_ROOT = path.resolve(import.meta.dirname, '..');
 
 describe('0.0.1-beta.3 four-tab layout and top floating HUD bar contract', () => {
+  it('defaults the scheduling card to the loaded switch while preserving manual expansion', () => {
+    const tab = fs.readFileSync(path.join(DESKTOP_ROOT, 'src/components/HostingTab.tsx'), 'utf8');
+    assert.match(tab, /const \[scheduleOpen, setScheduleOpen\] = useState<boolean \| undefined>\(undefined\)/);
+    assert.match(tab, /open=\{scheduleOpen \?\? scheduleEnabled\} onToggle=\{setScheduleOpen\}/);
+  });
+
+  it('places the confirmed greeting interval after resume time on the HUD', () => {
+    const hud = fs.readFileSync(path.join(DESKTOP_ROOT, 'src/components/HudBarApp.tsx'), 'utf-8');
+    assert.match(hud, /简历均耗.*招呼均耗.*health\?\.greeting_average == null.*回复成功率/s);
+  });
+
   it('renders the exact 4 primary navigation tabs in strict order: 托管, 招呼, 回复, 设置', () => {
     const appSource = fs.readFileSync(path.join(DESKTOP_ROOT, 'src', 'App.tsx'), 'utf8');
     const navMatch = appSource.match(/<nav className="tab-bar"[\s\S]*?<\/nav>/);
@@ -49,7 +60,7 @@ describe('0.0.1-beta.3 four-tab layout and top floating HUD bar contract', () =>
     const conf = JSON.parse(
       fs.readFileSync(path.join(DESKTOP_ROOT, 'src-tauri', 'tauri.conf.json'), 'utf8'),
     );
-    assert.equal(conf.version, '1.6.80');
+    assert.equal(conf.version, '1.6.112');
     const hudWin = conf.app.windows.find((w: { label?: string }) => w.label === 'hud_bar');
     assert.ok(hudWin, 'tauri.conf.json must define hud_bar window');
     assert.equal(hudWin.alwaysOnTop, true);

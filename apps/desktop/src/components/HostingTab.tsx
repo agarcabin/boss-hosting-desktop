@@ -1,9 +1,12 @@
+import { BossRestartWait } from './BossRestartWait';
+import { waitForBossWindow } from './waitForBossWindow';
 import { useElapsedLabel } from './useElapsedLabel';
 import { GreetingProgress } from './GreetingProgress';
 import { greetingEstimate } from '../lib/greetingEstimate';
-import { checkPresentation, reminderCheck } from '../lib/checkPresentation';
+import { displayChecks, reminderCheck } from '../lib/checkPresentation';
 import { useCheckVisibility } from './useCheckVisibility';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { frontendTiming, type StartupData, type StartupSession } from '../lib/startupCheck';
 import {
   Activity,
   ArrowUpCircle,
@@ -34,10 +37,12 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  AppConfigResult,
   BossPublishedJob,
   BossPublishedJobsResult,
   BossWindowEvent,
   ClearManualReminderScope,
+  CloudMappingReference,
   DailyMappingResult,
   DashboardScope,
   GreetingRecordItem,
@@ -72,12 +77,13 @@ import { formatDisplayTimestamp, resolveExactCandidateName } from '../lib/record
 import { formatAlertCodeLabel, formatPhaseStep } from '../lib/phaseLabel';
 import { formatRecordReason } from '../lib/recordReasons';
 import {
-  advanceVisualQueue,
+  acceptsCheckProgress,
+  checkItemComplete,
   createActiveVisualQueue,
   createSettledVisualQueue,
   deriveVisualSelfCheckItems,
   SELF_CHECK_ALL_PASSED_DWELL_MS,
-  SELF_CHECK_STEP_ANIMATION_MS,
+  interruptedCheck,
   type SelfCheckVisualQueueState,
 } from '../lib/selfCheckQueue';
 import { describeActiveWordbookSource, resolveWordbookVersionText } from '../lib/wordbookNotice';
@@ -100,16 +106,16 @@ const DASHBOARD_SCOPES: ReadonlyArray<{ key: DashboardScope; label: string }> = 
   { key: 'total', label: '累计' },
 ];
 
-// This module is loaded once per desktop WebView session. Keep the automatic startup
-// check marker here so switching tabs and remounting HostingTab cannot trigger another check.
-let startupSelfCheckStarted = false;
-
 // Empty job_keys means all jobs. The mapping still controls each job’s actions.
 function scheduledSlot(slot: HostingScheduleSlot): HostingScheduleSlot {
   return { ...slot, enabled: true, greet_enabled: true, reply_enabled: true };
 }
 
 export interface HostingTabProps {
+  startupSelfCheckStarted: React.RefObject<boolean>;
+  startupSession: StartupSession;
+  onStartupData: (data: StartupData) => void;
+  onConfigLoaded: (config: AppConfigResult) => void;
   enableTour?: boolean;
   recordsAccount: string;
   bossWindow: BossWindowEvent;
@@ -126,6 +132,8 @@ export interface HostingTabProps {
   initialScheduleConfig?: HostingScheduleConfigResult | null;
   hudVisible?: boolean;
   takeoverCount?: number;
+  mappingRequest?: { title: string; serial: number };
+  onIssueChange?: () => void;
   onClearManualReminders?: (scope: ClearManualReminderScope) => Promise<void>;
   onToggleHudBar?: (visible: boolean, hosting?: boolean) => Promise<void>;
   onOpenGreetingRecords?: () => void;
@@ -164,7 +172,73 @@ function lightStatusLabel(status: SelfCheckLightStatus): string {
 }
 
 export function isSelfCheckAllPassed(items: SelfCheckProgressItem[]): boolean {
-  return items.length > 0 && items.every((item) => item.status === 'passed');
+  return items.length > 0 && items.every(checkItemComplete);
+}
+
+// The control row stays in view even while the check card scrolls or collapses.
+function CheckActivity({ checkId, stage, passed, total }: {
+  checkId?: string; stage: string; passed: number; total: number;
+}) {
+  const marks = useRef<Record<string, number>>({});
+  useLayoutEffect(() => {
+    const times: Record<string, number> = { mount_ms: Date.now() };
+    marks.current = times;
+    const frame = window.requestAnimationFrame(() => { times.first_frame_ms = Date.now(); });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (checkId) void ipc.reportCheckPanel(checkId, { ...times, end_ms: Date.now() }).catch(() => {});
+    };
+  }, [checkId]);
+  return (
+    <div className="check-activity" role="status" aria-label="启动自检进行中">
+      <RefreshCw size={13} className="spin" aria-hidden="true" />
+      <strong>自检中</strong>
+      <span>{stage}</span>
+      <span>{passed}/{total}</span>
+      <i aria-hidden="true" onAnimationStart={() => { marks.current.animation_ms ??= Date.now(); }} />
+    </div>
+  );
+}
+
+type CloudRetry = { id: string; read: ReturnType<StartupSession['beginRead']> };
+
+export function canApplyCloudRecovery(pending: CloudRetry | null, ev: SelfCheckProgressEvent): boolean {
+  const recovery = ev.cloud_recovery;
+  return Boolean(pending && recovery && pending.id === recovery.id && pending.read.current() &&
+    !ev.running && ev.items.some(item => item.key === 'cloud_jobs' && item.status === 'passed') &&
+    Array.isArray(recovery.selector_catalog?.items) && recovery.daily_mappings?.ok &&
+    Array.isArray(recovery.daily_mappings.items));
+}
+
+export function CloudReferencePanel({ reference }: { reference?: CloudMappingReference }) {
+  const rows = reference?.items ?? [];
+  const saved = reference?.saved_at ? new Date(reference.saved_at) : null;
+  const timestamp = saved && Number.isFinite(saved.valueOf())
+    ? saved.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+  return (
+    <CollapsibleCard title="云端岗位待确认" icon={<BriefcaseBusiness size={16} />}
+      summary={rows.length ? '仅供查看' : '暂不可托管'} summaryTone="warn" alwaysShowSummary
+      defaultOpen testId="cloud-reference">
+      <div className="selfcheck-progress-hint" role="status">
+        云端确认后才能开始托管。若仍未恢复，请点击「一键自检」。
+      </div>
+      {rows.length > 0 && (
+        <details style={{ overflowWrap: 'anywhere' }}>
+          <summary style={{ cursor: 'pointer' }}>上次确认的映射 · {rows.length} 个岗位{timestamp && ' · ' + timestamp}</summary>
+          <dl style={{ maxHeight: 180, overflowY: 'auto', margin: 0 }}>
+            {rows.map((row, index) => (
+              <React.Fragment key={index}>
+                <dt style={{ marginTop: 8, fontWeight: 600 }}>{row.boss_published_title}</dt>
+                <dd style={{ margin: 0, fontSize: '0.9em' }}>
+                  {[row.company_name, row.job_title].filter(Boolean).join(' · ')}
+                </dd>
+              </React.Fragment>
+            ))}
+          </dl>
+        </details>
+      )}
+    </CollapsibleCard>
+  );
 }
 
 export function resolveDashboardMetrics(
@@ -210,6 +284,10 @@ export function resolveDashboardMetrics(
 }
 
 export function HostingTab({
+  startupSelfCheckStarted,
+  startupSession,
+  onStartupData,
+  onConfigLoaded,
   enableTour = false,
   recordsAccount,
   runStatus,
@@ -225,6 +303,8 @@ export function HostingTab({
   initialScheduleConfig = null,
   hudVisible = false,
   takeoverCount = 0,
+  mappingRequest,
+  onIssueChange,
   onClearManualReminders,
   onToggleHudBar,
   onOpenGreetingRecords,
@@ -274,13 +354,31 @@ export function HostingTab({
   const initialAllGreen = Boolean(
     initialSelfCheckProgress &&
       !initialSelfCheckProgress.running &&
-      isSelfCheckAllPassed(initialSelfCheckProgress.items),
+      initialSelfCheckProgress.complete !== false && isSelfCheckAllPassed(initialSelfCheckProgress.items),
   );
   const [step1Open, setStep1Open] = useState<boolean>(!isActiveRun && !initialAllGreen);
   const [tourStep, setTourStep] = useState<TourStep | null>(null);
   const [step2Open, setStep2Open] = useState<boolean>(!isActiveRun && initialAllGreen);
   const [dashboardOpen, setDashboardOpen] = useState<boolean>(isActiveRun);
   const startMapping = useRef<() => Promise<void>>(null);
+  const controlsRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const controls = controlsRef.current;
+    const shell = controls?.closest<HTMLElement>('.shell-root--drawer');
+    if (!controls || !shell) return;
+    // The progress row and wrapped labels change the space needed for focus and notifications.
+    const measure = () => {
+      const height = controls.getBoundingClientRect().height;
+      if (height) shell.style.setProperty('--hosting-actions-height', Math.ceil(height) + 'px');
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(controls, { box: 'border-box' });
+    return () => {
+      observer.disconnect();
+      shell.style.removeProperty('--hosting-actions-height');
+    };
+  }, []);
   const focusDashboard = () => {
     setDashboardOpen(true);
     requestAnimationFrame(async () => {
@@ -317,7 +415,8 @@ export function HostingTab({
   const [scheduleStatus, setScheduleStatus] = useState<HostingScheduleStatus | null>(
     () => initialScheduleConfig?.status ?? null,
   );
-  const [scheduleOpen, setScheduleOpen] = useState(true);
+  // Until the user toggles the card, follow the loaded schedule, including an async first load.
+  const [scheduleOpen, setScheduleOpen] = useState<boolean | undefined>(undefined);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
   const scheduleWrites = useRef(Promise.resolve());
   const scheduleRevision = useRef(0);
@@ -332,6 +431,7 @@ export function HostingTab({
   const collapseTimerRef = useRef<number | null>(null);
   const bossDownloadPromptedRef = useRef(false);
   const latestBackendSelfCheckRef = useRef<SelfCheckProgressEvent | null>(initialSelfCheckProgress);
+  const activeCheckRef = useRef<string | null>(null);
   const prevPhaseRef = useRef(runStatus.phase);
 
   const recentOutcomes =
@@ -430,7 +530,26 @@ export function HostingTab({
     }
   }, [runStatus.pending_receipts]);
 
-  const [preventLock, setPreventLock] = useState(false);
+  const [mappingFocus, setMappingFocus] = useState<{ title: string; serial: number }>();
+  const lastRequest = useRef(0);
+  const showMapping = useCallback((title: string) => {
+    setOpenMetric(null);
+    if (!isPlatformOnline || isGuestOnline) {
+      onNotify('请先登录有岗位配置权限的账号。', 'warn');
+      return;
+    }
+    setStep2Open(true);
+    setMappingFocus({ title, serial: Date.now() });
+    if (isRunning) onNotify('当前正在托管，请先暂停再修改岗位。', 'info');
+  }, [isPlatformOnline, isGuestOnline, isRunning, onNotify]);
+  useEffect(() => {
+    if (mappingRequest && mappingRequest.serial !== lastRequest.current) {
+      lastRequest.current = mappingRequest.serial;
+      showMapping(mappingRequest.title);
+    }
+  }, [mappingRequest, showMapping]);
+
+  const [preventLock, setPreventLock] = useState(true);
   const [keepAwake, setKeepAwake] = useState<boolean | null>(null);
   const [smartBackground, setSmartBackground] = useState(true);
   const [autoBackground, setAutoBackground] = useState(false);
@@ -440,17 +559,19 @@ export function HostingTab({
     let live = true;
     void ipc.configGet().then(cfg => {
       if (!live) return;
+      onConfigLoaded(cfg);
       setKeepAwake(cfg.behavior.keep_awake ?? true);
-      setPreventLock(cfg.behavior.prevent_lock ?? false);
+      setPreventLock(cfg.behavior.prevent_lock ?? true);
       setAutoBackground(cfg.behavior.background_hosting ?? false);
       setSmartBackground(cfg.behavior.smart_background ?? true);
     }).catch(() => { if (live) onNotify('无法读取托管选项', 'error'); });
     return () => { live = false; };
-  }, [onNotify]);
+  }, [onConfigLoaded, onNotify]);
   const saveOption = async (key: 'keep_awake' | 'prevent_lock' | 'smart_background' | 'background_hosting', checked: boolean) => {
     setSavingPower(true);
     try {
       const cfg = await ipc.configSave({ behavior: { [key]: checked } });
+      onConfigLoaded(cfg);
       if (key === 'keep_awake') setKeepAwake(cfg.behavior.keep_awake ?? checked);
       else if (key === 'prevent_lock') setPreventLock(cfg.behavior.prevent_lock ?? checked);
       else if (key === 'smart_background') setSmartBackground(cfg.behavior.smart_background ?? checked);
@@ -471,13 +592,14 @@ export function HostingTab({
   const [reminderError, setReminderError] = useState('');
   const reminderRequest = useRef(0);
   const reminder = checkResult?.account === reminderAccount ? checkResult.data : null;
-  const checkReminder = useCallback(async (enabled?: boolean, kind: 'exchange' | 'schedule' | 'anomaly' = 'exchange') => {
+  const checkReminder = useCallback(async (enabled?: boolean, kind: 'exchange' | 'schedule' | 'anomaly' | 'job_switch' = 'exchange') => {
     if (!reminderId) return;
     const request = ++reminderRequest.current;
     setReminderBusy(true);
     setReminderError('');
     try {
-      const data = await ipc.xiaobaStatus(reminderId, enabled, kind);
+      const data = await ipc.xiaobaStatus(reminderId, enabled, kind, enabled === undefined
+        ? activeCheckRef.current ?? undefined : undefined);
       if (request === reminderRequest.current) setCheckResult({ account: reminderAccount, data });
     } catch (error) {
       if (request === reminderRequest.current) {
@@ -602,7 +724,41 @@ export function HostingTab({
     activeMapping?.effective_wordbook ??
     null;
 
-  // Hydrate cached open jobs & job configs on mount without triggering any BOSS navigation
+  const startupConfigsReceived = useRef(false);
+  const pendingCloudRetry = useRef<CloudRetry | null>(null);
+  const [cloudFailure, setCloudFailure] = useState<{ reference?: CloudMappingReference } | null>(null);
+  const cloudBlocked = isPlatformOnline && !isGuestOnline && !!cloudFailure;
+  const applyStartupRead = useCallback((
+    read: ReturnType<StartupSession['beginRead']>, data: StartupData,
+  ) => {
+    const accepted = read.accept(data);
+    onStartupData(accepted);
+    const configs = accepted.daily_mappings?.job_configs;
+    if (Array.isArray(configs)) {
+      startupConfigsReceived.current = true;
+      setJobConfigs(configs);
+    }
+  }, [onStartupData]);
+
+  // Only a skipped check lacks a cloud step. Never retry a timed-out
+  // cloud step immediately on the same pipe or overwrite edits from a later session.
+  const loadWithoutSelfCheck = useCallback((read: ReturnType<StartupSession['beginRead']>) => {
+    if (!read.current()) return;
+    void ipc.platformSelectorCatalog().then(selector_catalog =>
+      applyStartupRead(read, { selector_catalog })).catch(() => {});
+    void ipc.platformDailyMappings().then(daily_mappings =>
+      applyStartupRead(read, { daily_mappings })).catch(() => {});
+  }, [applyStartupRead]);
+
+  const activeSessionHydrated = useRef(false);
+  useEffect(() => {
+    if (!isActiveRun || !isPlatformOnline || isGuestOnline || startupSelfCheckStarted.current ||
+        activeSessionHydrated.current) return;
+    activeSessionHydrated.current = true;
+    loadWithoutSelfCheck(startupSession.beginRead(true));
+  }, [isActiveRun, isPlatformOnline, isGuestOnline, startupSelfCheckStarted, loadWithoutSelfCheck, startupSession]);
+
+  // Use the config snapshot returned by the check whenever available.
   const hydrateCachedJobsAndConfigs = useCallback(
     async (cachedFromEvent?: BossPublishedJob[]) => {
       if (Array.isArray(cachedFromEvent) && cachedFromEvent.length > 0) {
@@ -613,7 +769,7 @@ export function HostingTab({
         // different BOSS login.  The startup self-check/fetch supplies the current account's
         // authoritative list and replaces this state.
       }
-      if (isPlatformOnline && !isGuestOnline) {
+      if (isPlatformOnline && !isGuestOnline && !startupConfigsReceived.current) {
         const cfgSnap = await ipc.platformJobConfigsGet().catch(() => null);
         if (cfgSnap?.ok && Array.isArray(cfgSnap.items)) {
           setJobConfigs(cfgSnap.items);
@@ -623,10 +779,16 @@ export function HostingTab({
     [isPlatformOnline, isGuestOnline, onPublishedJobsChange, publishedJobs.length, publishedJobsMeta],
   );
 
-  useEffect(() => {
-    if (!isPlatformOnline || isGuestOnline) return;
-    void hydrateCachedJobsAndConfigs();
-  }, [isPlatformOnline, isGuestOnline]);
+  // Outline and status lights immediately follow the same backend snapshot. Never run a
+  // second timer through a batch of checks that has already completed.
+  const showCheckProgress = useCallback((ev: SelfCheckProgressEvent) => {
+    if (!ev.cloud_recovery &&
+        !acceptsCheckProgress(activeCheckRef.current, latestBackendSelfCheckRef.current, ev)) return false;
+    latestBackendSelfCheckRef.current = ev;
+    setSelfCheckProgress(ev);
+    setVisualQueue(createSettledVisualQueue(ev.items));
+    return true;
+  }, []);
 
   // Listen to real-time `event.self_check_progress` push events from sidecar
   useEffect(() => {
@@ -635,17 +797,19 @@ export function HostingTab({
 
     const applyProgress = (ev: SelfCheckProgressEvent) => {
       if (!active || !ev || !Array.isArray(ev.items)) return;
-      latestBackendSelfCheckRef.current = ev;
-      setSelfCheckProgress(ev);
-      setVisualQueue((prev) => {
-        if (prev.animating) {
-          return advanceVisualQueue(prev, ev.items, Date.now(), SELF_CHECK_STEP_ANIMATION_MS);
-        }
-        if (ev.running && prev.backendItems.length === 0) {
-          return createActiveVisualQueue(Date.now(), ev.items);
-        }
-        return prev.settled ? createSettledVisualQueue(ev.items) : prev;
-      });
+      if (ev.cloud_recovery) {
+        const pending = pendingCloudRetry.current;
+        if (!pending || !canApplyCloudRecovery(pending, ev)) return;
+        pendingCloudRetry.current = null;
+        applyStartupRead(pending.read, ev.cloud_recovery);
+        setCloudFailure(null);
+        setSelfCheck(prev => prev ? {
+          ...prev, ok: ev.ok === true, check_items: ev.items, cloud_jobs_meta: { ok: true },
+          cloud_retry_id: undefined, cloud_reference: undefined,
+        } : prev);
+        onNotify('云端岗位已重新同步', 'info');
+      }
+      if (!showCheckProgress(ev)) return;
       const cached = ev.cached_open_jobs ?? ev.published_jobs;
       if (!ev.running && Array.isArray(cached) && cached.length > 0) {
         onPublishedJobsChange(cached, publishedJobsMeta);
@@ -664,56 +828,38 @@ export function HostingTab({
       active = false;
       unlisten?.();
     };
-  }, [onPublishedJobsChange, publishedJobsMeta]);
+  }, [onPublishedJobsChange, publishedJobsMeta, applyStartupRead, onNotify, showCheckProgress]);
 
   // Fallback polling of `system.self_check_status` while self-check is running
   useEffect(() => {
     if (busyAction !== 'check') return;
     let active = true;
+    let polling = false;
     const id = window.setInterval(() => {
+      if (polling || !latestBackendSelfCheckRef.current?.running) return;
+      polling = true;
       void ipc
         .systemSelfCheckStatus()
         .then((snap) => {
-          if (active && snap && Array.isArray(snap.items) && snap.items.length > 0) {
-            latestBackendSelfCheckRef.current = snap;
-            setSelfCheckProgress(snap);
-            setVisualQueue((prev) =>
-              prev.animating
-                ? advanceVisualQueue(prev, snap.items, Date.now(), SELF_CHECK_STEP_ANIMATION_MS)
-                : prev,
-            );
+          if (active && snap && !snap.cloud_recovery && Array.isArray(snap.items) && snap.items.length > 0) {
+            showCheckProgress(snap);
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => { polling = false; });
     }, 450);
     return () => {
       active = false;
       window.clearInterval(id);
     };
-  }, [busyAction]);
-
-  // Controlled visual pacing ticker (animation-first, reality-gated: ~460ms per passed item)
-  useEffect(() => {
-    if (!visualQueue.animating) return;
-    const id = window.setInterval(() => {
-      const latest = latestBackendSelfCheckRef.current;
-      setVisualQueue((prev) =>
-        advanceVisualQueue(
-          prev,
-          latest?.items ?? null,
-          Date.now(),
-          SELF_CHECK_STEP_ANIMATION_MS,
-        ),
-      );
-    }, 80);
-    return () => window.clearInterval(id);
-  }, [visualQueue.animating]);
+  }, [busyAction, showCheckProgress]);
 
   // Dwell 700ms on the green "自检全部通过" banner before auto-collapsing Step 1 & expanding Step 2
   useEffect(() => {
     const latest = latestBackendSelfCheckRef.current ?? selfCheckProgress;
-    if (!visualQueue.visualAllPassed || visualQueue.animating || reminderBusy) return;
-    if (latest?.running) return;
+    if (cloudBlocked || !visualQueue.visualAllPassed || visualQueue.animating || reminderBusy) return;
+    if (busyAction === 'check' || latest?.running || latest?.ok === false || latest?.complete === false ||
+        reminderItem?.status === 'failed') return;
     const key = `${latest?.checked_at ?? ''}:${visualQueue.backendItems.length}`;
     if (!key || autoTransitionedKeyRef.current === key) return;
     autoTransitionedKeyRef.current = key;
@@ -731,7 +877,7 @@ export function HostingTab({
       }
       void hydrateCachedJobsAndConfigs(cached);
     }, SELF_CHECK_ALL_PASSED_DWELL_MS);
-  }, [reminderBusy, visualQueue.visualAllPassed, visualQueue.animating, visualQueue.backendItems.length, selfCheckProgress, hydrateCachedJobsAndConfigs, isActiveRun]);
+  }, [busyAction, cloudBlocked, reminderBusy, reminderItem?.status, visualQueue.visualAllPassed, visualQueue.animating, visualQueue.backendItems.length, selfCheckProgress, hydrateCachedJobsAndConfigs, isActiveRun]);
 
   useEffect(() => {
     return () => {
@@ -778,19 +924,15 @@ export function HostingTab({
 
   const isSelfCheckRunning =
     busyAction === 'check' || Boolean(selfCheckProgress?.running) || visualQueue.animating;
-  const checks = lightItems.map(checkPresentation);
-  if (lightItems.length && reminderItem) {
-    if (!reminderBusy) checks.push(reminderItem);
-    else if (!checks.some(item => item.status === 'running' || item.status === 'pending')) {
-      checks.push(checkPresentation({ ...reminderItem, status: 'running', detail: '' }));
-    }
-  }
-  const allSelfCheckPassed = isSelfCheckAllPassed(checks) && !isSelfCheckRunning && !reminderBusy;
-  const selfCheckPassedCount = checks.filter(item => item.status === 'passed').length;
+  const checks = displayChecks(lightItems, reminderItem, Boolean(reminderAccount && reminderBusy));
+  const allSelfCheckPassed = !cloudBlocked && selfCheckProgress?.ok !== false && selfCheckProgress?.complete !== false && isSelfCheckAllPassed(checks) && !isSelfCheckRunning && !reminderBusy;
+  const selfCheckPassedCount = checks.filter(checkItemComplete).length;
+  const pendingCheck = checks.find(item => item.status === 'passed' && !checkItemComplete(item));
   const selfCheckTotalCount = checks.length;
-  const currentCheck = checks.find(item => item.status === 'running') ?? checks.find(item => item.status === 'failed');
+  const currentCheck = checks.find(item => item.status === 'running' && item.id !== 'xiaoba') ??
+    checks.find(item => item.status === 'running') ?? checks.find(item => item.status === 'failed');
   const checkListRef = useCheckVisibility(step1Open, isSelfCheckRunning, currentCheck?.id);
-  const selfCheckSummaryText = `检测通过 ${selfCheckPassedCount}/${selfCheckTotalCount}`;
+  const selfCheckSummaryText = `${pendingCheck && !isSelfCheckRunning ? '已完成' : '检测通过'} ${selfCheckPassedCount}/${selfCheckTotalCount}`;
 
   const secondaryCheckItem = selfCheck?.items.find((item) => item.key === 'secondary_display');
   const secondaryDisplayAvailable: boolean | null =
@@ -838,13 +980,8 @@ export function HostingTab({
   const handleWakeBoss = async () => {
     setBusyAction('wake');
     try {
-      await ipc.wakeBossClient();
-      try {
-        await ipc.systemWakeBoss();
-      } catch {
-        // Host launch already triggered; ignore if sidecar is still connecting.
-      }
-      onNotify('已发送打开 BOSS 客户端指令', 'info');
+      await waitForBossWindow(ipc, true);
+      onNotify('BOSS 主窗口已打开', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -873,7 +1010,7 @@ export function HostingTab({
         }
       }
       if (res.ok && res.total_count > 0) {
-        onNotify(`已拉取 ${res.total_count} 个 BOSS 已发布岗位`, 'info');
+        onNotify(res.message || `已拉取 ${res.total_count} 个 BOSS 已发布岗位`, res.partial ? 'warn' : 'info');
       } else {
         onNotify(res.message || '暂未读取到已发布岗位', res.ok ? 'warn' : 'error');
       }
@@ -884,9 +1021,11 @@ export function HostingTab({
     }
   };
 
-  const handleSelfCheck = async (startup = false) => {
-    if (isRunning) return;
-    if (!reminderBusy && !startup) void checkReminder();
+  const handleSelfCheck = async (startup = false, recoveryId?: string) => {
+    if (isRunning || activeCheckRef.current) return;
+    const checkId = crypto.randomUUID();
+    const revision = stopRevision.current;
+    activeCheckRef.current = checkId;
     if (collapseTimerRef.current !== null) {
       window.clearTimeout(collapseTimerRef.current);
       collapseTimerRef.current = null;
@@ -897,20 +1036,58 @@ export function HostingTab({
     const startedQueue = createActiveVisualQueue(Date.now());
     setVisualQueue(startedQueue);
     latestBackendSelfCheckRef.current = {
+      check_id: checkId,
       ok: null,
       running: true,
       checked_at: '',
       items: startedQueue.backendItems,
     };
+    setSelfCheckProgress(latestBackendSelfCheckRef.current);
+    pendingCloudRetry.current = null;
+    const read = isPlatformOnline && !isGuestOnline ? startupSession.beginRead(true) : null;
+    startupConfigsReceived.current = false;
     try {
-      const result = await ipc.systemSelfCheck({
+      const pending = ipc.systemSelfCheck({
         startup,
+        include_startup_data: !!read,
+        frontend_timing: frontendTiming(startup ? startupSession.marks : undefined),
+        check_id: checkId,
+        recovery_id: recoveryId,
         include_screenshot: true,
         fetch_jobs: true,
         sync_performance: true,
         verify_display_switch: false,
         check_updates: false,
       });
+      if (!reminderBusy && !startup) void checkReminder();
+      const result = await pending;
+      if (revision !== stopRevision.current) return;
+      if (read) {
+        if (!read.current()) return;
+        if (result.cloud_jobs_meta?.ok === false || result.cloud_reference || result.cloud_retry_id) {
+          setCloudFailure({ reference: result.cloud_reference });
+          if (result.cloud_retry_id) pendingCloudRetry.current = { id: result.cloud_retry_id, read };
+        } else if (result.cloud_jobs_meta?.ok === true || result.selector_catalog || result.daily_mappings) {
+          applyStartupRead(read, result);
+          if (result.cloud_jobs_meta?.ok === true || (result.selector_catalog && result.daily_mappings?.ok)) {
+            setCloudFailure(null);
+          }
+        } else if (startup && !result.cancelled) {
+          loadWithoutSelfCheck(read);
+        }
+      }
+      if (result.cancelled) {
+        const stopped: SelfCheckProgressEvent = {
+          ok: false, running: false, checked_at: result.checked_at,
+          items: result.items.map(item => ({ ...item, id: item.key, title: item.label, status: 'failed' as const })),
+        };
+        latestBackendSelfCheckRef.current = stopped;
+        setSelfCheckProgress(stopped);
+        setSelfCheck(result);
+        setVisualQueue(createSettledVisualQueue(stopped.items));
+        onNotify('已取消等待，本次自检已停止', 'info');
+        return;
+      }
       const hostingBlock = result.items.find((item) => item.key === 'hosting_run_active');
       if (hostingBlock) {
         onNotify(hostingBlock.detail, 'warn');
@@ -918,12 +1095,8 @@ export function HostingTab({
         return;
       }
       setSelfCheck(result);
-      // A transient catalog failure during login must not strand saved mappings.
-      if (isPlatformOnline && !isGuestOnline && !selectorCatalog) {
-        void onRefreshSelectorCatalog().catch(() => undefined);
-      }
       const bossClientMissing = result.items.some(
-        (item) => item.key === 'boss_proc' && item.status === 'fail',
+        (item) => item.key === 'boss_proc' && item.status === 'fail' && item.action === 'wake_boss',
       );
       if (bossClientMissing && !bossDownloadPromptedRef.current
           && (await ipc.findBoss().catch(() => null))?.found === false) {
@@ -960,6 +1133,8 @@ export function HostingTab({
               will_navigate: it.will_navigate,
             }));
       const finalProgress: SelfCheckProgressEvent = {
+        check_id: checkId,
+        complete: result.complete,
         ok: result.ok,
         running: false,
         checked_at: result.checked_at,
@@ -969,41 +1144,52 @@ export function HostingTab({
       };
       latestBackendSelfCheckRef.current = finalProgress;
       setSelfCheckProgress(finalProgress);
-      setVisualQueue((prev) =>
-        advanceVisualQueue(prev, finalItems, Date.now(), SELF_CHECK_STEP_ANIMATION_MS),
-      );
+      setVisualQueue(createSettledVisualQueue(finalItems));
 
       const allPassed = isSelfCheckAllPassed(finalItems);
-      if (result.update_check?.ready_to_restart) {
+      if (result.ok && finalItems.some(item => item.scope_unverified)) {
+        onNotify('BOSS 账号待核实，请核对后重新自检。月报暂未同步。', 'warn');
+      } else if (result.ok && (!allPassed || result.complete === false)) {
+        const pending = finalItems.find(item => !checkItemComplete(item));
+        const detail = pending?.detail?.trim().replace(/\s*·\s*[\d.]+\s*秒$/, '');
+        onNotify(detail ? `${detail}。可继续使用托管。` : '自检有待处理项，请查看自检明细。可继续使用托管。', 'warn');
+      } else if (result.update_check?.ready_to_restart) {
         onNotify(
           `发现并已自动校验新版本 v${result.update_check.latest_version}，点击自检明细中的「立即重启并更新」即可升级`,
           'info',
         );
       } else {
         onNotify(
-          allPassed
+          allPassed && result.ok
             ? '工作台检查完成，即将展开托管配置'
             : '自检发现待处理项，请按下方红色异常提示处理',
-          allPassed ? 'info' : 'warn',
+          allPassed && result.ok ? 'info' : 'warn',
         );
       }
     } catch (err) {
-      setVisualQueue((prev) => createSettledVisualQueue(prev.backendItems));
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      // An interrupted IPC call may still be executing in the sidecar. Never duplicate its reads.
+      if (revision === stopRevision.current) onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
-      setBusyAction(null);
+      activeCheckRef.current = null;
+      const latest = latestBackendSelfCheckRef.current;
+      if (latest?.running) {
+        const stopped = interruptedCheck(latest);
+        latestBackendSelfCheckRef.current = stopped;
+        setSelfCheckProgress(stopped);
+        setVisualQueue(createSettledVisualQueue(stopped.items));
+      }
+      if (revision === stopRevision.current) setBusyAction(null);
     }
   };
 
-  // Run the same guarded self-check as the visible button once after the online hosting view
-  // becomes available.  The ref prevents duplicate calls during the several hydration renders
-  // that occur while the sidecar and platform session finish initializing.
-  useEffect(() => {
-    if (startupSelfCheckStarted) return;
-    if (!isPlatformOnline || isGuestOnline || isRunning || busyAction !== null) return;
-    startupSelfCheckStarted = true;
+  // Queue the asynchronous check before panels enqueue their passive effects
+  // (config, reminder and schedule reads). The login-scoped guard survives remounts.
+  useLayoutEffect(() => {
+    if (startupSelfCheckStarted.current) return;
+    if (!isPlatformOnline || isGuestOnline || isActiveRun || busyAction !== null) return;
+    startupSelfCheckStarted.current = true;
     void handleSelfCheck(true);
-  }, [isPlatformOnline, isGuestOnline, isRunning, busyAction]);
+  }, [startupSelfCheckStarted, isPlatformOnline, isGuestOnline, isActiveRun, busyAction]);
 
   const handleDownloadUpdate = async (useAlternate = false) => {
     setBusyAction('update_download');
@@ -1109,6 +1295,7 @@ export function HostingTab({
 
   const handleSaveJobOrder = useCallback(
     async (configs: JobConfigItem[], accountLabel: string, orderKeys: string[]) => {
+      startupSession.mappingChanged();
       try {
         const savedSnap = await ipc.platformJobConfigsSave({
           boss_account_label: accountLabel,
@@ -1123,17 +1310,33 @@ export function HostingTab({
         onNotify(err instanceof Error ? err.message : String(err), 'warn');
       }
     },
-    [onNotify],
+    [onNotify, startupSession],
   );
+
+  const saveAndVerifyMapping = async (configs: JobConfigItem[], accountLabel: string) => {
+    startupSession.mappingChanged();
+    const saved = await ipc.platformJobConfigsSave({ boss_account_label: accountLabel, items: configs });
+    if (!saved?.ok || !Array.isArray(saved.items)) throw new Error('岗位配置保存失败，请重试。');
+    if (saved.mapping_check && !saved.mapping_check.ok) {
+      const keys = new Set(saved.mapping_check.issues.map(issue => issue.boss_job_key));
+      const titles = configs.filter(cfg => keys.has(cfg.boss_job_key)).map(cfg => cfg.boss_published_title);
+      throw new Error('岗位反查未通过，请核对 BOSS 原名、账号和云端映射。' + titles.slice(0, 3).join('、'));
+    }
+    return saved;
+  };
 
   const handleStartHostingWithConfigs = async (
     configs: JobConfigItem[],
     accountLabel: string,
   ) => {
     const revision = stopRevision.current;
+    if (cloudBlocked) {
+      onNotify('云端岗位待确认，请先完成自检', 'warn');
+      return false;
+    }
     if (isGuestOnline) {
       onNotify('当前账号无法启动托管，请在设置中查看账号权限', 'warn');
-      return;
+      return false;
     }
     if (scheduleEnabled) {
       if (scheduleSlots.length === 0) {
@@ -1142,7 +1345,7 @@ export function HostingTab({
         setScheduleOpen(true);
         setScheduleError(msg);
         onNotify(msg, 'warn');
-        return;
+        return false;
       }
       const validationError = validateScheduleSlots(scheduleSlots);
       if (validationError) {
@@ -1150,43 +1353,40 @@ export function HostingTab({
         setScheduleOpen(true);
         setScheduleError(validationError);
         onNotify(validationError, 'warn');
-        return;
+        return false;
       }
     }
     setBusyAction('start');
     try {
       const conflicts = await ipc.checkLegacyConflicts();
-      if (revision !== stopRevision.current) return;
+      if (revision !== stopRevision.current) return false;
       if (conflicts.length > 0) {
         onNotify(`检测到旧版程序冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
-        return;
+        return false;
       }
       // Yesterday's cards can remain on screen overnight, even though the engine expires them.
       const cached = await ipc.bossCachedPublishedJobs();
-      if (revision !== stopRevision.current) return;
+      if (revision !== stopRevision.current) return false;
       const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
       if (cached.fetched_date && cached.fetched_date !== today &&
           configs.some(item => !item.boss_job_key?.startsWith('manual:'))) {
         onNotify('已跨天，正在重新核对今天的在招岗位', 'info');
         const { jobs, ...meta } = await ipc.bossFetchPublishedJobs({ allow_navigation: true, sync_performance: false });
-        if (revision !== stopRevision.current) return;
+        if (revision !== stopRevision.current) return false;
         if (!meta.ok || !jobs?.length) {
           onNotify('未能确认今日岗位，已保留原配置，请刷新本地岗位', 'warn');
-          return;
+          return false;
         }
         onPublishedJobsChange(jobs, meta);
         if ((accountLabel && meta.account_label && accountLabel !== meta.account_label) ||
-            configs.some(item => (item.auto_greet || item.auto_reply) && !item.boss_job_key?.startsWith('manual:') &&
+            configs.some(item => (item.auto_greet || item.auto_reply || item.auto_followup) && !item.boss_job_key?.startsWith('manual:') &&
               !jobs.some(job => job.key && job.key === item.boss_job_key))) {
           onNotify('今天的账号或岗位有变化，请核对映射后再启动', 'warn');
-          return;
+          return false;
         }
       }
-      const savedSnap = await ipc.platformJobConfigsSave({
-        boss_account_label: accountLabel,
-        items: configs,
-      });
-      if (revision !== stopRevision.current) return;
+      const savedSnap = await saveAndVerifyMapping(configs, accountLabel);
+      if (revision !== stopRevision.current) return false;
       if (savedSnap?.ok && Array.isArray(savedSnap.items)) {
         setJobConfigs(savedSnap.items);
       }
@@ -1199,7 +1399,7 @@ export function HostingTab({
           reply_scope: replyScope,
           start_now: true,
         });
-        if (revision !== stopRevision.current) return;
+        if (revision !== stopRevision.current) return false;
         if (schedRes?.ok) {
           setScheduleEnabled(Boolean(schedRes.enabled));
           setScheduleSlots(Array.isArray(schedRes.slots) ? schedRes.slots : scheduleSlots);
@@ -1212,7 +1412,7 @@ export function HostingTab({
         setDashboardOpen(true);
         setOutcomesOpen(true);
         onNotify(schedRes?.status?.summary_text || '定时运行计划已开启', 'info');
-        return;
+        return true;
       }
 
       const next = await ipc.runStart(undefined, undefined, {
@@ -1220,7 +1420,7 @@ export function HostingTab({
         job_configs: configs,
         boss_account_label: accountLabel,
       });
-      if (revision !== stopRevision.current) return;
+      if (revision !== stopRevision.current) return false;
       const normalized = normalizeRunStatus(
         next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
         runStatus,
@@ -1238,15 +1438,17 @@ export function HostingTab({
       const isReplyOnly = normalized.hosting_mode === 'reply_only';
       onNotify(
         isReplyOnly
-          ? '纯自动回复挂机已启动（仅监听未读消息，不切推荐页打招呼）'
+          ? '纯自动回复已启动，正在监听未读消息和当前会话'
           : '托管任务已启动，已自动切换至运行看板',
         'info',
       );
+      return true;
     } catch (err) {
-      if (revision !== stopRevision.current) return;
+      if (revision !== stopRevision.current) return false;
       if (!(await handlePendingReceiptBlockedError(err))) {
         onNotify(err instanceof Error ? err.message : String(err), 'error');
       }
+      return false;
     } finally {
       if (revision === stopRevision.current) setBusyAction(null);
     }
@@ -1342,7 +1544,7 @@ export function HostingTab({
       }
       const next = await ipc.runStart(jobId, undefined, {
         boss_published_title: quotaJobTitle || undefined,
-        auto_reply_enabled: true,
+        auto_reply_enabled: jobConfigs.some(c => c.auto_reply && c.cloud_job_id != null),
       });
       if (revision !== stopRevision.current) return;
       const normalized = normalizeRunStatus(
@@ -1390,6 +1592,13 @@ export function HostingTab({
       }
       return;
     }
+    if (busyAction === 'check') return;
+    if (isPlatformOnline && jobConfigs.some(c => c.auto_reply && c.cloud_job_id != null)
+        && !jobConfigs.some(c => c.auto_greet && c.cloud_job_id != null)) {
+      // The mapping form submits the current selection and respects the schedule.
+      await startMapping.current?.();
+      return;
+    }
     const jobId = resolveOfflineOrActiveJobId(true);
     if (!jobId) return;
 
@@ -1401,8 +1610,7 @@ export function HostingTab({
         onNotify(`检测到旧版程序冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
       }
-      const anyAutoReply =
-        jobConfigs.length > 0 ? jobConfigs.some((c) => c.auto_reply) : true;
+      const anyAutoReply = jobConfigs.some(c => c.auto_reply && c.cloud_job_id != null);
       const next = await ipc.runForceStartFromCurrentResume({
         job_id: jobId,
         boss_published_title: activeMapping?.boss_published_title || undefined,
@@ -1489,6 +1697,13 @@ export function HostingTab({
     if (stopping) return;
     const closeManualHud = !hostingSession && hudVisible;
     ++stopRevision.current;
+    const check = latestBackendSelfCheckRef.current;
+    if (activeCheckRef.current && check) {
+      const stopped = interruptedCheck(check);
+      latestBackendSelfCheckRef.current = stopped;
+      setSelfCheckProgress(stopped);
+      setVisualQueue(createSettledVisualQueue(stopped.items));
+    }
     ++scheduleRevision.current;
     setScheduleSaving(false);
     setStopping(true);
@@ -1582,6 +1797,23 @@ export function HostingTab({
         >
           <Monitor size={11} />
           {busyAction === 'vdd_verify' ? '验证中...' : '验证副屏切换'}
+        </button>
+      );
+    }
+    if (item.action === 'recover_boss' && item.recovery_id) {
+      return (
+        <button
+          type="button"
+          className="btn btn-secondary btn-xs selfcheck-action-btn"
+          disabled={busyAction !== null || isRunning}
+          onClick={() => {
+            if (window.confirm('强制重启当前 BOSS 可能丢失未发送的消息和未保存的内容。确认继续吗？')) {
+              void handleSelfCheck(false, item.recovery_id);
+            }
+          }}
+        >
+          <RefreshCw size={11} />
+          强制重启 BOSS
         </button>
       );
     }
@@ -1995,7 +2227,12 @@ export function HostingTab({
       </button>
     );
   };
-  const totalPendingManualReminders = dashMetrics.review + dashMetrics.pendingTakeover;
+  const newTakeovers = runStatus.metrics_by_scope?.[dashboardScope]?.pending_takeover_unread
+    ?? (dashboardScope === 'session' ? runStatus.stats.pending_takeover_unread : undefined)
+    ?? dashMetrics.pendingTakeover;
+  const backlog = runStatus.metrics_by_scope?.total;
+  const outsideScope = Math.max(0, (backlog?.pending_takeover ?? 0) - dashMetrics.pendingTakeover);
+  const totalPendingManualReminders = dashMetrics.review + newTakeovers;
   const scheduleLocked = isGuestOnline || isActiveRun || busyAction === 'start' || runStatus.phase === 'stopping';
   const scheduleSummaryLine = !scheduleStatus?.enabled
     ? '尚未启动，点击「开始托管」后生效'
@@ -2016,7 +2253,7 @@ export function HostingTab({
   const optionSummary = [
     keepAwake && preventLock ? '防息屏和锁屏' : keepAwake ? '禁止息屏' : preventLock && '禁止锁屏',
     autoBackground ? '后台托管' : smartBackground && '智能后台',
-    reminderAccount && (reminder?.enabled || reminder?.schedule_enabled || reminder?.anomaly_enabled) && '小八提醒',
+    reminderAccount && (reminder?.enabled || reminder?.schedule_enabled || reminder?.anomaly_enabled || reminder?.job_switch_enabled) && '小八提醒',
   ].filter(Boolean).join(' · ');
   const schedulePanelNode = (
     <section className="schedule-panel" aria-label="定时运行设置" data-testid="hosting-schedule-panel">
@@ -2176,12 +2413,15 @@ export function HostingTab({
 
   return (
     <div className="tab-stack hosting-flow-stack">
+      {selfCheckProgress?.running && selfCheckProgress.restart_wait && (
+        <BossRestartWait key={selfCheckProgress.restart_wait.wait_id} wait={selfCheckProgress.restart_wait} />
+      )}
       {/* Top-level pending greeting receipt confirmation card: always visible regardless of folded cards */}
       {pendingReceiptCardNode}
 
       {enableTour && reminderId && (
         <HostingTour key={reminderId} account={reminderId}
-          ready={!isSelfCheckRunning && busyAction === null &&
+          ready={!cloudBlocked && !isSelfCheckRunning && busyAction === null &&
             !runStatus.active_alert && runStatus.phase === 'idle' && !scheduleStatus?.armed && !openMetric}
           onStep={setTourStep} />
       )}
@@ -2237,7 +2477,7 @@ export function HostingTab({
             <RefreshCw size={12} className="spin" />
             <span>
               {busyAction === 'check'
-                ? '正在逐项自检并读取 BOSS 在招岗位，完成后将自动展开岗位映射...'
+                ? currentCheck?.status === 'running' ? currentCheck.detail : '正在核对自检结果…'
                 : busyAction === 'fetch_jobs'
                   ? '正在读取 BOSS 开放中岗位，岗位较多时会自动翻页，请稍候...'
                   : '正在安装并检测虚拟副屏（最多 2 分钟）...'}
@@ -2247,25 +2487,34 @@ export function HostingTab({
 
         {lightItems.length > 0 ? (
           <div className="selfcheck-light-list" aria-label="一键自检逐项指示灯" ref={checkListRef}>
-            {checks.map((item) => {
+            {checks.map((item, index) => {
               const legacyItem = legacyActionByKey.get(item.id) ?? legacyActionByKey.get(item.key);
+              const monthly = item.status === 'passed' ? item.monthly_outcome : undefined;
+              const pendingSync = item.status === 'passed' && !checkItemComplete(item);
+              const statusText = pendingSync ? item.scope_unverified ? '账号待核实' : '待补同步'
+                : monthly === 'cached' ? '今日已同步' : monthly === 'complete' ? '已同步' : lightStatusLabel(item.status);
               return (
                 <div
                   key={item.id || item.key}
                   className={`selfcheck-light-row selfcheck-light-row--${item.status}`}
                   data-status={item.status}
+                  data-confirmed={checkItemComplete(item) ? 'true' : undefined}
+                  style={{ '--check-flow-delay': Math.min(index * 22, 240) + 'ms' } as React.CSSProperties}
+                  data-check-current={currentCheck?.id === item.id ? 'true' : undefined}
                   data-testid={item.id === 'xiaoba' ? 'xiaoba-check' : undefined}
                 >
                   <div className="selfcheck-light-row__top">
                     <span className="selfcheck-light-row__left">
                       <span
                         className={`selfcheck-light selfcheck-light--${item.status}`}
-                        aria-label={`状态：${lightStatusLabel(item.status)}`}
+                        aria-label={statusText}
+                        style={pendingSync ? { backgroundColor: '#c47a12', boxShadow: 'none' } : undefined}
                       />
                       <span className="selfcheck-label">{item.title || item.label}</span>
                     </span>
-                    <span className={`selfcheck-status-pill selfcheck-status-pill--${item.status}`}>
-                      {lightStatusLabel(item.status)}
+                    <span className={'selfcheck-status-pill selfcheck-status-pill--' + item.status}
+                      style={pendingSync ? { color: '#85500e', backgroundColor: '#fff2d7' } : undefined}>
+                      {statusText}
                     </span>
                   </div>
                   {item.detail && (
@@ -2288,6 +2537,13 @@ export function HostingTab({
                 </div>
               );
             })}
+            {!isSelfCheckRunning && pendingCheck && (
+              <div className="check-followup" role="status">
+                {pendingCheck.scope_unverified ? 'BOSS 账号未核实，请核对账号并重新自检。' :
+                  pendingCheck.monthly_outcome === 'partial' ? '月报汇总已同步，部分岗位明细不完整。' :
+                  '请查看上方自检明细，仍可使用托管。'}
+              </div>
+            )}
             {allSelfCheckPassed && (
               <div
                 className="selfcheck-all-passed-banner"
@@ -2311,9 +2567,12 @@ export function HostingTab({
         )}
       </CollapsibleCard>
 
+      {cloudBlocked && <CloudReferencePanel reference={cloudFailure?.reference} />}
+
       {/* Keep configuration editors mounted when individual sections collapse. */}
       {isPlatformOnline && !isGuestOnline && (
         <BossJobMappingPanel
+          mappingRequest={mappingFocus}
           platformStatus={platformStatus}
           catalog={selectorCatalog}
           publishedJobs={publishedJobs}
@@ -2321,6 +2580,7 @@ export function HostingTab({
           jobConfigs={jobConfigs}
           publishedJobsLoading={busyAction === 'check' || busyAction === 'fetch_jobs'}
           publishedJobsDisabled={isRunning}
+          cloudBlocked={cloudBlocked}
           isHostingRunning={isRunning}
           startingHosting={busyAction === 'start'}
           scheduleSaving={scheduleSaving}
@@ -2346,7 +2606,7 @@ export function HostingTab({
                       onChange={event => void saveOption('prevent_lock', event.currentTarget.checked)} />
                     托管时禁止锁屏
                   </label>
-                  <label title="主屏优先。完全遮挡且画面持续挂起时，尝试切换到可用副屏。">
+                  <label title="平台新启动 BOSS 时始终附带后台渲染参数。智能后台负责自动恢复窗口和切换可用副屏。">
                     <input type="checkbox" checked={smartBackground || autoBackground}
                       disabled={autoBackground || isRunning || keepAwake === null || savingPower}
                       onChange={event => void saveOption('smart_background', event.currentTarget.checked)} />
@@ -2374,6 +2634,12 @@ export function HostingTab({
                   </label>
                 </>}
                 {reminderAccount && <label>
+                  <input type="checkbox" checked={reminder?.job_switch_enabled ?? false}
+                    disabled={reminderBusy || !reminder}
+                    onChange={event => void checkReminder(event.currentTarget.checked, 'job_switch')} />
+                  切换岗位时提醒
+                </label>}
+                {reminderAccount && <label>
                   <input type="checkbox" checked={reminder?.enabled ?? true}
                     disabled={reminderBusy || !reminder}
                     onChange={event => void checkReminder(event.currentTarget.checked)} />
@@ -2383,9 +2649,9 @@ export function HostingTab({
                   <input type="checkbox" checked={reminder?.anomaly_enabled ?? true}
                     disabled={reminderBusy || !reminder}
                     onChange={event => void checkReminder(event.currentTarget.checked, 'anomaly')} />
-                  运行异常时立即提醒我
+                  运行异常时立即提醒我（人机验证始终提醒）
                 </label>}
-                {reminderAccount && (reminder?.enabled || reminder?.schedule_enabled || reminder?.anomaly_enabled) &&
+                {reminderAccount && (reminder?.enabled || reminder?.schedule_enabled || reminder?.anomaly_enabled || reminder?.job_switch_enabled) &&
                   !reminder.reachable && <div className="xiaoba-hint">
                     {!reminder.bound ? '请先绑定本人企业微信' : '小八暂时无法向你的企微单聊发送提醒'}
                   </div>}
@@ -2399,7 +2665,7 @@ export function HostingTab({
           scheduleSection={(
             <CollapsibleCard title="定时招呼" className="hosting-schedule"
               icon={<Clock size={15} className="text-brand" />}
-              open={scheduleOpen} onToggle={setScheduleOpen}
+              open={scheduleOpen ?? scheduleEnabled} onToggle={setScheduleOpen}
               headerStatus={<span className="config-meta" data-enabled={scheduleEnabled}>
                 {scheduleError ? '时段待检查' : scheduleEnabled ? `已开启 · ${scheduleSlots.length} 个时段` : '未开启'}
               </span>}>
@@ -2412,9 +2678,23 @@ export function HostingTab({
           onRefreshCatalog={onRefreshSelectorCatalog}
           startRef={startMapping}
           onStartHosting={handleStartHostingWithConfigs}
+          onSaveMappingConfigs={async (configs, accountLabel) => {
+            if (hostingSession || busyAction || cloudBlocked) throw new Error('请先停止托管并完成自检。');
+            const revision = stopRevision.current;
+            setBusyAction('save_mapping');
+            try {
+              const result = await saveAndVerifyMapping(configs, accountLabel);
+              if (revision !== stopRevision.current) return;
+              setJobConfigs(result.items);
+              onNotify('岗位配置已保存，未启动托管。', 'info');
+            } finally {
+              if (revision === stopRevision.current) setBusyAction(null);
+            }
+          }}
           onSaveJobOrder={handleSaveJobOrder}
           deletionLocked={hostingSession || busyAction !== null}
           onDeleteCard={async job => {
+            startupSession.mappingChanged();
             const key = job.boss_job_key || job.key;
             const result = await ipc.platformJobConfigsSave({
               items: [], boss_account_label: publishedJobsMeta?.account_label || '', delete_card_key: key,
@@ -2537,6 +2817,10 @@ export function HostingTab({
           </div>
         </div>
 
+        {isPaused && runStatus.pause_reason === 'renderer_unavailable' && (
+          <p role="status">请露出 BOSS 窗口，确认工作台正常后点「继续托管」。如需完全遮挡运行，请先停止托管，完全退出 BOSS，再从托管平台打开。</p>
+        )}
+
         {isPaused && runStatus.pause_reason === 'overlay_stuck_same_candidate' && (
           <p role="status">上一张简历还未关闭。请返回 BOSS 推荐列表，再点「继续托管」。</p>
         )}
@@ -2547,6 +2831,12 @@ export function HostingTab({
           </p>
         )}
 
+        {outsideScope > 0 && dashboardScope !== 'total' && (
+          <button type="button" className="btn btn-secondary btn-xs" onClick={() => {
+            setDashboardScope('total');
+            setOpenMetric({ key: 'pending_takeover', account: recordsAccount });
+          }}>另有 {outsideScope} 条历史待接管 · 查看全部</button>
+        )}
         <div className="manual-reminder-bar" data-testid="hosting-manual-reminder-bar">
           <span
             className={`manual-reminder-bar__text ${
@@ -2554,8 +2844,8 @@ export function HostingTab({
             }`}
           >
             {totalPendingManualReminders > 0
-              ? `待处理提醒：转人工 ${dashMetrics.review} · 待接管 ${dashMetrics.pendingTakeover}`
-              : '暂无待处理提醒'}
+              ? `待处理提醒：转人工 ${dashMetrics.review} · 待接管 ${newTakeovers}`
+              : dashMetrics.pendingTakeover > 0 ? `已静音 · 仍有 ${dashMetrics.pendingTakeover} 条待接管` : outsideScope > 0 ? '本范围暂无新提醒' : '暂无待处理提醒'}
           </span>
           <button
             type="button"
@@ -2722,6 +3012,9 @@ export function HostingTab({
 
       {openMetric && openMetric.account === recordsAccount && (
         <DashboardDetails
+          onConfigureMapping={showMapping}
+          onIssueChange={onIssueChange}
+          onNotify={onNotify}
           metric={openMetric.key}
           scope={dashboardScope}
           account={recordsAccount}
@@ -2730,13 +3023,17 @@ export function HostingTab({
         />
       )}
         {/* Bottom Layer: Run Control Buttons */}
-        <div className="dashboard-controls-section hosting-actions" role="group" aria-label="托管控制" data-testid="dashboard-controls-section">
-          <div className="hosting-time">
+        <div ref={controlsRef} className="dashboard-controls-section hosting-actions" role="group" aria-label="托管控制" data-testid="dashboard-controls-section">
+          {isSelfCheckRunning ? (
+            <CheckActivity checkId={selfCheckProgress?.check_id}
+              stage={currentCheck?.status === 'running' ? currentCheck.title : '核对自检结果'}
+              passed={selfCheckPassedCount} total={selfCheckTotalCount} />
+          ) : <div className="hosting-time">
             <span>剩余招呼 <strong>{estimate ? estimate.left + ' 人'
               : isActiveRun && runStatus.hosting_mode === 'reply_only' ? '0 人' : '—'}</strong></span>
             <span title="按本轮实际招呼速度估算">剩余时长 <strong>{!isActiveRun ? '—' : runStatus.hosting_mode === 'reply_only'
               ? '仅回复' : estimate?.left === 0 ? '已完成' : estimate?.duration || '估算中'}</strong></span>
-          </div>
+          </div>}
           {estimate && (
             <GreetingProgress estimate={estimate} />
           )}
@@ -2747,7 +3044,7 @@ export function HostingTab({
               <button
                 type="button"
                 className="btn btn-primary step2-start-btn"
-                disabled={stopping || savingPower || busyAction !== null || isGuestOnline || scheduleSaving || runStatus.phase === 'stopping'}
+                disabled={stopping || savingPower || busyAction !== null || isGuestOnline || cloudBlocked || scheduleSaving || runStatus.phase === 'stopping'}
                 onClick={() => {
                   if (isPlatformOnline) void startMapping.current?.();
                   else void handleOfflineStart();
@@ -2813,7 +3110,8 @@ export function HostingTab({
             <button
               type="button"
               className="btn btn-sm full-width btn-force-outline"
-              disabled={stopping || forceContinuing || busyAction === 'force_start' || isGuestOnline}
+              disabled={stopping || forceContinuing || busyAction === 'force_start' || isGuestOnline ||
+                (!isActiveRun && busyAction === 'check')}
               aria-label={isActiveRun ? '强制继续，跳过当前步骤' : '强制从当前开始打招呼'}
               title={isActiveRun ? '跳过当前步骤，保留进度继续托管。安全验证和登录异常需要先处理' : '强制从当前开始打招呼，清理已解决的提醒'}
               onClick={() => void handleForceStartFromCurrentResume()}

@@ -373,6 +373,30 @@ class ManualCooldownTests(unittest.TestCase):
         self.assertTrue(self.rows[0]["is_unread"])
         self.assertEqual(self.ctrl._stats["handoffs"], 0)
 
+    def test_retained_badge_counts_only_unopened_job_skips(self):
+        self.rows[0].update(job_title="示例停用岗位", unread_count=3)
+        platform = self.ctrl.platform_client
+        platform._daily_mappings.append(dict(platform.active_mapping, job_id=202,
+            boss_published_title="示例停用岗位", auto_reply=False, reply_enabled=False))
+        result = self.ctrl.process_unread_round(trigger="after_candidate", max_conversations=1)
+        self.assertEqual(result["outcomes"][0]["reason"], "reply_disabled")
+        self.assertEqual((result["retained_job_badge"], result["replied_count"]), (1, 1))
+        self.assertEqual(self.boss.opened_conv_ids, [self.b])
+        self.assertTrue(self.rows[0]["is_unread"])
+        self.assertEqual(self.ctrl._stats["handoffs"], 0)
+        # A message counter and a conversation counter can have different units.
+        self.assertEqual(self.ctrl._retained_job_badge(4, self.rows, [self.rows[0]]), 3)
+        self.assertEqual(self.ctrl._retained_job_badge(5, self.rows, [self.rows[0]]), 0)
+
+    def test_closed_and_unmapped_jobs_leave_unread_without_opening(self):
+        self.rows[0]["job_title"] = "示例关闭岗位"
+        self.rows[1]["job_title"] = "示例未绑定岗位"
+        self.ctrl.boss_job_recruiting_status = lambda title: title != "示例关闭岗位"
+        result = self.ctrl.process_unread_round(trigger="after_candidate")
+        self.assertEqual([item["reason"] for item in result["outcomes"]], ["job_closed", "job_not_mapped"])
+        self.assertEqual(result["retained_job_badge"], 2)
+        self.assertEqual(self.boss.opened_conv_ids, [])
+
     def test_disabled_replies_and_old_session_do_not_create_reminders(self):
         self.ctrl.platform_client._daily_mappings[0].update(reply_enabled=False, auto_reply=False)
         self.ctrl.process_unread_round(max_conversations=2)

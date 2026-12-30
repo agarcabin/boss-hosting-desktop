@@ -105,6 +105,71 @@ describe('per-job daily greeting quota contracts', () => {
     );
   });
 
+  it('checks both saved IDs against the catalog and separates expired mappings from unverified ones', async () => {
+    const vite = await createServer({
+      server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
+    try {
+      const { BossJobMappingPanel: Panel } = await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx');
+      const action = async () => {};
+      const props: ComponentProps<typeof BossJobMappingPanel> = {
+        platformStatus: {
+          authenticated: true, offline_mode: false, base_url: '', base_url_masked: '',
+          token_masked: '', user: null, ai_profile: null, cloud_ai_ready: false,
+          active_mapping: null, pending_queue_size: 0,
+        },
+        catalog: null, publishedJobsMeta: null, open: true,
+        publishedJobs: ['a', 'b', 'c'].map(key => ({
+          key, title: '测试岗位' + key, status: 'active', status_label: '开放中',
+        })),
+        jobConfigs: ['a', 'b', 'c'].map((key, index) => ({
+          boss_job_key: key, boss_published_title: '测试岗位' + key,
+          company_id: index === 2 ? 20 : 10, cloud_job_id: index + 1,
+          company_name: '保存企业' + key, cloud_job_name: '保存岗位' + key,
+          auto_reply: true, auto_greet: true, greet_target: 7,
+        })),
+        onFetchPublishedJobs: action, onWakeBoss: action, onRefreshCatalog: action,
+        onStartHosting: action, onNotify: () => {},
+      };
+      const company = (company_id: number, ids: number[]) => ({
+        company_id, company_name: '企业' + company_id, company_code: '', city: '', status: 'active',
+        jobs: ids.map(job_id => ({
+          job_id, job_code: '', title: '云端岗位' + job_id, salary_structure: '', work_location: '',
+          status: 'active', content_sha256: '',
+          wordbook: { id: 12, code: '', title: '词库', version: 1 },
+          rag_sync: { active_slices: 1, last_synced_at: null, rag_ready: true },
+        })),
+      });
+      const render = (catalog: typeof props.catalog) => renderToStaticMarkup(createElement(Panel, { ...props, catalog }));
+      const waiting = render(null);
+      assert.match(waiting, /待核验/);
+      assert.doesNotMatch(waiting, /映射失效/);
+      const empty = render({ items: [], company_count: 0, job_count: 0 });
+      assert.equal(empty.match(/映射失效/g)?.length, 3);
+      // A job with a matching ID at a different company cannot silently replace the saved pair.
+      const stale = render({ items: [company(10, [1, 3])], company_count: 1, job_count: 2 });
+      assert.match(stale, /已映射 1\/3 · 待处理 2/);
+      assert.deepEqual([...stale.matchAll(/data-job-key="(.)"/g)].map(m => m[1]), ['b', 'c', 'a']);
+      assert.match(stale, /当前目录未找到该岗位，请重新配置/);
+      assert.match(stale, /当前目录未找到该企业，请重新配置/);
+      assert.match(stale, /保存企业c.*保存岗位c/s);
+      assert.equal(stale.match(/映射失效<b>配置/g)?.length, 2);
+      const pending = stale.slice(stale.indexOf('data-job-key="b"'), stale.indexOf('data-job-key="a"'));
+      assert.equal(pending.match(/type="checkbox"[^>]*disabled=""/g)?.length, 6);
+      assert.equal(pending.match(/title="跟进回复"/g)?.length, 2);
+      assert.match(stale, /aria-label="测试岗位a 跟进"[^>]*checked=""/);
+      assert.doesNotMatch(pending, /已映射|checked=""/);
+      assert.match(stale, /自动招呼 <strong>1<\/strong> 岗，剩余 <strong>7<\/strong>/);
+      const restored = render({ items: [company(10, [1, 2]), company(20, [3])], company_count: 2, job_count: 3 });
+      assert.match(restored, /已映射 3\/3/);
+      assert.doesNotMatch(restored, /映射失效|待核验/);
+      assert.match(restored, /自动回复 <strong>3<\/strong> 岗/);
+    } finally {
+      await vite.close();
+    }
+  });
+
   it('renders Step 2 open jobs with independent auto-reply/auto-greet checkboxes and target stepper without yesterday 8 metrics', async () => {
     const vite = await createServer({
       server: { middlewareMode: true, ws: false, watch: null },
@@ -133,9 +198,8 @@ describe('per-job daily greeting quota contracts', () => {
         { key: 'b', title: '测试岗位乙', title_aliases: ['旧测试岗位乙'], status: 'active', status_label: '开放中' },
       ];
       const rendered = render({ publishedJobs });
-      assert.match(rendered, /自动回复/);
-      assert.match(rendered, /自动招呼/);
-      assert.match(rendered, /剩余目标/);
+      assert.match(rendered, />回复<\/span>.*>招呼<\/span>.*>目标次数<\/label>/s);
+      assert.match(rendered, /本轮剩余目标/);
       assert.doesNotMatch(rendered, /开始托管/); // Single shared button in HostingTab.
       assert.doesNotMatch(rendered, /昨日业绩/);
 

@@ -111,6 +111,19 @@ class GreetingQuotas:
             db.execute("UPDATE receipts SET status='pending' WHERE account=? AND token=? AND status='dispatching'",
                        (account, token))
 
+    def refresh_blocker(self, account, prior_pending):
+        """A list reload never clears a receipt or grants permission to send."""
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT token,status FROM receipts WHERE account=? AND status IN ('reserved','dispatching','pending')",
+                (account,),
+            ).fetchall()
+        if any(status != "pending" for _, status in rows):
+            return "dispatch_in_progress"
+        if any(token not in prior_pending for token, _ in rows):
+            return "current_run_receipt"
+        return ""
+
     def pending_candidates(self, account, job, confirmed_ids=()):
         """Reconcile only stable, positively greeted identities on the same publication."""
         with self.transaction() as db:

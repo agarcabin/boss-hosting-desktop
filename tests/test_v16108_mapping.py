@@ -1,0 +1,216 @@
+"""Publication identity, display edits and reverse lookup, using local fixtures only."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+import json
+
+from hosting_sidecar.server import platform_mod, protocol
+from test_beta23_desktop_upgrades import _make_server
+
+
+def card(title, native):
+    return dict(key="boss-id:" + native, title=title, boss_job_id=native, status="active")
+
+
+def config(job, **changes):
+    return dict(dict(boss_job_key=job["key"], boss_published_title=job["title"],
+                     boss_job_id=job["boss_job_id"], company_id=11, job_id=22,
+                     cloud_job_id=22, auto_reply=True, auto_followup=False,
+                     auto_greet=False, greet_target=0), **changes)
+
+
+class Mapping108(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.srv = srv = _make_server(Path(tmp.name))
+        self.addCleanup(srv.shutdown, timeout_seconds=.3)
+        self.client = srv.platform_client
+        self.ctrl = srv.auto_reply_controller
+        self.ctrl.on_job_mappings_changed = Mock()
+        self.client.sync_daily_mappings_batch = Mock(return_value={"ok": True})
+        self.client._request_json = Mock(side_effect=AssertionError("unexpected network access"))
+        self.job = card("半导体检验员", "j1")
+        srv._published_jobs = [self.job]
+        srv._published_jobs_date = platform_mod._china_today_iso()
+        srv._published_jobs_meta = dict(ok=True, source="job_management", management_confirmed=True,
+                                        boss_account_id="native-boss-acc-01", account_label="演示甲")
+        self.resolve = self.ctrl._resolve_job_mapping
+
+    def save(self, *items):
+        return self.srv._rpc_platform_job_configs_save({"items": list(items)})
+
+    def test_restore_manual_card_beside_native_jobs_without_ui_storage(self):
+        job = dict(key="manual:test", title="人工录入质检员", boss_job_id=None)
+        self.srv._published_jobs_meta.update(boss_account_id=None, account_label="当前BOSS账号")
+        self.save(config(job, boss_display_title="本地备注"))
+        items = self.srv._build_job_configs_snapshot()["items"]
+        saved = [i for i in items if i.get("boss_job_key") == job["key"]]
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["boss_display_title"], "本地备注")
+        self.assertTrue(saved[0]["auto_reply"])
+        self.assertTrue(self.resolve(job["title"])["mapped"])
+        self.assertFalse(self.resolve("本地备注")["mapped"])
+
+    def test_display_only_rename_keeps_switches_and_cloud_uses_publication(self):
+        updated = self.save(config(self.job, boss_display_title="自定义显示名",
+                                   boss_title_aliases=["伪造别名"], auto_followup=True))
+        self.assertTrue(updated["mapping_check"]["ok"])
+        self.assertEqual(updated["mapping_check"]["checked"], 1)
+        self.assertEqual(updated["items"][0]["boss_display_title"], "自定义显示名")
+        saved = self.client.sync_daily_mappings_batch.call_args.args[0][0]
+        self.assertEqual(saved["boss_published_title"], self.job["title"])
+        actual = self.resolve(self.job["title"])
+        self.assertTrue(actual["reply_enabled"] and actual["auto_followup"])
+        self.assertFalse(self.resolve("自定义显示名")["mapped"])
+        self.assertFalse(self.resolve("伪造别名")["mapped"])
+        self.ctrl.on_job_mappings_changed.assert_called_once()
+        self.assertFalse(self.ctrl.is_standalone_active_or_stopping())
+
+    def test_legacy_local_rename_uses_same_id_not_display_name(self):
+        old = config(self.job, boss_published_title="本地备注", boss_account_label="演示甲")
+        self.client.save_local_job_configs([old], active_title="本地备注")
+        self.assertTrue(self.resolve(self.job["title"])["mapped"])
+        self.assertFalse(self.resolve("本地备注")["mapped"])
+        snapshot = self.srv._build_job_configs_snapshot()["items"][0]
+        self.assertEqual(snapshot["boss_display_title"], "本地备注")
+        self.assertEqual(snapshot["cloud_job_id"], 22)
+        self.assertTrue(self.save(snapshot)["mapping_check"]["ok"])
+        self.assertEqual(len(self.client.daily_mappings_list()), 1)
+        self.assertNotIn("本地备注", self.ctrl._known_boss_job_titles())
+
+    def test_official_rename_preserves_verified_history_but_not_reused_title(self):
+        old = self.job["title"]
+        self.save(config(self.job))
+        self.job["title"] = "半导体质检员"
+        snapshot = self.srv._build_job_configs_snapshot()["items"][0]
+        self.assertIn(old, snapshot["boss_title_aliases"])
+        self.assertTrue(self.save(snapshot)["mapping_check"]["ok"])
+        self.assertEqual(self.resolve(old)["job_id"], 22)
+        self.assertEqual(self.resolve(self.job["title"])["job_id"], 22)
+        self.srv._published_jobs.append(card(old, "other-listing"))
+        self.assertFalse(self.resolve(old)["mapped"])
+
+    def test_disabled_listing_and_missing_binding_cannot_be_revived_by_active_row(self):
+        self.save(config(self.job))
+        prev = self.client.active_mapping
+        self.save(config(self.job, auto_reply=False))
+        self.client._active_mapping = prev
+        self.assertFalse(self.resolve(self.job["title"])["reply_enabled"])
+        self.save(config(self.job, job_id=None, cloud_job_id=None, auto_reply=False))
+        self.client._active_mapping = prev
+        self.assertFalse(self.resolve(self.job["title"])["mapped"])
+
+    def test_account_change_does_not_reuse_identical_title_and_native_id(self):
+        self.save(config(self.job))
+        self.srv._published_jobs_meta.update(boss_account_id="other")
+        self.assertFalse(self.resolve(self.job["title"])["mapped"])
+        self.assertIsNone(self.srv._build_job_configs_snapshot()["items"][0]["job_id"])
+        self.save(config(self.job, job_id=23, cloud_job_id=23))
+        self.assertEqual(self.resolve(self.job["title"])["job_id"], 23)
+        self.srv._published_jobs_meta.update(boss_account_id="native-boss-acc-01")
+        self.assertEqual(self.resolve(self.job["title"])["job_id"], 22)
+        with self.assertRaises(protocol.ProtocolError):
+            self.save(config(self.job, boss_account_id="other"))
+
+    def test_legacy_key_without_account_or_native_id(self):
+        self.srv._published_jobs_meta.pop("boss_account_id")
+        self.srv._published_jobs_meta["account_label"] = "当前BOSS账号"
+        key = "boss:半导体检验员:fixture"
+        self.srv._published_jobs = [dict(key=key, title=self.job["title"], status="active")]
+        legacy = dict(boss_job_key=key, boss_published_title="显示备注", boss_account_label="当前BOSS账号",
+                      company_id=11, job_id=22, cloud_job_id=22, auto_reply=True, auto_followup=False,
+                      auto_greet=False, greet_target=0)
+        self.client.save_local_job_configs([legacy], active_title="显示备注")
+        snap = self.srv._build_job_configs_snapshot()["items"][0]
+        self.assertEqual(snap["boss_display_title"], "显示备注")
+        self.assertTrue(self.save(snap)["mapping_check"]["ok"])
+        self.assertTrue(self.resolve(self.job["title"])["reply_enabled"])
+        self.assertFalse(self.resolve("显示备注")["mapped"])
+        self.assertEqual(len(self.client.daily_mappings_list()), 1)
+
+    def test_missing_native_account_id_requires_compatible_boss_label(self):
+        self.save(config(self.job))
+        meta = self.srv._published_jobs_meta
+        meta.pop("boss_account_id")
+        self.assertEqual(self.resolve(self.job["title"])["job_id"], 22)
+        meta["account_label"] = "演示乙"
+        self.assertFalse(self.resolve(self.job["title"])["mapped"])
+        meta["account_label"] = "演示甲"
+        snapshot = self.srv._build_job_configs_snapshot()["items"][0]
+        self.assertTrue(self.save(snapshot)["mapping_check"]["ok"])
+        self.assertEqual(self.resolve(self.job["title"])["job_id"], 22)
+        meta["boss_account_id"] = "other-native-acc"
+        self.assertFalse(self.resolve(self.job["title"])["mapped"])
+
+    def test_reorder_does_not_enable_or_save_pending_mapping(self):
+        self.srv._rpc_platform_job_configs_save({"order_only": True, "items": [config(self.job)]})
+        self.assertFalse(self.resolve(self.job["title"])["mapped"])
+        self.ctrl.on_job_mappings_changed.assert_not_called()
+        self.client.sync_daily_mappings_batch.assert_not_called()
+
+    def test_legacy_published_shape_supports_reverse_check(self):
+        self.srv._published_jobs = [dict(boss_job_key=self.job["key"], boss_job_id=self.job["boss_job_id"],
+                                          boss_published_title=self.job["title"], status_label="开放中")]
+        self.assertTrue(self.save(config(self.job))["mapping_check"]["ok"])
+        self.assertTrue(self.resolve(self.job["title"])["reply_enabled"])
+
+    def test_late_cloud_row_cannot_reenable_or_duplicate_local_binding(self):
+        title = self.job["title"]
+        stale = dict(boss_published_title=title, job_id=22, company_id=11,
+                     boss_account_label="演示甲", reply_enabled=True)
+        self.client._request_json = Mock(return_value={"items": [stale]})
+        self.save(config(self.job, auto_reply=False))
+        self.assertEqual(self.client.get_daily_mappings()["source"], "cloud")
+        self.assertFalse(self.resolve(title)["reply_enabled"])
+        self.save(config(self.job, job_id=None, cloud_job_id=None, auto_reply=False))
+        self.client.get_daily_mappings()
+        self.assertFalse(self.resolve(title)["mapped"])
+        self.save(config(self.job))
+        self.job["title"] = "质检工程师"
+        self.save(self.srv._build_job_configs_snapshot()["items"][0])
+        self.assertEqual(len(self.client.get_daily_mappings()["items"]), 1)
+        self.assertTrue(self.resolve(title)["mapped"])
+
+    def test_unique_boss_titles_can_share_cloud_job(self):
+        second = card("半导体操作工", "j2")
+        self.srv._published_jobs.append(second)
+        self.client._daily_mappings = {second["title"]: config(second)}
+        self.client._active_mapping = config(self.job)
+        self.assertEqual(self.resolve(self.job["title"])["job_id"], 22)
+        self.assertEqual(self.resolve(second["title"])["job_id"], 22)
+        self.assertEqual(self.save(config(self.job), config(second))["mapping_check"]["checked"], 2)
+
+    def test_reverse_lookup_fails_closed_before_start(self):
+        row = config(self.job)
+        self.save(row)
+        for bad in (dict(company_id=55), dict(cloud_job_id=33), dict(auto_reply=False, auto_followup=True)):
+            with self.subTest(bad=bad), self.assertRaises(protocol.ProtocolError) as err:
+                self.srv._verify_job_bindings([{**row, **bad}], "start", strict=True)
+            self.assertEqual(err.exception.message, "job_mapping_check_failed")
+        self.srv._published_jobs.append(card(self.job["title"], "j2"))
+        self.assertEqual(self.resolve(self.job["title"])["unmapped_reason"], "ambiguous_job_title")
+        with self.assertRaises(protocol.ProtocolError):
+            self.save(row)
+
+    def test_same_title_different_native_id_does_not_inherit_switches(self):
+        self.save(config(self.job))
+        self.srv._published_jobs = [card(self.job["title"], "j-repost")]
+        self.assertFalse(self.resolve(self.job["title"])["mapped"])
+        self.assertFalse(self.srv._build_job_configs_snapshot()["items"][0]["auto_reply"])
+        with self.assertRaises(protocol.ProtocolError):
+            self.save(config(self.job))
+
+    def test_diagnostic_counts_scoped_rejections_without_titles_or_ids(self):
+        title = self.job["title"]
+        self.client._daily_mappings = {title: config(self.job, boss_account_id="other")}
+        with patch.object(self.ctrl, "_log") as log:
+            result = self.resolve(title, trace_id="fixture")
+        self.assertFalse(result["mapped"])
+        raw = log.call_args.args[1]
+        self.assertNotIn(title, raw)
+        self.assertNotIn("other", raw)
+        data = json.loads(raw.split(" ", 1)[1])
+        self.assertEqual(data["candidates"]["matching_account_excluded"], 1)
+        self.assertEqual(data["match_count"], 0)

@@ -3,6 +3,8 @@ from collections import deque
 from contextlib import closing
 from dataclasses import dataclass
 import hashlib
+import secrets
+import socket
 import threading
 import time
 
@@ -14,6 +16,8 @@ class NoticeRun:
     plan: dict
     started_at: int = 0
     announced: bool = False
+    last_job: str = ""
+    switch_number: int = 0
     stop_reason: str = ""
     stop_active: int | None = None
 
@@ -24,18 +28,19 @@ class HostingNotices:
         self.lock = threading.RLock()
         self.runs = {}
         self.cooldown = {}
+        self.verification = None
         self.pending = deque()
         self.busy = False
 
     def preferences(self, owner, kind=None, enabled=None):
         prefix = f"xiaoba/hosting/{owner}/"
-        keys = {prefix+"schedule": False, prefix+"anomaly": True}
+        keys = {prefix+"schedule": False, prefix+"anomaly": True, prefix+"job_switch": False}
         with closing(self.open_db()) as db:
-            if kind in ("schedule", "anomaly") and enabled is not None:
+            if kind in ("schedule", "anomaly", "job_switch") and enabled is not None:
                 db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)",
                            (prefix+kind, str(int(enabled))))
                 db.commit()
-            for key, value in db.execute("SELECT key,value FROM settings WHERE key IN (?,?)", tuple(keys)):
+            for key, value in db.execute("SELECT key,value FROM settings WHERE key IN (?,?,?)", tuple(keys)):
                 keys[key] = value == "1"
         return {k[len(prefix):]+"_enabled": v for k,v in keys.items()}
 
@@ -69,14 +74,91 @@ class HostingNotices:
             return
         self.notify("started", run, active=active, eta=eta, stats=stats)
 
-    def notify(self, event, run=None, *, stats=None, active=0, eta=None, reason="", window=""):
+    def job_selected(self, run, title, switched):
+        """Notify only after a real, verified change. Ignore navigation back from chat."""
+        title = (title or "").strip()
+        if not title:
+            return
+        with self.lock:
+            state = self.runs.get(run)
+            if not state or not state.owner or state.stop_reason or state.owner != self.client.candidate_name_scope():
+                return
+            previous, state.last_job = state.last_job, title
+            if not switched or previous == title:
+                return
+            state.switch_number += 1
+            self.notify("job_switch", run, previous_job=previous[:80], current_job=title[:80])
+
+    def clear_verification(self):
+        with self.lock:
+            self.verification = None
+
+    def _verification_notice(self, run, boss_account):
+        # Freeze and UI callbacks can report the same incident. Only a live
+        # clearance ends it. A new challenge must not wait for the 30 min timer.
+        with self.lock:
+            state = self.runs.get(run)
+            if run and not state:
+                return
+            owner = state.owner if state else self.client.candidate_name_scope()
+            if not owner or owner != self.client.candidate_name_scope():
+                return
+            if self.verification and self.verification[0] == owner:
+                return
+            event_id = secrets.token_hex(32)
+            self.verification = (owner, event_id)
+            try:
+                computer = socket.gethostname()[:128]
+            except OSError:
+                computer = ""
+            body = {"event": "verification", "event_id": event_id, "details": {
+                "observed": int(time.time()), "computer": computer,
+                "boss_account": str(boss_account or "")[:100],
+            }}
+        # Independent of progress notices and of the optional general error feed.
+        threading.Thread(target=self._send_verification, args=(owner, body),
+                         name="xiaoba-verification", daemon=True).start()
+
+    def _send_verification(self, owner, body):
+        for delay in (0, 2, 6):
+            if delay:
+                time.sleep(delay)
+            with self.lock:
+                if self.verification != (owner, body["event_id"]):
+                    return
+            if owner != self.client.candidate_name_scope():
+                return
+            try:
+                result = self._send(owner, body)
+                if result.get("queued") or result.get("reason") == "duplicate":
+                    if result.get("partial"):
+                        self.log("warning", "xiaoba", "人机验证提醒仅部分入队，请核对企微绑定")
+                    else:
+                        self.log("info", "xiaoba", "人机验证提醒已入队")
+                    return
+                if result.get("reason") != "unreachable":
+                    break
+            except Exception as exc:
+                if getattr(exc, "status_code", None) in (400, 401, 403, 422):
+                    break
+        self.log("warning", "xiaoba", "人机验证提醒未确认，请检查平台连接和企微绑定")
+
+    def notify(self, event, run=None, *, stats=None, active=0, eta=None, reason="", window="", boss_account="",
+               previous_job="", current_job=""):
+        if event == "verification":
+            return self._verification_notice(run, boss_account)
         with self.lock:
             state = self.runs.get(run)
             if run and not state:
                 return
             owner = state.owner if state else self.client.candidate_name_scope()
             details = dict(state.plan) if state else {"window": window}
-            if event in ("started", "finished", "stopped"):
+            if event == "job_switch":
+                if not state or state.stop_reason or not current_job:
+                    return
+                details = {"previous_job": previous_job, "current_job": current_job}
+                kind, key = "job_switch", f"{run}:{state.switch_number}"
+            elif event in ("started", "finished", "stopped"):
                 if event != "started":
                     self.runs.pop(run, None)
                 if not state or not state.scheduled or not state.started_at:
@@ -136,7 +218,7 @@ class HostingNotices:
                     result = self._send(owner, body)
                 except Exception as exc:
                     # Older platforms reject extra fields before queueing the event.
-                    if getattr(exc, "status_code", None) != 422:
+                    if body["event"] == "job_switch" or getattr(exc, "status_code", None) != 422:
                         raise
                     result = self._send(owner, {k: body[k] for k in ("event", "event_id")})
                 if not result.get("queued") and result.get("reason") != "duplicate":

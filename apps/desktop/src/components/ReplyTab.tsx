@@ -26,6 +26,7 @@ import type {
   TakeoverItem,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
+import { ReplyIssueActions, takeoverConversation, useReplyReceipts } from './ReplyIssueActions';
 import { useRecordPage } from '../lib/useRecordPage';
 import { formatRecordReason } from '../lib/recordReasons';
 import {
@@ -82,6 +83,57 @@ export function buildGreetModalRecord(rec: SentReplyRecordItem): GreetingRecordI
 }
 
 
+export function buildSentReplyConversation(rec: SentReplyRecordItem, recordsAccount: string): ReplyConversationTarget {
+  const view = replyRecordView(rec);
+  const fallbackMessages: ReplyConversationMessage[] = [];
+  if (rec.question_summary && !rec.question_summary.startsWith('[')) {
+    fallbackMessages.push({
+      id: `fallback-q-${rec.id}`,
+      direction: 'candidate',
+      kind: 'text',
+      content: rec.question_summary,
+      reply_source: 'candidate',
+      reply_source_label: '候选人',
+      timestamp: view.timeText,
+      sent_at: rec.sent_at ?? null,
+    });
+  }
+  if (rec.reply_text) {
+    fallbackMessages.push({
+      id: `fallback-r-${rec.id}`,
+      direction: 'recruiter',
+      kind: 'text',
+      content: rec.reply_text,
+      reply_source: view.source.kind,
+      timestamp: view.timeText,
+      sent_at: rec.sent_at ?? null,
+    });
+  }
+  return {
+    request: {
+      conversation_id: rec.conversation_id ?? null,
+      conversation_key: rec.conversation_key ?? null,
+      candidate_uid: rec.candidate_uid ?? null,
+      candidate_name: view.displayName !== '姓名未获取' ? view.displayName : null,
+      job_title: rec.job_title || null,
+      record_id: rec.id,
+      ...(recordsAccount ? { records_account: recordsAccount } : {}),
+    },
+    displayName: view.displayName,
+    jobTitle: rec.job_title || '',
+    fallbackMessages,
+    fallbackExchanged: {
+      wechat_exchanged: rec.wechat_exchanged,
+      phone_exchanged: rec.phone_exchanged,
+      resume_exchanged: rec.resume_exchanged,
+      exchanged_wechat: rec.exchanged_wechat,
+      exchanged_phone: rec.exchanged_phone,
+      exchanged_resume: rec.exchanged_resume,
+    },
+    fallbackResumeRecord: rec.greeted ? buildGreetModalRecord(rec) : null,
+  };
+}
+
 type ReplySubTab = 'settings' | 'records';
 const REPLY_FILTERS = { all: '全部', sent: '已回复', handoff: '待人工' } as const;
 type ReplyFilter = keyof typeof REPLY_FILTERS;
@@ -89,6 +141,8 @@ type ReplyFilter = keyof typeof REPLY_FILTERS;
 
 interface ReplyTabProps {
   recordsAccount: string;
+  onConfigureMapping?: (title: string) => void;
+  onIssueChange?: () => void;
   replyQueue: ReplyQueueEvent;
   initialSubTab?: ReplySubTab;
   initialSentRecords?: SentReplyRecordItem[];
@@ -100,6 +154,8 @@ interface ReplyTabProps {
 
 export function ReplyTab({
   recordsAccount,
+  onConfigureMapping,
+  onIssueChange,
   replyQueue,
   initialSubTab = 'records',
   initialSentRecords,
@@ -126,78 +182,18 @@ export function ReplyTab({
 
   const openSentReplyConversation = useCallback(
     (rec: SentReplyRecordItem) => {
-      const view = replyRecordView(rec);
-      const fallbackMessages: ReplyConversationMessage[] = [];
-      if (rec.question_summary && !rec.question_summary.startsWith('[')) {
-        fallbackMessages.push({
-          id: `fallback-q-${rec.id}`,
-          direction: 'candidate',
-          kind: 'text',
-          content: rec.question_summary,
-          reply_source: 'candidate',
-          reply_source_label: '候选人',
-          timestamp: view.timeText,
-          sent_at: rec.sent_at ?? null,
-        });
-      }
-      if (rec.reply_text) {
-        fallbackMessages.push({
-          id: `fallback-r-${rec.id}`,
-          direction: 'recruiter',
-          kind: 'text',
-          content: rec.reply_text,
-          reply_source: view.source.kind,
-          timestamp: view.timeText,
-          sent_at: rec.sent_at ?? null,
-        });
-      }
-      setSelectedConversation({
-        request: {
-          conversation_id: rec.conversation_id ?? null,
-          conversation_key: rec.conversation_key ?? null,
-          candidate_uid: rec.candidate_uid ?? null,
-          candidate_name: view.displayName !== '姓名未获取' ? view.displayName : null,
-          job_title: rec.job_title || null,
-          record_id: rec.id,
-          ...(recordsAccount ? { records_account: recordsAccount } : {}),
-        },
-        displayName: view.displayName,
-        jobTitle: rec.job_title || '',
-        fallbackMessages,
-        fallbackExchanged: {
-          wechat_exchanged: rec.wechat_exchanged,
-          phone_exchanged: rec.phone_exchanged,
-          resume_exchanged: rec.resume_exchanged,
-          exchanged_wechat: rec.exchanged_wechat,
-          exchanged_phone: rec.exchanged_phone,
-          exchanged_resume: rec.exchanged_resume,
-        },
-        fallbackResumeRecord: rec.greeted ? buildGreetModalRecord(rec) : null,
-      });
+      setSelectedConversation(buildSentReplyConversation(rec, recordsAccount));
     },
     [recordsAccount],
   );
 
   const openTakeoverConversation = useCallback(
     (item: TakeoverItem) => {
-      const candidateLabel =
-        resolveExactCandidateName(
-          item.candidate_display_name,
-          item.candidate_name,
-          item.candidate_alias,
-        ) || '姓名未获取';
-      setSelectedConversation({
-        request: {
-          conversation_id: item.conversation_id ?? null,
-          candidate_name: candidateLabel !== '姓名未获取' ? candidateLabel : null,
-          job_title: item.job_title || null,
-          ...(recordsAccount ? { records_account: recordsAccount } : {}),
-        },
-        displayName: candidateLabel,
-        jobTitle: item.job_title || '',
-      });
+      const target = takeoverConversation(item, recordsAccount);
+      if (target) setSelectedConversation(target);
+      else onNotify('尚未核对会话，请到 BOSS 查看原消息。', 'warn');
     },
-    [recordsAccount],
+    [recordsAccount, onNotify],
   );
 
   const refreshReplyStatus = useCallback(async () => {
@@ -209,6 +205,7 @@ export function ReplyTab({
     }
   }, []);
 
+  const receipts = useReplyReceipts(recordsAccount, subTab === 'records');
   const readRecords = useCallback(
     () =>
       ipc.replyRecordsList({
@@ -286,6 +283,7 @@ export function ReplyTab({
       void refreshReplyStatus();
       if (subTab === 'records' || res.ok) {
         void loadReplyRecords();
+        void receipts.refresh();
       }
       onNotify(
         res.message || (res.ok ? '已对当前聊天对话框执行自动回复' : '当前对话框未发送回复'),
@@ -320,7 +318,7 @@ export function ReplyTab({
         await onClearManualReminders('reply');
       } else {
         await ipc.remindersClearManual('reply', recordsAccount || undefined);
-        onNotify('已清空回复待接管提醒', 'info');
+        onNotify('已清空提醒，未解决的岗位和回执仍在待人工', 'info');
       }
       await loadReplyRecords();
     } catch (err) {
@@ -336,10 +334,19 @@ export function ReplyTab({
       : 0;
 
   const effectiveTakeovers = records?.takeovers ?? [];
+  const unmatched = (receipts.data?.items ?? []).filter(r => !effectiveTakeovers.some(i => i.receipt_token === r.token));
+  const manualCount = effectiveTakeovers.length + unmatched.length;
+  const unmuted = effectiveTakeovers.filter(i => !i.muted).length;
+  function refreshIssues() {
+    void receipts.refresh();
+    void loadReplyRecords();
+    onIssueChange?.();
+  }
   const sentRecords = records?.sent_records ?? initialSentRecords ?? [];
   const effectivePhase = replyStatus?.state ?? replyQueue.state ?? 'idle';
-  const repliedTotal =
-    replyStatus?.stats?.replied ?? replyQueue.stats?.replied ?? sentRecords.length;
+  const repliedTotal = records?.total ?? (scope === 'recent'
+    ? Math.max(sentRecords.length, replyStatus?.stats?.replied ?? replyQueue.stats?.replied ?? 0)
+    : sentRecords.length);
   const phaseBadgeText =
     effectivePhase === 'combined'
       ? '联动打招呼自动回复中'
@@ -372,9 +379,9 @@ export function ReplyTab({
         >
           <MessageSquareText size={12} />
           <span>回复记录</span>
-          {(replyQueue.pending_count > 0 || effectiveTakeovers.length > 0) && (
+          {(replyQueue.pending_count > 0 || unmuted > 0) && (
             <span className="subtab-badge subtab-badge--warn">
-              {replyQueue.pending_count + effectiveTakeovers.length}
+              {replyQueue.pending_count + unmuted}
             </span>
           )}
         </button>
@@ -726,17 +733,17 @@ export function ReplyTab({
               <div className="card-body-toolbar">
                 <span
                   className={`collapsible-card__summary collapsible-card__summary--${
-                    effectiveTakeovers.length > 0 ? 'warn' : 'ok'
+                    unmuted > 0 ? 'warn' : 'ok'
                   }`}
                 >
-                  {records ? `${effectiveTakeovers.length} 条` : '读取中'}
+                  {records ? `${manualCount} 条` : '读取中'}
                 </span>
                 <div className="btn-inline">
                   <button
                     type="button"
                     className="btn btn-secondary btn-xs"
                     data-testid="reply-clear-reminders-btn"
-                    disabled={effectiveTakeovers.length === 0 || busyAction === 'clear_reminders'}
+                    disabled={unmuted === 0 || busyAction === 'clear_reminders'}
                     onClick={() => void handleClearReplyReminders()}
                   >
                     <BellOff size={11} />
@@ -747,7 +754,7 @@ export function ReplyTab({
                       type="button"
                       className="btn btn-secondary btn-xs"
                       disabled={loadingRecords}
-                      onClick={() => void loadReplyRecords()}
+                      onClick={refreshIssues}
                     >
                       <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
                       刷新记录
@@ -763,14 +770,24 @@ export function ReplyTab({
                   </button>
                 </div>
               </div>
-              {records && effectiveTakeovers.length === 0 ? (
+              {receipts.error && <p role="alert">回执暂时无法读取，请稍后刷新。</p>}
+              {records && manualCount === 0 && !receipts.error ? (
                 <div className="empty-hint empty-hint--ok">
                   <UserCheck size={14} />
                   <span>暂无待处理提醒（当前无待人工接管会话）</span>
                 </div>
               ) : (
                 <div className="takeover-list">
+                  {unmatched.map(r => (
+                    <div className="takeover-card" key={r.token}>
+                      <strong>{r.candidate_name || '姓名未获取'} · 回复回执待核对</strong>
+                      <div className="record-card__job">岗位：{r.job_title || '未知'}</div>
+                      <ReplyIssueActions account={recordsAccount} receipt={r} onRefresh={refreshIssues} onNotify={onNotify} />
+                    </div>
+                  ))}
                   {effectiveTakeovers.map((item) => {
+                    const target = takeoverConversation(item, recordsAccount);
+                    const receipt = receipts.data?.items.find(r => r.token === item.receipt_token);
                     const candidateLabel =
                       resolveExactCandidateName(
                         item.candidate_display_name,
@@ -779,13 +796,14 @@ export function ReplyTab({
                       ) || '姓名未获取';
                     const timeLabel = formatTakeoverTimestamp(item);
                     return (
-                      <div key={item.id} className="takeover-card takeover-card--clickable">
+                      <div key={item.token || item.id} className="takeover-card takeover-card--clickable">
                         <div className="takeover-top">
                           <MessageSquareWarning size={14} className="text-warn" />
                           <button
                             type="button"
                             className="record-card__alias-btn takeover-title-btn"
-                            title={`点击查看 ${candidateLabel} 的完整聊天记录`}
+                            disabled={!target}
+                            title={target ? `点击查看 ${candidateLabel} 的完整聊天记录` : '请到 BOSS 核对会话'}
                             onClick={() => openTakeoverConversation(item)}
                           >
                             <span className="takeover-title">{candidateLabel}</span>
@@ -797,20 +815,27 @@ export function ReplyTab({
                           </button>
                           <span className="takeover-time">{timeLabel}</span>
                         </div>
+                        {item.token && <>
+                          <div className="record-card__job">岗位：{item.job_title || '未知'}</div>
+                          <div>{formatRecordReason(item.reason, '待人工处理')}</div>
+                        </>}
                         <div className="record-card__footer-actions">
-                          <button
+                          {target && <button
                             type="button"
                             className="btn btn-secondary btn-xs"
                             onClick={() => openTakeoverConversation(item)}
                           >
                             <MessageSquareText size={11} />
                             查看聊天记录
-                          </button>
-                          <details className="record-details">
+                          </button>}
+                          {!item.token && <details className="record-details">
                             <summary>{formatRecordReason(item.reason, '待人工处理')}</summary>
                             <div className="record-card__job">岗位：{item.job_title || '未知'}</div>
-                          </details>
+                          </details>}
                         </div>
+                        <ReplyIssueActions key={receipt?.token ?? item.token} account={recordsAccount}
+                          item={item} receipt={receipt} onRefresh={refreshIssues}
+                          onConfigureMapping={onConfigureMapping} onNotify={onNotify} />
                       </div>
                     );
                   })}

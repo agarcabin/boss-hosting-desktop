@@ -230,7 +230,14 @@ class Beta3OverlayCloseAndCanvasTests(unittest.TestCase):
         fb_adapter.extract_resume_overlay = Mock(return_value=ov)
         fb_adapter.detect_boss_app_error_window = Mock(return_value=None)
         fb_adapter.has_resume_rejection_prompt = Mock(return_value=False)
-        fb_adapter.dispatch_action = Mock(side_effect=be.BossElectronError("uia3_action_dispatch_failed:-2147220992"))
+        fb_adapter.dispatch_action_once = Mock(side_effect=be.BossElectronError("uia3_action_dispatch_failed:-2147220992"))
+        # An uncertain UIA dispatch must first be observed, never followed by blind input.
+        self.assertFalse(fb_adapter.dismiss_resume_overlay_fallback(ov))
+        fb_adapter.dispatch_action_once.assert_called_once_with(close_group)
+        backend.click_render_point_for_element.assert_not_called()
+        backend.send_escape_key_to_renderer.assert_not_called()
+        # With no UIA action available, the verified renderer and Escape paths are safe.
+        fb_adapter.dispatch_action_once.side_effect = be.BossElectronError("uia3_no_supported_action_pattern")
         self.assertTrue(fb_adapter.dismiss_resume_overlay_fallback(ov))
         backend.click_render_point_for_element.assert_called_once_with(1234, close_group)
         backend.send_escape_key_to_renderer.assert_called_once_with(1234)
@@ -357,6 +364,8 @@ class Beta3HistoryAndPlatformRecordsTests(unittest.TestCase):
 
             # Monthly backfill also succeeds with empty BOSS account_id / label
             server.platform_client.ingest_boss_history.reset_mock()
+            server.platform_client.boss_monthly_missing.return_value = [["2026-12-17"]]
+            server.platform_client.ingest_boss_monthly_missing.return_value = {"ok": True, "saved_count":1, "existing_count":0}
             monthly = {
                 "boss_account_label": "",
                 "boss_account_id": None,
@@ -369,9 +378,9 @@ class Beta3HistoryAndPlatformRecordsTests(unittest.TestCase):
             }
             server._save_monthly_backfill(monthly, person, "2026-12-18")
             self.assertFalse(any("boss_history_account_unverified" in m for _, _, m in logs))
-            server.platform_client.ingest_boss_history.assert_called_once()
-            m_kind, m_body = server.platform_client.ingest_boss_history.call_args.args[:2]
-            self.assertEqual(m_kind, "monthly")
+            server.platform_client.ingest_boss_history.assert_not_called()
+            server.platform_client.ingest_boss_monthly_missing.assert_called_once()
+            m_body = server.platform_client.ingest_boss_monthly_missing.call_args.args[0]
             self.assertEqual(m_body["boss_account_label"], "当前BOSS账号")
 
     def test_greeting_and_reply_records_isolate_by_platform_account_and_ignore_boss_account(self):

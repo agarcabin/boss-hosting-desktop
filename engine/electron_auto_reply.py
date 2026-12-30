@@ -46,6 +46,9 @@ import focus_guard  # noqa: E402
 import llm_client  # noqa: E402
 import platform_client as platform_mod  # noqa: E402
 import record_linking  # noqa: E402
+import reply_guard  # noqa: E402
+import reply_receipts  # noqa: E402
+import reply_handoffs  # noqa: E402
 import state_paths  # noqa: E402
 import updater  # noqa: E402
 
@@ -77,12 +80,12 @@ _EXCHANGE_KIND_ZH: dict[str, str] = {
 }
 
 WECHAT_EXCHANGED_ACK_POOL: tuple[str, ...] = (
-    "收到您的微信号啦，因为公司工作号每天主动加好友有次数限制，麻烦您主动加一下我这边微信哦，通过后我马上把岗位明细和现场实拍发您",
-    "微信号收到啦！近期加人比较频繁，我这边主动搜索添加好友受限了，麻烦您那边主动加一下我微信哈，加好立刻给您发详细岗位介绍",
-    "好的，微信号已经收到啦～公司号最近风控限制主动加人，方便您主动点一下加我微信吗？加上后我把车间环境和薪资明细直接发您看",
-    "收到您的微信啦！我这边工作号今天主动添加额度用完了，麻烦您顺手加一下我微信哦，通过后随时细聊确认细节",
-    "微信号已收到～为了更快把岗位详情单和上班定位发给您，加上公司号主动加好友有限制，麻烦您主动加一下我微信哈",
-    "收到啦，因为我这边工作微信近期主动加人受限，麻烦您那边主动加一下我哦，加上后我第一时间把岗位资料发给您参考",
+    "收到您的微信号啦，麻烦您主动加一下我的微信，方便继续聊岗位细节。",
+    "微信号收到啦，方便的话请您主动加一下我的微信吧。",
+    "收到您的微信啦，麻烦您加一下我，咱们微信上继续沟通。",
+    "微信号已收到，方便您主动加一下我的微信吗？",
+    "收到您的微信号啦，您方便时加一下我，咱们再聊聊工作安排。",
+    "微信号收到啦，麻烦您顺手加一下我的微信吧。",
 )
 _WECHAT_EXCHANGED_ACK_SENT_RE = re.compile(
     r"(?:收到(?:您的)?微信号?|微信号(?:已)?收到).*?(?:主动加|加一下我|顺手加)|"
@@ -94,7 +97,7 @@ _WECHAT_EXCHANGED_ACK_SENT_RE = re.compile(
 def is_exchange_card_or_request_text(text: str) -> bool:
     """Return True if text is a BOSS contact-exchange request card or exchanged result card."""
     is_ex, _, _ = be.classify_exchange_card_text(str(text or ""))
-    return is_ex
+    return is_ex or reply_guard.notice_tail(text)
 
 
 def select_wechat_exchanged_ack_reply(
@@ -337,12 +340,11 @@ def has_unacknowledged_wechat_exchange(
     dialog: dict[str, Any] | None,
     *,
     ack_already_sent: bool = False,
+    now: datetime | None = None,
 ) -> bool:
     """Return True when the dialog shows a newly exchanged WeChat card/agreement awaiting our ask-to-add reply."""
     if ack_already_sent or not isinstance(dialog, dict):
         return False
-    if dialog.get("just_accepted_wechat_exchange") or str(dialog.get("accepted_exchange_kind") or "").lower() == "wechat":
-        return True
     ordered = list(dialog.get("all_messages") or dialog.get("archive_messages") or dialog.get("messages") or [])
     last_wx_idx = -1
     for idx, item in enumerate(ordered):
@@ -355,26 +357,52 @@ def has_unacknowledged_wechat_exchange(
         is_ex, inferred_type, inferred_state = be.classify_exchange_card_text(raw_text)
         eff_type = card_type or inferred_type
         eff_state = ex_state or inferred_state
-        if (kind == "contact_exchange" or is_ex) and eff_state == "exchanged" and (
+        if (kind == "contact_exchange" or (is_ex and item.get("role") == "system")) and eff_state == "exchanged" and (
             eff_type == "wechat_exchange" or "微信" in raw_text
         ):
             last_wx_idx = idx
-    if last_wx_idx < 0:
+    if last_wx_idx < 0 or not reply_guard.recent_exchange(ordered[last_wx_idx], now or datetime.now(CN_TZ)):
         return False
     for item in ordered:
         if not isinstance(item, dict) or item.get("role") != "recruiter":
             continue
         txt = str(item.get("text") or "").strip()
-        if txt and (_WECHAT_EXCHANGED_ACK_SENT_RE.search(txt) or _CONTACT_RECEIVED_ACK_RE.fullmatch(txt)):
+        if txt and (txt in WECHAT_EXCHANGED_ACK_POOL or _WECHAT_EXCHANGED_ACK_SENT_RE.search(txt)
+                    or _CONTACT_RECEIVED_ACK_RE.fullmatch(txt)):
             return False
     for item in ordered[last_wx_idx + 1 :]:
         if not isinstance(item, dict):
             continue
-        if item.get("role") == "candidate" and str(item.get("kind") or "text").lower() == "text":
-            txt = str(item.get("text") or "").strip()
-            if txt and not is_exchange_card_or_request_text(txt):
-                return False
+        # Accept only a demonstrable duplicate of an earlier request. A new
+        # undated request after completion is not an invitation to send.
+        if (item.get("kind") == "contact_exchange" and item.get("card_type") == "wechat_exchange"
+                and item.get("exchange_state") == "request" and not item.get("sent_at")
+                and item.get("native_id") and any(
+                    isinstance(prev, dict) and all(prev.get(k) == item.get(k) for k in
+                        ("native_id", "kind", "card_type", "exchange_state", "card_text", "role"))
+                    for prev in ordered[:last_wx_idx])):
+            continue
+        return False
     return True
+
+
+def _notice_at_end(dialog: dict) -> bool:
+    return be.chat_ends_with_notice(dialog)
+
+
+def reply_turn_guard(dialog: dict, *, ack_clock=None):
+    """Revalidate the generation-time tail on each adapter read and before dispatch."""
+    expected = be._chat_tail_event(dialog)
+
+    def valid(live, sent_count):
+        if (not sent_count and be._chat_tail_event(live) != expected
+                and (ack_clock is not None or not expected or live.get("_verified_append_origin") != expected)):
+            return False
+        if ack_clock is not None:
+            return not sent_count and has_unacknowledged_wechat_exchange(live, now=ack_clock())
+        return not _notice_at_end(live)
+
+    return valid
 
 
 def is_wechat_guidance_reply(reply_text: str, gen_result: dict[str, Any] | None = None) -> bool:
@@ -482,6 +510,55 @@ _CHAT_DIAGNOSTIC_REASONS = frozenset({
     "chat_editor_not_found", "chat_send_button_not_found",
     "conversation_closed", "human_draft_present", "reply_segments_invalid", "job_closed",
 })
+
+
+# Wire-safe diagnostics only. Never copy message bodies, UI values, or exception
+# strings from a failed send into a platform report.
+RECEIPT_DETAILS = {
+    "identity_conflict": "会话身份冲突",
+    "selection_missing_unverified": "选中行消失，无法核实原会话",
+    "selection_missing_history_changed": "选中行消失，聊天历史不连续",
+    "selection_missing_anchor_changed": "选中行消失，原消息无法匹配",
+    "selection_missing_bubble_not_visible": "选中行消失，未找到新消息",
+    "selection_missing_unstable": "选中行消失，连续核对结果不一致",
+    "selection_missing_bubble_mismatch": "选中行消失，新消息内容不符",
+    "row_refresh_unverified": "会话行更新后无法核实",
+    "dialog_unavailable": "未能读取对话",
+    "draft_not_cleared": "输入框没有清空",
+    "bubble_not_visible": "未找到新发出的消息",
+    "bubble_mismatch": "新消息与发送内容不符",
+    "transcript_changed": "聊天历史发生变化",
+    "read_error": "读取聊天记录异常",
+    "partial_sent": "分段回复仅部分成功",
+    "conversation_changed_during_send": "发送后会话发生变化",
+    "send_receipt_unconfirmed": "等待发送结果超时",
+    "interrupted": "回执检查被中断",
+    "conversation_account_mismatch": "账号不一致",
+    "conversation_candidate_mismatch": "候选人不一致",
+    "conversation_job_mismatch": "沟通岗位不一致",
+    "conversation_id_mismatch": "会话标识不一致",
+    "conversation_selection_mismatch": "选中行不一致",
+    "conversation_identity_incomplete": "会话身份不完整",
+    "conversation_identity_ambiguous": "会话身份不唯一",
+    "other": "无法确认发送结果",
+}
+
+
+def _receipt_detail(result):
+    state = str(result.get("receipt_state") or "")
+    if state.startswith("read_error_"):
+        return "read_error"
+    if state in RECEIPT_DETAILS and state != "identity_conflict":
+        return state
+    for key in ("detail_reason", "reason"):
+        value = result.get(key)
+        if isinstance(value, str) and value in RECEIPT_DETAILS:
+            return value
+    if result.get("sent_texts"):
+        return "partial_sent"
+    if result.get("cancelled") or result.get("frozen"):
+        return "interrupted"
+    return "identity_conflict" if state == "identity_conflict" else "other"
 
 
 def _chat_diagnostic_reason(reason: Any) -> str:
@@ -646,6 +723,7 @@ class ElectronAutoReplyController:
         self.boss_job_title_is_ambiguous: Callable[[str], bool] = lambda _title: False
         self.mapping_owner_matches: Callable[[str], bool] = lambda _label: True
         self.boss_job_recruiting_status: Callable[[str], bool | None] = lambda _title: None
+        self.reply_mapping_current: Callable[[dict], bool] = lambda _row: True
         self.platform_client = platform_client
         self.operation_counts = operation_counts
         self._latest_run_id: str | None = None
@@ -693,6 +771,13 @@ class ElectronAutoReplyController:
         self._failed_conversation_cooldowns: dict[str, dict[str, Any]] = {}
         self._failed_conversation_cooldown_s: float = 75.0
         self._unmapped_rows = {}
+        self._mapping_recheck = None
+        # UI lock serializes these digests. Keep neither chat text nor UIA handles across polls.
+        self._observed_pane = None
+        self._handled_pane_turns = {}
+        self._restore_inbox_after = 0.0
+        self._pane_failure = self._pane_recheck = None
+        self._release_after = 0.0
         self.last_empty_poll = None
         self._exchange_counts_cache: dict[str, dict[str, int]] = {}
         self._stats: dict[str, int] = {
@@ -710,12 +795,16 @@ class ElectronAutoReplyController:
         self._last_scan_at: str = ""
         self._last_activity: str = "自动回复待机中"
         self._active_candidate_label: str | None = None
-        self._wechat_ack_sent_convs: set[str] = set()
+        self._wechat_ack_sent_convs: set[tuple[str, str]] = set()
         self._wechat_ack_rotation_counter: int = 0
         self._resume_backfill_fail_cooldowns: dict[str, float] = {}
         self._resume_backfill_fail_cooldown_s: float = 300.0
         self._ocr_fn: Callable[[bytes, int, int], Any] | None = None
         self._load_persisted_fingerprints()
+        with contextlib.suppress(OSError, sqlite3.Error):
+            reply_handoffs.adopt_legacy(self.reply_db_path, self._SKIP_HANDOFF_REASONS)
+        self.receipts = reply_receipts.ReceiptBook(self.reply_db_path, self)
+        self._receipt_pending_locks = {}
 
     # ------------------------------------------------------------------ Persistence & Logging
 
@@ -1339,16 +1428,16 @@ class ElectronAutoReplyController:
             if isinstance(ex_map, dict):
                 for k, v in ex_map.items():
                     if isinstance(v, dict) and v.get("wechat_ack_sent"):
-                        self._wechat_ack_sent_convs.add(str(k))
+                        self._wechat_ack_sent_convs.add((str(v.get("record_owner") or ""), str(k)))
         except Exception:
             pass
 
-    def _has_sent_wechat_ack(self, *keys: str) -> bool:
+    def _has_sent_wechat_ack(self, *keys: str, record_owner: str = "") -> bool:
         clean_keys = [str(k or "").strip() for k in keys if str(k or "").strip()]
         if not clean_keys:
             return False
         with self._state_lock:
-            if any(k in self._wechat_ack_sent_convs for k in clean_keys):
+            if any((record_owner, k) in self._wechat_ack_sent_convs for k in clean_keys):
                 return True
         try:
             prefs = self._open_preferences()
@@ -1356,12 +1445,32 @@ class ElectronAutoReplyController:
             if isinstance(ex_map, dict):
                 for k in clean_keys:
                     entry = ex_map.get(k)
-                    if isinstance(entry, dict) and entry.get("wechat_ack_sent"):
+                    if (isinstance(entry, dict) and entry.get("wechat_ack_sent")
+                            and str(entry.get("record_owner") or "") == record_owner):
                         with self._state_lock:
-                            self._wechat_ack_sent_convs.add(k)
+                            self._wechat_ack_sent_convs.add((record_owner, k))
                         return True
         except Exception:
             pass
+        if record_owner and self.reply_db_path.is_file():
+            try:
+                with contextlib.closing(sqlite3.connect(
+                    self.reply_db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1
+                )) as db:
+                    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_exchanges'").fetchone():
+                        return False
+                    row = db.execute(
+                        "SELECT conv_key FROM conversation_exchanges WHERE record_owner=? AND wechat_ack_sent=1 "
+                        "AND conv_key IN (" + ",".join("?" for _ in clean_keys) + ") LIMIT 1",
+                        (record_owner, *clean_keys),
+                    ).fetchone()
+                    if row:
+                        with self._state_lock:
+                            self._wechat_ack_sent_convs.add((record_owner, row[0]))
+                        return True
+            except (OSError, sqlite3.Error):
+                # An unreadable receipt ledger cannot prove that resending is safe.
+                return True
         return False
 
     def _update_conversation_exchange_flags(
@@ -1395,7 +1504,7 @@ class ElectronAutoReplyController:
         if wechat_ack_sent:
             with self._state_lock:
                 for k in clean_keys:
-                    self._wechat_ack_sent_convs.add(k)
+                    self._wechat_ack_sent_convs.add((record_owner, k))
         ex_wx = str(flags.get("exchanged_wechat") or "").strip() or None
         ex_ph = str(flags.get("exchanged_phone") or "").strip() or None
         ex_rs = str(flags.get("exchanged_resume") or "").strip() or None
@@ -1500,6 +1609,8 @@ class ElectronAutoReplyController:
             changed = False
             for k in clean_keys:
                 prev = ex_map.get(k) if isinstance(ex_map.get(k), dict) else {}
+                if str(prev.get("record_owner") or "") != str(record_owner or ""):
+                    prev = {}
                 prev_rs = prev.get("exchanged_resume")
                 merged_rs = ex_rs if (ex_rs and (not prev_rs or prev_rs == "已交换简历")) else (prev_rs or ex_rs)
                 updated = {
@@ -1652,22 +1763,72 @@ class ElectronAutoReplyController:
             return bool(mapping.get("auto_reply"))
         return bool(mapping.get("reply_enabled", True))
 
-    def _known_boss_job_titles(self) -> tuple[str, ...]:
-        """Collect currently open/mapped BOSS published titles for row title/preview disambiguation."""
-        titles: set[str] = set()
+    @staticmethod
+    def _reply_title_keys(mapping):
+        if not mapping.get("boss_published_title"):
+            return ()
+        names = (mapping["boss_published_title"], *(mapping.get("boss_title_aliases") or ()))
+        return tuple(dict.fromkeys(" ".join(str(name).split()) for name in names if name))
+
+    def _reply_mapping_candidates(self):
+        """Prepare one scoped pool for an unread lookup or an entire reverse check."""
+        daily, active = [], {}
+        daily_read = active_read = "no_client"
         if self.platform_client is not None:
+            daily_read = active_read = "read_failed"
             with contextlib.suppress(Exception):
-                for mapping in self.platform_client.daily_mappings_list() or []:
-                    if isinstance(mapping, dict):
-                        title = str(mapping.get("boss_published_title") or mapping.get("job_title") or "").strip()
-                        if title and self.boss_job_recruiting_status(title) is not False:
-                            titles.add(title)
+                daily = list(self.platform_client.daily_mappings_list() or [])
+                daily_read = "ok"
             with contextlib.suppress(Exception):
                 active = dict(self.platform_client.active_mapping or {})
-                title = str(active.get("boss_published_title") or active.get("job_title") or "").strip()
-                if title and self.boss_job_recruiting_status(title) is not False:
-                    titles.add(title)
-        return tuple(sorted(titles, key=len, reverse=True))
+                active_read = "ok"
+        project = getattr(self, "project_reply_mapping", None)
+        rows, rejected = [], []
+        for raw in [*daily, active]:
+            if not isinstance(raw, dict) or not raw:
+                continue
+            if raw is active:
+                # An old active snapshot cannot override a disabled or no-longer
+                # published daily row, even when the latter was filtered out.
+                native = platform_mod.boss_native_job_id(raw)
+                if any(isinstance(r, dict) and platform_mod.mapping_account_matches(r, raw) and
+                       ((native and native == platform_mod.boss_native_job_id(r)) or
+                        r.get("boss_published_title") == raw.get("boss_published_title")) for r in daily):
+                    continue
+            if project:
+                reason, row = project(raw)
+            else:
+                row = dict(raw)
+                title = str(row.get("boss_published_title") or "").strip()
+                reason = ""
+                if not self.mapping_owner_matches(str(row.get("boss_account_label") or "").strip()):
+                    reason = "account"
+                elif self.boss_job_recruiting_status(title) is False or not self.reply_mapping_current(row):
+                    reason = "absent"
+            if reason:
+                rejected.append((reason, raw))
+                continue
+            if raw is active:
+                # Several BOSS listings may legitimately share one cloud job.
+                native = platform_mod.boss_native_job_id(row)
+                if any((native and native == platform_mod.boss_native_job_id(r))
+                       or r.get("boss_published_title") == row.get("boss_published_title") for r in rows):
+                    continue
+                row["_active_entry"] = True
+            rows.append(row)
+        meta = {
+            "daily": {"read": daily_read, "count": len(daily)},
+            "active": {"read": active_read, "present": bool(active),
+                       "included": any(r.get("_active_entry") for r in rows),
+                       "has_job_id": active.get("job_id") is not None,
+                       "has_title": bool(active.get("boss_published_title") or active.get("job_title"))},
+            "local": {"read": "disabled", "count": 0, "examined_exact_count": 0},
+        }
+        return rows, rejected, meta
+
+    def _known_boss_job_titles(self) -> tuple[str, ...]:
+        rows, _, _ = self._reply_mapping_candidates()
+        return tuple(sorted({t for row in rows for t in self._reply_title_keys(row)}, key=len, reverse=True))
 
     def _resolve_job_mapping(
         self,
@@ -1676,6 +1837,7 @@ class ElectronAutoReplyController:
         allow_active_fallback: bool = False,
         trace_id: str = "",
         stage: str = "job_mapping",
+        mapping_pool=None,
     ) -> dict[str, Any]:
         """Map BOSS conversation job title -> Unified Platform ``(company_id, job_id, reply_enabled)``.
 
@@ -1683,50 +1845,19 @@ class ElectronAutoReplyController:
         Closed/unlisted jobs and the deprecated legacy local ``Preferences`` mapping table are never used.
         """
         clean_title = " ".join(str(dialog_job_title or "").split()).strip()
-        daily_list: list[dict[str, Any]] = []
-        active_map: dict[str, Any] = {}
-        daily_read = active_read = "no_client"
-        if self.platform_client is not None:
-            daily_read = active_read = "read_failed"
-            try:
-                daily_list = list(self.platform_client.daily_mappings_list() or [])
-                daily_read = "ok"
-            except Exception:
-                pass
-            try:
-                active_map = dict(self.platform_client.active_mapping or {})
-                active_read = "ok"
-            except Exception:
-                pass
-
-        raw_candidates = list(daily_list)
-        active_included = bool(active_map) and all(
-            m.get("job_id") != active_map.get("job_id")
-            and str(m.get("boss_published_title") or "").strip() != str(active_map.get("boss_published_title") or "").strip()
-            for m in raw_candidates if isinstance(m, dict)
-        )
-        if active_included:
-            raw_candidates.insert(0, active_map)
-
-        candidates = [
-            m for m in raw_candidates
-            if isinstance(m, dict)
-            and self.mapping_owner_matches(str(m.get("boss_account_label") or "").strip())
-            and self.boss_job_recruiting_status(
-                str(m.get("boss_published_title") or m.get("job_title") or "").strip()
-            ) is not False
-        ]
+        candidates, rejected, diagnostics = mapping_pool or self._reply_mapping_candidates()
+        active_map = next((row for row in candidates if row.get("_active_entry")), {})
+        absent_titles = {t for reason, raw in rejected if reason in ("absent", "closed")
+                         for t in self._reply_title_keys(raw)}
+        absent_titles.difference_update(t for m in candidates for t in self._reply_title_keys(m))
 
         compatible_count = exact_count = match_count = None
 
         def finish(result: dict[str, Any], *, source: str = "none", reason: str = "matched") -> dict[str, Any]:
             if trace_id:
-                matching_without_job_id = sum(
-                    1 for m in candidates if isinstance(m, dict) and m.get("job_id") is None
-                    and be._chat_job_titles_compatible(
-                        str(m.get("boss_published_title") or m.get("job_title") or ""), clean_title
-                    )
-                )
+                missing_ids = sum(m.get("job_id") is None and clean_title in self._reply_title_keys(m)
+                                  for m in candidates)
+                excluded = [reason for reason, raw in rejected if clean_title in self._reply_title_keys(raw)]
                 self._log_job_diagnostic(
                     trace_id, stage, ok=bool(result.get("mapped")),
                     reason=reason, title_state=_chat_title_state(clean_title), source=source,
@@ -1734,20 +1865,25 @@ class ElectronAutoReplyController:
                     reply_enabled=bool(result.get("reply_enabled")), allow_active_fallback=allow_active_fallback,
                     compatible_count=compatible_count, exact_count=exact_count, match_count=match_count,
                     candidates={
-                        "daily": {"read": daily_read, "count": len(daily_list)},
-                        "active": {"read": active_read, "present": bool(active_map), "included": active_included,
-                                   "has_job_id": active_map.get("job_id") is not None,
-                                   "has_title": bool(active_map.get("boss_published_title") or active_map.get("job_title"))},
-                        "local": {"read": "disabled", "count": 0, "examined_exact_count": 0},
-                        "matching_without_job_id": matching_without_job_id,
+                        **diagnostics,
+                        "eligible": len(candidates),
+                        "account_excluded": sum(reason == "account" for reason, _ in rejected),
+                        "publication_excluded": sum(reason != "account" for reason, _ in rejected),
+                        "matching_account_excluded": excluded.count("account"),
+                        "matching_publication_excluded": len(excluded) - excluded.count("account"),
+                        "matching_without_job_id": missing_ids,
+                        "matching_aliases": sum(clean_title in self._reply_title_keys(m)[1:] for m in candidates),
+                        "matching_display_only": sum(clean_title == m.get("boss_display_title")
+                                                     and clean_title not in self._reply_title_keys(m) for m in candidates),
                     },
                 )
             return result
 
-        if clean_title and self.boss_job_title_is_ambiguous(clean_title):
+        if clean_title and (self.boss_job_title_is_ambiguous(clean_title) or any(
+                why == "ambiguous" and clean_title in self._reply_title_keys(row) for why, row in rejected)):
             return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"},
                           reason="ambiguous_published_title")
-        if clean_title and self.boss_job_recruiting_status(clean_title) is False:
+        if clean_title and (clean_title in absent_titles or self.boss_job_recruiting_status(clean_title) is False):
             return finish({
                 "mapped": False,
                 "reply_enabled": False,
@@ -1763,13 +1899,11 @@ class ElectronAutoReplyController:
         compatible_count = exact_count = match_count = 0
         if clean_title:
             matches = [
-                m for m in candidates if isinstance(m, dict) and m.get("job_id") is not None
-                and str(m.get("boss_published_title") or "").strip()
-                and be._chat_job_titles_compatible(
-                    str(m.get("boss_published_title") or m.get("job_title") or ""), clean_title
-                )
+                m for m in candidates if m.get("job_id") is not None and
+                any(be._chat_job_titles_compatible(name, clean_title) for name in self._reply_title_keys(m))
             ]
-            exact = [m for m in matches if str(m.get("boss_published_title") or m.get("job_title") or "").strip() == clean_title]
+            exact = [m for m in matches if clean_title in self._reply_title_keys(m)
+                     and not clean_title.endswith(("…", "..."))]
             compatible_count, exact_count = len(matches), len(exact)
             matches = exact
             match_count = len(matches)
@@ -1779,12 +1913,16 @@ class ElectronAutoReplyController:
             if matches:
                 best_map = matches[0]
                 source = "active_title_match" if best_map is active_map else "daily"
+                if clean_title in self._reply_title_keys(best_map)[1:]:
+                    source = "verified_alias"
 
         if best_map is None and allow_active_fallback:
             active_title = str((active_map or {}).get("boss_published_title") or (active_map or {}).get("job_title") or "").strip()
             if (
                 active_map
                 and active_map.get("job_id") is not None
+                and self.mapping_owner_matches(str(active_map.get("boss_account_label") or "").strip())
+                and self.reply_mapping_current(active_map)
                 and self.boss_job_recruiting_status(active_title) is not False
             ):
                 best_map = active_map
@@ -1798,6 +1936,9 @@ class ElectronAutoReplyController:
             return finish({
                 "mapped": True,
                 "reply_enabled": True if allow_active_fallback else reply_enabled,
+                "auto_followup": best_map.get("auto_followup", reply_enabled) is True,
+                "boss_job_id": platform_mod.boss_native_job_id(best_map) or None,
+                "boss_job_key": best_map.get("boss_job_key"),
                 "company_id": best_map.get("company_id"),
                 "job_id": best_map.get("job_id"),
                 "job_title": clean_title or m_title,
@@ -1895,11 +2036,13 @@ class ElectronAutoReplyController:
         exchange_result: dict[str, Any] | None = None,
         exchange_flags: dict[str, Any] | None = None,
         reply_source: str = "",
-    ) -> None:
-        now_dt = self._clock().astimezone()
+        receipt_token: str = "",
+        submitted_at: float | None = None,
+    ) -> bool:
+        now_dt = datetime.fromtimestamp(submitted_at).astimezone() if submitted_at else self._clock().astimezone()
         now_cn = now_dt.astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
         sent_at_iso = now_dt.replace(microsecond=0).isoformat()
-        record_id = f"reply-{uuid.uuid4().hex[:12]}"
+        record_id = f"reply-{receipt_token or uuid.uuid4().hex[:12]}"
         if name_source is not None:
             self._observe_chat_name(name_owner, name_source, record=record_id)
         record_owner = self._business_record_owner(name_owner, name_source)
@@ -1910,7 +2053,7 @@ class ElectronAutoReplyController:
         )
         # A successful exchange can become visible only after the reply.
         # Re-extract from the live receipt without reusing cached flags.
-        if name_owner and name_source and name_source.get("ok") and not name_source.get("native_identity_conflict"):
+        if not receipt_token and name_owner and name_source and name_source.get("ok") and not name_source.get("native_identity_conflict"):
             with contextlib.suppress(Exception):
                 live = extract_dialog_exchange_details(name_source, exchange_result=exchange_result)
                 if live.get("exchanged_phone") or live.get("exchanged_wechat"):
@@ -1951,6 +2094,8 @@ class ElectronAutoReplyController:
             if not isinstance(sent_list, list):
                 sent_list = []
                 prefs.data["sent_replies"] = sent_list
+            if receipt_token:
+                sent_list[:] = [r for r in sent_list if not isinstance(r, dict) or r.get("id") != record_id]
             sent_list.append(
                 {
                     "id": record_id,
@@ -1998,7 +2143,8 @@ class ElectronAutoReplyController:
                 del sent_list[:-500]
             prefs.flush()
         except Exception:
-            pass
+            if receipt_token:
+                return False
         self._update_conversation_exchange_flags(
             keys=[conversation_key or "", eff_conv_id, candidate_uid or ""],
             flags=resolved_details,
@@ -2048,6 +2194,7 @@ class ElectronAutoReplyController:
                 job_title=str(job_title or ""),
                 record_owner=record_owner,
             )
+        return True
 
     def _persist_handoff(
         self,
@@ -3633,7 +3780,65 @@ class ElectronAutoReplyController:
         return (self._manual_key(dialog), hashlib.sha256(body.encode()).digest())
 
     def _receipt_locked(self, dialog, turn_fp):
-        return turn_fp in self._unconfirmed_turns or self._inbound_key(dialog) in self._uncertain_inbound
+        return (turn_fp in self._unconfirmed_turns or self._inbound_key(dialog) in self._uncertain_inbound
+                or bool(self._receipt_block(dialog)))
+
+    def _receipt_block(self, dialog, ack=False):
+        owner = self._business_record_owner(self._platform_reply_session()[0], dialog)
+        return self.receipts.blocked(owner, dialog, ack)
+
+    def _apply_receipt(self, owner, token, entry, created, status):
+        """Commit only confirmed local history. Never regenerate, exchange or contact a candidate here."""
+        person = self._platform_reply_session()[0]
+        dialog = dict(entry["proof"]["identity"], ok=True)
+        if owner != self._business_record_owner(person, dialog):
+            return False
+        parts = entry["confirmed"] + ([entry["text"]] if status == "sent" and entry["text"] else [])
+        if not parts:
+            return True
+        link = sent_reply_chat_linkage(dialog, person)
+        conv = dialog["selected_row_id"] or dialog["conversation_id"]
+        text = " ".join(parts)
+        if not self._persist_sent_reply(
+                candidate_alias=mask_candidate_alias(dialog["candidate_name"]), **link,
+                conversation_id=conv, job_title=dialog["job_title"], question_summary=entry["question"],
+                reply_text=text, needs_verification=entry["source"] == "fallback",
+                turn_fingerprint=entry["fp"], run_id=entry["run_id"], name_source=dialog,
+                name_owner=person, reply_source=entry["source"], receipt_token=token, submitted_at=created,
+                exchange_flags={"wechat_exchanged": True} if entry["ack"] else None):
+            return False
+        if entry["ack"]:
+            self._update_conversation_exchange_flags(
+                keys=[link.get("conversation_key"), dialog.get("native_conversation_id"), conv],
+                record_owner=owner, flags={"wechat_exchanged": True}, wechat_ack_sent=True)
+        self.record_auto_sent_ledger(dialog=dialog, conv_id=conv, segments=parts, full_text=text,
+                                     record_owner=owner, name_owner=person, reply_source=entry["source"])
+        if self.operation_counts and entry.get("person"):
+            self.operation_counts.confirm_recovered(entry["person"], token)
+        return True
+
+    def _release_receipt(self, owner, token, entry, status):
+        self._clear_receipt_handoff(owner, dict(entry["row"], _receipt_token=token))
+        delivered = bool(entry["confirmed"] or (entry["text"] and status == "sent"))
+        with self._state_lock:
+            prior = self._receipt_pending_locks.pop(token, None)
+            if prior:
+                manual, inbound, conversation = prior
+                self._uncertain_inbound.discard(inbound)
+                self._uncertain_acks.discard(manual)
+                self._recovery_reviews.pop(conversation, None)
+                self._clear_failed_conversation_cooldown(conversation)
+            if entry["fp"]:
+                self._unconfirmed_turns.pop(entry["fp"], None)
+                if delivered:
+                    self._replied_fingerprints.add(entry["fp"])
+            if delivered and prior:
+                self._stats["replied"] += 1
+                self._health_success += 1
+                if entry["source"] == "fallback":
+                    self._stats["fallback_replied"] += 1
+        self._log("info", f"receipt_resolved status={status} confirmed={len(entry['confirmed']) + int(status=='sent')}")
+        self._emit_queue_event()
 
     _SKIP_HANDOFF_REASONS = {
         "missing_job_title": "未识别到沟通岗位，请核对岗位后处理",
@@ -3665,22 +3870,24 @@ class ElectronAutoReplyController:
     def _review_skipped_result(self, row, session, result):
         if (result.get("pending_verification") or result.get("action") == "unconfirmed"
                 or result.get("reason") == "pending_receipt_verification"):
-            self._queue_skipped_handoff(row, session, "reply_receipt_unconfirmed")
+            self._queue_skipped_handoff(dict(row, _receipt_token=result.get("receipt_token") or ""),
+                                        session, "reply_receipt_unconfirmed")
         elif result.get("action") == "skipped" and not result.get("ok"):
             self._queue_skipped_handoff(row, session, result.get("reason"))
 
-    def _queue_skipped_handoff(self, row, session, reason):
+    def _queue_skipped_handoff(self, row, session, reason, *, standalone_issue=False):
         """Record an operator reminder only. Never mark the thread manual or schedule a send."""
         try:
             label = self._SKIP_HANDOFF_REASONS.get(reason)
-            if not label or not session or not session[0] or self._platform_reply_session() != session:
+            if not label:
+                return
+            if not session or not session[0] or self._platform_reply_session() != session:
+                self._log("info", "handoff state=session_changed", update_activity=False)
                 return
             owner = self._business_record_owner(session[0], None)
             if not owner:
+                self._log("info", "handoff state=owner_unavailable", update_activity=False)
                 return
-            # Always use the original list row, never the pane that replaced it.
-            native = str(row.get("native_account_id") or "")
-            thread = str(row.get("native_conversation_id") or row.get("conversation_id") or "")
             name = str(row.get("candidate_name") or "").strip()
             job = str(row.get("job_title") or "").strip()
             ambiguous = (not row.get("ok", True) or row.get("identity_ambiguous")
@@ -3689,57 +3896,97 @@ class ElectronAutoReplyController:
                 name = ""
             if not row.get("ok", True) or row.get("title_conflict") or job in be._PLACEHOLDER_CHAT_JOB_TITLES:
                 job = ""
-            def digest(parts):
-                return hashlib.sha256(json.dumps(parts, ensure_ascii=False, default=str).encode()).hexdigest()
-
-            key = "handoff-skip-" + digest((owner, native, thread or (name, job, row.get("identity_slot"))))
+            native = str(row.get("native_account_id") or "")
+            thread = reply_handoffs.thread_key(owner, row) or reply_handoffs.digest(
+                (owner, native, (name, job, row.get("identity_slot"))))
+            receipt = row.get("_receipt_token") if reason == reply_handoffs.RECEIPT else None
+            receipt = receipt if reply_handoffs.valid_token(receipt) else None
+            if receipt:
+                key = reply_handoffs.receipt_key(owner, receipt)
+            elif reason in reply_handoffs.MAPPING:
+                key = "handoff-skip-" + thread
+            else:
+                key = "handoff-check-" + thread
             last = next((m for m in reversed(row.get("messages") or []) if m.get("role") == "candidate"), {})
-            turn = digest((reason, last.get("native_id"), row.get("preview") or last.get("text"), row.get("date")))
-            if self._skip_handoff_turns.get(key) == turn:
+            turn = reply_handoffs.digest((reason, receipt)) if receipt else reply_handoffs.digest((
+                reason, last.get("native_id"), row.get("preview") or last.get("text"), row.get("date")))
+            if reason not in reply_handoffs.PERSISTENT and self._skip_handoff_turns.get(key) == turn:
                 return
-            created = self._write_skip_handoff(owner, key, turn, name, job, label)
+            chat_key = None if ambiguous else sent_reply_chat_linkage(row, session[0]).get("conversation_key")
+            state = self._write_skip_handoff(owner, key, turn, name, job, label, reason, chat_key, receipt)
             if len(self._skip_handoff_turns) >= 512:
                 self._skip_handoff_turns.pop(next(iter(self._skip_handoff_turns)))
             self._skip_handoff_turns[key] = turn
-            if created:
+            if state is True or state == "created":
                 with self._state_lock:
                     self._stats["handoffs"] += 1
-                self._log("info", f"已加入人工待办，继续托管 skip_issue={reason}")
+                self._log("info", f"已加入人工待办，继续托管 handoff_reason={reason}")
+                if standalone_issue:
+                    self._log("warning", f"已跳过未能核实的会话 skip_issue={reason}", update_activity=False)
+            elif state in ("repeated", "updated", "resolved"):
+                self._log("info", f"handoff kind={reason} state={state}", update_activity=False)
         except Exception as exc:
             self._log("warning", f"人工待办写入失败，继续托管 error={type(exc).__name__}")
 
-    def _write_skip_handoff(self, owner, key, turn, name, job, label):
-        # Use the normal reminder tables, including their account and clear semantics.
-        # Bound busy waits on the polling path. No changes to manual controls or reply history.
+    def _write_skip_handoff(self, owner, key, turn, name, job, label, kind, chat_key, receipt):
         self.reply_db_path.parent.mkdir(parents=True, exist_ok=True)
         with contextlib.closing(sqlite3.connect(self.reply_db_path, timeout=.05)) as db:
-            cols = {r[1] for r in db.execute("PRAGMA table_info(handoffs)")}
-            if not cols:
+            if not db.execute("PRAGMA table_info(handoffs)").fetchone():
                 self._open_store()
-                cols = {r[1] for r in db.execute("PRAGMA table_info(handoffs)")}
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                if "candidate_name" not in cols:
-                    db.execute("ALTER TABLE handoffs ADD COLUMN candidate_name TEXT")
-                if "cleared_at" not in cols:
-                    db.execute("ALTER TABLE handoffs ADD COLUMN cleared_at REAL")
-                prior = db.execute("SELECT request, cleared_at FROM handoffs WHERE conversation=?", (key,)).fetchone()
-                if prior and prior[0] == turn:
-                    return False
-                now = time.time()
-                db.execute(
-                    """INSERT INTO handoffs(conversation, reason, source, request, created, updated, candidate_name)
-                       VALUES(?,?,?,?,?,?,?)
-                       ON CONFLICT(conversation) DO UPDATE SET reason=excluded.reason, source=excluded.source,
-                       request=excluded.request, updated=excluded.updated, candidate_name=excluded.candidate_name,
-                       cleared_at=NULL""",
-                    (key, label, llm_client.redact_pii(job)[:128] or "待确认岗位", turn, now, now,
-                     llm_client.redact_pii(name)[:128]),
-                )
-                db.execute("INSERT OR REPLACE INTO handoff_owners(conversation,owner) VALUES(?,?)", (key, owner))
-                return not prior or prior[1] is not None
+                return reply_handoffs.record(
+                    db, owner, key, turn, llm_client.redact_pii(name)[:128],
+                    llm_client.redact_pii(job)[:128] or "待确认岗位", label, kind,
+                    chat_key=chat_key, receipt_token=receipt)
 
-    def _skip_technical(self, reason, *ids, open_detail=""):
+    def _clear_receipt_handoff(self, owner, row):
+        try:
+            return reply_handoffs.resolve(self.reply_db_path, owner, receipt_token=row.get("_receipt_token"))
+        except (OSError, sqlite3.Error):
+            self._log("warning", "handoff kind=reply_receipt_unconfirmed state=resolve_failed")
+            return False
+
+    def on_job_mappings_changed(self):
+        """Only arrange a live recheck. Never open a chat or start hosting on a settings save."""
+        session = self._platform_reply_session()
+        owner = self._business_record_owner(session[0], None)
+        if not owner:
+            return
+        try:
+            opened = reply_handoffs.open_mappings(self.reply_db_path, owner)
+            allowed = set()
+            for title in set(opened.values()):
+                mapping = self._resolve_job_mapping(title, allow_active_fallback=False)
+                if mapping.get("mapped") and mapping.get("reply_enabled") and mapping.get("job_id"):
+                    allowed.add(title)
+        except (sqlite3.Error, OSError):
+            self._log("warning", "handoff mapping_recheck=read_failed", update_activity=False)
+            return
+        if self._platform_reply_session() != session:
+            return
+        with self._state_lock:
+            selected = {k: title for k, title in opened.items() if title in allowed}
+            self._mapping_recheck = (session, owner, selected) if selected else None
+        self._log("info", f"handoff mapping_recheck=queued jobs={len(allowed)}", update_activity=False)
+
+    def _mapping_recheck_guard(self, session, title, mapping, cancel):
+        expected = mapping.get("company_id"), mapping.get("job_id")
+
+        def check():
+            if cancel and (reason := cancel()):
+                return reason
+            if self._platform_reply_session() != session:
+                return "platform_session_changed"
+            live = self._resolve_job_mapping(title, allow_active_fallback=False)
+            if (not live.get("mapped") or not live.get("reply_enabled")
+                    or expected != (live.get("company_id"), live.get("job_id"))):
+                return "mapping_changed"
+            return None
+
+        return check
+
+    def _skip_technical(self, reason, *ids, open_detail="", receipt_detail=""):
         for cid in set(ids):
             if cid:
                 self._clear_pending_retry_conversation(cid)
@@ -3747,6 +3994,8 @@ class ElectronAutoReplyController:
         with self._state_lock:
             self._stats["skipped"] += 1
         detail = f" open_detail={open_detail}" if open_detail else ""
+        if reason == "reply_receipt_unconfirmed" and receipt_detail in RECEIPT_DETAILS:
+            detail = f" receipt_detail={receipt_detail}"
         self._log("warning", f"已跳过当前会话，继续托管{detail} skip_issue={reason}")
         return {"ok": False, "action": "skipped", "reason": reason, "technical_skip": True}
 
@@ -3912,10 +4161,16 @@ class ElectronAutoReplyController:
             str(dialog.get("native_conversation_id") or ""),
             conv_id,
         ]
-        ack_already_sent = self._has_sent_wechat_ack(*conv_ack_keys)
-        if has_unacknowledged_wechat_exchange(dialog, ack_already_sent=ack_already_sent):
-            if not preview_only and self._manual_key(dialog) in self._uncertain_acks:
+        if (not force and not followup and not preview_only and mapping_info.get("reply_enabled")
+                and has_unacknowledged_wechat_exchange(dialog, now=self._clock())
+                and not self._has_sent_wechat_ack(*conv_ack_keys,
+                                                 record_owner=self._business_record_owner(name_owner, dialog))):
+            blocked_ack = self._receipt_block(dialog, ack=True)
+            if blocked_ack == "resolved":
+                return {"ok": True, "action": "skipped", "reason": "receipt_already_reviewed"}
+            if not preview_only and (blocked_ack or self._manual_key(dialog) in self._uncertain_acks):
                 return {"ok": False, "action": "unconfirmed", "reason": "pending_receipt_verification",
+                        "receipt_token": blocked_ack,
                         "message": "收微引导上次发送结果待核对，已停止重复发送。"}
             recruiter_recent = [
                 str(m.get("text") or "")
@@ -3931,22 +4186,6 @@ class ElectronAutoReplyController:
                 rotation_index=rot_idx,
             )
             ack_flags = detect_dialog_exchange_flags(dialog, existing={"wechat_exchanged": True})
-            if preview_only:
-                self._log("info", f"[预览] 检测到已换微信，拟发送自然收微引导（{alias}）")
-                return {
-                    "ok": True,
-                    "preview_only": True,
-                    "action": "preview",
-                    "reason": "wechat_exchanged_ack",
-                    "candidate_alias": alias,
-                    "job_title": job_title,
-                    "question_summary": "[已交换微信]",
-                    "reply_text": llm_client.redact_pii(ack_reply),
-                    "segments": [llm_client.redact_pii(ack_reply)],
-                    "needs_verification": False,
-                    "wechat_exchanged": True,
-                    "message": f"检测到已交换微信，已生成自然收微引导预览（{alias}）",
-                }
             if creason := check_cancel():
                 return {
                     "ok": False,
@@ -3970,8 +4209,10 @@ class ElectronAutoReplyController:
             if row_only_ids:
                 send_options_ack["expected_row_identity"] = row_only_ids
             operation_id = uuid.uuid4().hex
-            send_res = self.boss.send_chat_reply_segments(
-                [ack_reply],
+            send_res = reply_receipts.submit(
+                self, self.boss, dialog, [ack_reply], token=operation_id, fp="", run_id=run_id,
+                source="auto_rag", row=target_row, question="[已交换微信]", ack=True,
+                turn_check_fn=reply_turn_guard(dialog, ack_clock=self._clock),
                 expected_candidate_name=candidate_name,
                 expected_job_title=job_title,
                 expected_conversation_id=pane_conversation_id,
@@ -3985,11 +4226,16 @@ class ElectronAutoReplyController:
             self._track_delivery(dialog, send_res)
             if not send_res.get("ok"):
                 err_reason = str(send_res.get("reason") or "send_failed")
+                if send_res.get("confirmed_only"):
+                    return {"ok": False, "action": "frozen" if send_res.get("frozen") else "skipped",
+                            "reason": err_reason, "active_alert": send_res.get("active_alert"),
+                            "message": "收微引导已确认送达，已停止后续操作。"}
                 if (send_res.get("pending_verification") or send_res.get("submit_unconfirmed")
                         or send_res.get("sent_texts") or err_reason == "send_receipt_unconfirmed"):
                     self._uncertain_acks.add(self._manual_key(dialog))
-                    self._queue_skipped_handoff(target_row or dialog, platform_session, "reply_receipt_unconfirmed")
-                    self._skip_technical("reply_receipt_unconfirmed", conv_id)
+                    self._queue_skipped_handoff(dict(target_row or dialog, _receipt_token=send_res.get("receipt_token")),
+                                                platform_session, "reply_receipt_unconfirmed")
+                    self._skip_technical("reply_receipt_unconfirmed", conv_id, receipt_detail=_receipt_detail(send_res))
                 if send_res.get("frozen") or err_reason.startswith("anomaly:"):
                     return {
                         "ok": False,
@@ -4000,7 +4246,8 @@ class ElectronAutoReplyController:
                     }
                 return {
                     "ok": False,
-                    "action": "error",
+                    "action": "unconfirmed" if send_res.get("pending_verification") else "error",
+                    "receipt_token": send_res.get("receipt_token"),
                     "reason": err_reason,
                     "message": f"发送收微引导失败（{alias}）：{err_reason}",
                 }
@@ -4077,6 +4324,8 @@ class ElectronAutoReplyController:
                 "message": f"已向 {alias} 发送自然收微引导（请对方主动添加微信）",
             }
 
+        if _notice_at_end(dialog) and (force or last_kind != "contact_exchange"):
+            return {"ok": True, "action": "skipped", "reason": "system_notice"}
         question = extract_latest_candidate_question(clean_messages, allow_fallback=force)
         last_text_role = clean_messages[-1].get("role") if clean_messages else None
         unverified_empty_turn = (not clean_messages and not archive_messages and not selected_row_id
@@ -4114,10 +4363,15 @@ class ElectronAutoReplyController:
                 }
         if not preview_only:
             if self._receipt_locked(dialog, turn_fp):
+                receipt_token = self._receipt_block(dialog)
+                if receipt_token == "resolved":
+                    return {"ok": True, "action": "skipped", "reason": "receipt_already_reviewed",
+                            "message": "当前消息已人工核对，不会再次发送。"}
                 log_request(ok=False, reason="pending_receipt_verification")
                 return {
                     "ok": False,
                     "action": "skipped",
+                    "receipt_token": receipt_token,
                     "reason": "pending_receipt_verification",
                     "message": f"会话 {alias} 上次发送回执待核对，避免盲目重复发送",
                 }
@@ -4406,12 +4660,17 @@ class ElectronAutoReplyController:
                     )
 
             send_options: dict[str, Any] = {"on_archive_receipt": archive_receipt} if archive_scope else {}
+            if target_row and not (force or followup or preview_only):
+                send_options["allow_inbound_append"] = True
             if row_only_ids:
                 send_options["expected_row_identity"] = row_only_ids
             operation_id = uuid.uuid4().hex
             self._health_stage = ("输入回复并核验发送", self._monotonic())
-            send_res = self.boss.send_chat_reply_segments(
-                segments,
+            send_res = reply_receipts.submit(
+                self, self.boss, dialog, segments, token=operation_id, fp=turn_fp,
+                run_id=run_id, row=target_row, source="fallback" if needs_verification else "auto_rag",
+                question=question,
+                turn_check_fn=reply_turn_guard(dialog),
                 expected_candidate_name=candidate_name,
                 expected_job_title=job_title,
                 expected_conversation_id=pane_conversation_id,
@@ -4426,6 +4685,19 @@ class ElectronAutoReplyController:
             if not send_res.get("ok"):
                 err_reason = str(send_res.get("reason") or "send_failed")
                 partial_sent = list(send_res.get("sent_texts") or [])
+                if send_res.get("confirmed_only"):
+                    if (send_options.get("allow_inbound_append") and partial_sent
+                            and err_reason == "chat_turn_changed"
+                            and not (send_res.get("frozen") or send_res.get("cancelled"))):
+                        # ReceiptBook already recorded these segments. Count this turn
+                        # without a second pane read or any post-send actions.
+                        return {"ok": True, "action": "replied", "reason": err_reason,
+                                "sent_texts": partial_sent, "confirmed_segments": len(partial_sent)}
+                    return {"ok": False, "action": "frozen" if send_res.get("frozen") else
+                            "cancelled" if send_res.get("cancelled") else "skipped",
+                            "reason": err_reason, "active_alert": send_res.get("active_alert"),
+                            "confirmed_segments": len(partial_sent),
+                            "message": f"已确认发送 {len(partial_sent)} 段，后续操作已停止。"}
                 if partial_sent:
                     self.record_auto_sent_ledger(dialog=dialog, conv_id=conv_id, segments=partial_sent,
                         full_text=" ".join(partial_sent), reply_source="fallback" if needs_verification else "auto_rag",
@@ -4452,7 +4724,7 @@ class ElectronAutoReplyController:
                             "sent_texts": partial_sent,
                             "recorded_at": self._monotonic(),
                         }
-                    self._skip_technical("reply_receipt_unconfirmed", conv_id)
+                    self._skip_technical("reply_receipt_unconfirmed", conv_id, receipt_detail=_receipt_detail(send_res))
                 if send_res.get("frozen") or err_reason.startswith("anomaly:"):
                     active_al = send_res.get("active_alert") or self.anomaly_monitor.active_alert_dict()
                     msg = f"分段发送期间检测到异常/人机验证（{err_reason}），已立即阻断后续发送并冻结"
@@ -4463,7 +4735,7 @@ class ElectronAutoReplyController:
                         "reason": err_reason,
                         "active_alert": active_al,
                         "sent_texts": partial_sent,
-                        "pending_verification": pending_verification,
+                        "pending_verification": pending_verification, "receipt_token": send_res.get("receipt_token"),
                         "candidate_alias": alias,
                         "job_title": job_title,
                         "question_summary": llm_client.redact_pii(question)[:160],
@@ -4477,7 +4749,7 @@ class ElectronAutoReplyController:
                         "action": "cancelled",
                         "reason": err_reason,
                         "sent_texts": partial_sent,
-                        "pending_verification": pending_verification,
+                        "pending_verification": pending_verification, "receipt_token": send_res.get("receipt_token"),
                         "candidate_alias": alias,
                         "job_title": job_title,
                         "question_summary": llm_client.redact_pii(question)[:160],
@@ -4514,7 +4786,7 @@ class ElectronAutoReplyController:
                     "action": "unconfirmed" if pending_verification else "error",
                     "reason": err_reason,
                     "sent_texts": partial_sent,
-                    "pending_verification": pending_verification,
+                    "pending_verification": pending_verification, "receipt_token": send_res.get("receipt_token"),
                     "segments": [llm_client.redact_pii(s) for s in segments],
                     "safe_retry": (not pending_verification and not partial_sent and (
                         state == "draft_empty" or err_reason in ("chat_editor_not_found", "chat_send_button_not_found"))),
@@ -4651,6 +4923,469 @@ class ElectronAutoReplyController:
 
     # ------------------------------------------------------------------ Public Operations
 
+    @staticmethod
+    def _retained_job_badge(badge_count, unread_items, retained):
+        """Count only unread rows deliberately left unopened, in the unit of the nav badge."""
+        if not retained or badge_count <= 0:
+            return 0
+        if badge_count == len(unread_items):
+            return len(retained)
+        # Some clients count messages rather than conversations. A partial list
+        # or an inconsistent badge cannot establish a safe baseline.
+        def messages(rows):
+            return sum(max(1, int(row.get("unread_count") or 0)) for row in rows)
+        try:
+            return messages(retained) if badge_count == messages(unread_items) else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def _unread_tab(self, *, selected):
+        """Require a tab or a sibling filter. Never dispatch on a conversation named 未读."""
+        try:
+            root = self.boss._find_chat_document().element
+            walker = self.boss._resolve_walker()
+
+            def matches(text, node):
+                if not re.fullmatch(r"未读(?:\s*[（(]?\d+\+?[)）]?)?", text):
+                    return False
+                if bool(be._is_element_selected(node, walker)) != selected:
+                    return False
+                if be._element_control_type(node) == be.CT_TAB_ITEM:
+                    return True
+                parent = walker.GetParentElement(node)
+                if be._element_control_type(parent) in (be.CT_DOCUMENT, be.CT_LIST_ITEM):
+                    return False
+                return any(be._element_name(sibling).strip() in ("全部", "牛人已读未回")
+                           and not be._element_is_offscreen(sibling)
+                           for sibling in be.iter_raw_children(parent, walker) if sibling is not node)
+
+            return be._find_clickable_node_matching(
+                root, matches, walker=walker, max_nodes=200,
+                control_types=(be.CT_TAB_ITEM, be.CT_BUTTON, be.CT_GROUP, be.CT_LIST_ITEM))
+        except Exception:
+            return None
+
+    def _scan_unread_view(self, titles, *, recover=False, initial=None):
+        """A tab click is not proof. Re-read the live selection on every viewport."""
+        scan = self.boss.scan_chat_conversations
+        if not callable(getattr(self.boss, "_find_chat_document", None)):
+            if initial is not None and (not recover or any(row.get("is_unread") for row in initial)):
+                return initial
+            return scan(known_job_titles=titles, recover_unread_tab=recover)
+
+        rows = initial if initial is not None else scan(known_job_titles=titles)
+        if rows and all(row.get("is_unread") for row in rows):
+            return rows
+        selected = self._unread_tab(selected=True) is not None
+        if recover and not selected and not any(row.get("is_unread") for row in rows):
+            # The adapter's recovery click sets a synthetic flag on its return
+            # value even if the tab did not switch. Only trust a fresh scan.
+            scan(known_job_titles=titles, recover_unread_tab=True)
+            rows = scan(known_job_titles=titles)
+            selected = self._unread_tab(selected=True) is not None
+        if selected:
+            for row in rows:
+                row.update(is_unread=True, unread_count=row.get("unread_count") or 1)
+        return rows
+
+    def _restore_all_conversations(self, session, account, cancelled):
+        """Leave an empty unread-only view via its verified All sibling, never a chat row."""
+        if (self._monotonic() < self._restore_inbox_after or (cancelled and cancelled())
+                or not callable(getattr(self.boss, "_find_chat_document", None))):
+            return False
+        try:
+            self._restore_inbox_after = self._monotonic() + 5
+            tab = self._unread_tab(selected=True)
+            if tab is None:
+                return False
+            walker = self.boss._resolve_walker()
+            parent = walker.GetParentElement(tab)
+            if be._element_control_type(parent) in (be.CT_DOCUMENT, be.CT_LIST_ITEM):
+                return False
+            all_tabs = [node for node in be.iter_raw_children(parent, walker)
+                        if be._element_control_type(node) == be._element_control_type(tab)
+                        and be._element_name(node).strip() == "全部" and not be._element_is_offscreen(node)
+                        and not be._is_element_selected(node, walker)]
+            if (len(all_tabs) != 1 or self._safety_check() or (cancelled and cancelled())
+                    or self._platform_reply_session() != session or self._read_name_account() != account):
+                return False
+            self._restore_inbox_after = self._monotonic() + 15
+            self.boss.dispatch_action_once(all_tabs[0])
+            self._sleep(.18)
+            state = self.boss.detect_state(ax_timeout_s=.3)
+            fresh = self._unread_tab(selected=False)
+            ok = (state.get("state") == "workbench_ready" and state.get("active_module") == "chat"
+                  and not be._detect_state_chat_abort_reason(state) and fresh is not None
+                  and self._platform_reply_session() == session and self._read_name_account() == account
+                  and any(be._element_name(node).strip() == "全部" and be._is_element_selected(node, walker)
+                          and be._element_control_type(node) == be._element_control_type(fresh)
+                          and not be._element_is_offscreen(node)
+                          for node in be.iter_raw_children(walker.GetParentElement(fresh), walker)))
+            self._log("info", f"reply_inbox restore_all={int(ok)}", update_activity=False)
+            return ok
+        except Exception:
+            return False
+
+    def _observe_inbox(self, titles, *, watch):
+        # UIA extraction already parses the list to establish the header identity.
+        # On the real adapter use that exact observation for both tasks.
+        if (watch and getattr(self.boss.scan_chat_conversations, "__func__", None)
+                is be.BossElectronAdapter.scan_chat_conversations and
+                getattr(self.boss.read_current_chat_dialog, "__func__", None)
+                is be.BossElectronAdapter.read_current_chat_dialog):
+            return self.boss.read_chat_inbox_snapshot(known_job_titles=titles)
+        rows = self.boss.scan_chat_conversations(known_job_titles=titles)
+        if watch or any(row.get("is_selected") for row in rows):
+            try:
+                dialog = self.boss.read_current_chat_dialog(known_job_titles=titles)
+                if isinstance(dialog, dict):
+                    return rows, dialog
+            except Exception:
+                pass
+        return rows, {}
+
+    @staticmethod
+    def _pane_turn(session, dialog, *, prefix=None):
+        history = prefix if prefix is not None else (
+            dialog.get("all_messages") or dialog.get("archive_messages") or dialog.get("messages") or [])
+        last = history[-1] if history else {}
+        # Ignore changing read receipts, timestamps and generated row IDs. A new
+        # native message or a repeat after a different outbound is a new turn.
+        anchor = next((m for m in reversed(history[:-1]) if m.get("role") == "recruiter"), {})
+        stamp = (session, dialog.get("native_account_id"), dialog.get("native_conversation_id")
+                 or dialog.get("pane_native_conversation_id") or dialog.get("conversation_id"),
+                 dialog.get("candidate_name"), dialog.get("job_title"), last.get("role"),
+                 last.get("kind"), last.get("native_id"), last.get("text") or last.get("card_text"),
+                 last.get("exchange_state"), None if last.get("native_id") else anchor.get("native_id") or anchor.get("text"))
+        return hashlib.sha256(json.dumps(stamp, default=str).encode()).digest()
+
+    def _pane_continues(self, session, dialog, previous):
+        """Only accept a changed tail when the same inbound turn is still visible."""
+        if self._pane_turn(session, dialog) == previous:
+            return True
+        history = dialog.get("all_messages") or dialog.get("archive_messages") or dialog.get("messages") or []
+        for offset in range(1, min(5, len(history))):
+            if history[-offset].get("role") != "candidate":
+                break
+            if self._pane_turn(session, dialog, prefix=history[:-offset]) == previous:
+                return True
+        return False
+
+    def _remember_pane_turn(self, stamp):
+        self._handled_pane_turns[stamp] = None
+        if len(self._handled_pane_turns) > 512:
+            self._handled_pane_turns.pop(next(iter(self._handled_pane_turns)))
+
+    @staticmethod
+    def _pane_matches(row, dialog):
+        if (not dialog.get("ok") or dialog.get("identity_ambiguous") or dialog.get("title_conflict")
+                or dialog.get("native_identity_conflict") or not row.get("conversation_id")):
+            return False
+        selected = dialog.get("selected_row_id")
+        native = row.get("native_conversation_id")
+        pane_native = dialog.get("pane_native_conversation_id")
+        if pane_native and native and pane_native != native:
+            return False
+        if (dialog.get("chat_diagnostics") or {}).get("same_header_identity_count", 1) > 1 and not (
+                pane_native and native == pane_native):
+            return False
+        if (selected and selected != row["conversation_id"]) or (not selected and not native):
+            return False
+        return be._chat_dialog_matches_expected(
+            dialog, expected_name=row.get("candidate_name"), expected_job=row.get("job_title"),
+            expected_conv_id=row["conversation_id"], require_native_ids=True,
+            **be._chat_native_expectations(row))[0]
+
+    def _pane_row(self, rows, dialog, account):
+        if (not dialog.get("ok") or not be._has_valid_chat_identity(dialog)[0]
+                or (account and dialog.get("native_account_id") != account)):
+            return None
+        selected = [row for row in rows if row.get("is_selected")]
+        native = dialog.get("pane_native_conversation_id") or dialog.get("native_conversation_id")
+        if not selected and dialog.get("pane_native_conversation_id"):
+            selected = [row for row in rows if row.get("native_conversation_id") == native]
+            # A read conversation can disappear under the Unread filter. Only a
+            # native right-pane ID can stand in for a missing list item.
+            if not selected and dialog.get("pane_native_conversation_id") and not dialog.get("selected_row_id"):
+                selected = [{k: dialog.get(k) for k in (
+                    "candidate_name", "job_title", "native_account_id", "native_candidate_id", "native_geek_id")}]
+                selected[0].update(native_conversation_id=native, conversation_id=native)
+        if len(selected) != 1:
+            return None
+        row = selected[0]
+        if row.get("identity_ambiguous") or row.get("native_identity_conflict") or row.get("title_conflict"):
+            return None
+        if row.get("native_conversation_id"):
+            if sum(r.get("native_conversation_id") == native for r in rows) > 1:
+                return None
+        elif (not self._row_safe(row, rows) or
+              (dialog.get("chat_diagnostics") or {}).get("same_header_identity_count", 1) > 1):
+            return None
+        if not self._pane_matches(row, dialog):
+            return None
+        return {**row, "is_selected": True, "job_title": dialog["job_title"]}
+
+    @staticmethod
+    def _pane_key(source):
+        return tuple(" ".join(str(source.get(k) or "").split()) for k in ("candidate_name", "job_title"))
+
+    @staticmethod
+    def _preview_text(text):
+        return " ".join(str(text or "").split())
+
+    def _resolve_pane(self, rows, dialog, account):
+        """Bind an open pane without inventing a UIA selection or a native ID."""
+        if not dialog.get("ok"):
+            return None, _chat_diagnostic_reason(dialog.get("reason") or "no_open_chat_dialog")
+        valid, reason = be._has_valid_chat_identity(dialog)
+        if not valid:
+            return None, reason
+        if account and dialog.get("native_account_id") != account:
+            return None, "account_changed"
+        if (dialog.get("identity_ambiguous") or dialog.get("native_identity_conflict")
+                or dialog.get("title_conflict")):
+            return None, "identity_conflict"
+        if (any(r.get("is_selected") for r in rows) or dialog.get("selected_row_id")
+                or dialog.get("pane_native_conversation_id") or dialog.get("native_conversation_id")):
+            matched = self._pane_row(rows, dialog, account)
+            return matched, "selected_or_native" if matched else "selection_conflict"
+
+        diag = dialog.get("chat_diagnostics") or {}
+        if (diag.get("selected_row_count") != 0 or not diag.get("has_header_name")
+                or not diag.get("has_header_title") or not (account or self._platform_reply_session()[0])):
+            return None, "incomplete_header"
+        name, title = self._pane_key(dialog)
+        if (dialog.get("source_name_masked") or name.endswith(("…", "...")) or "*" in name or "＊" in name
+                or not str(dialog["conversation_id"]).startswith("conv-")):
+            return None, "weak_header"
+        compatible = [r for r in rows if self._pane_key(r)[0] == name and (
+            not self._pane_key(r)[1] or be._chat_job_titles_compatible(title, self._pane_key(r)[1]))]
+        if not compatible:
+            return None, "row_missing"
+        if len(compatible) != 1 or diag.get("same_header_identity_count") != 1:
+            return None, "nonunique_header"
+        row = compatible[0]
+        if (self._pane_key(row) != (name, title) or not self._row_safe(row, rows)
+                or not str(row.get("conversation_id") or "").startswith("conv-")
+                or row.get("native_conversation_id") or be._chat_native_conflict(row, dialog)
+                or not be._chat_dialog_matches_expected(
+                    dialog, expected_name=name, expected_job=title, expected_conv_id=row["conversation_id"],
+                    require_native_ids=True, **be._chat_native_expectations(row))[0]):
+            return None, "row_conflict"
+        msgs = dialog.get("messages") or []
+        tail = msgs[-1] if msgs else {}
+        if tail.get("role") != "candidate" or tail.get("kind") not in (None, "text"):
+            return None, "no_inbound_text"
+        preview = self._preview_text(row.get("preview"))
+        content = self._preview_text(tail.get("text"))
+        if row.get("delivery_prefix") or not preview or not content:
+            return None, "preview_missing"
+        # BOSS can elide a long preview. Only a unique, substantial prefix
+        # corroborated by a second snapshot may stand in for the whole line.
+        prefix = preview.rstrip("….") if preview.endswith(("…", "...")) else ""
+        if preview != content and not (len(prefix) >= 12 and content.startswith(prefix)):
+            return None, "preview_mismatch"
+        return {**row, "_by_preview": True}, "unique_preview"
+
+    def _refresh_preview(self, item, titles, account, session):
+        rows, dialog = self._observe_inbox(titles, watch=True)
+        fresh, reason = self._resolve_pane(rows, dialog, account)
+        if (not fresh or fresh.get("is_unread") or self._pane_key(item) != self._pane_key(fresh)
+                or be._chat_native_conflict(item, dialog) or account != self._read_name_account()
+                or session != self._platform_reply_session()):
+            self._log("info", f"reply_inbox preview_recheck=blocked evidence={reason}", update_activity=False)
+            return None, None
+        return fresh, dialog
+
+    def _missed_key(self, item, text):
+        # A temporary observation, never a stored instruction to send.
+        return hashlib.sha256(json.dumps((*self._pane_key(item), self._preview_text(text))).encode()).digest()
+
+    def _release_stalled_pane(self, reason, pane, session, account, titles, cancelled):
+        if (reason not in ("row_missing", "preview_missing", "preview_mismatch")
+                or not session[0] or not self._pane_pending(pane, pane, session)):
+            self._pane_failure = None
+            return False
+        stamp = self._pane_turn(session, pane)
+        previous, self._pane_failure = self._pane_failure, stamp
+        release = getattr(self.boss, "release_chat_to_all", None)
+        if previous != stamp or not callable(release) or self._monotonic() < self._release_after:
+            return False
+        self._pane_failure = None
+        self._release_after = self._monotonic() + 60
+
+        def stop():
+            return ((cancelled and cancelled()) or self._platform_reply_session() != session
+                    or self._read_name_account() != account or self._safety_check())
+
+        mapping = self._resolve_job_mapping(pane["job_title"], allow_active_fallback=False)
+        if not (mapping.get("mapped") and mapping.get("reply_enabled")) or stop():
+            return False
+        outcome = release(pane, known_job_titles=titles, expected_account=account, cancel_check_fn=stop)
+        self._log("info", f"reply_inbox release_all={outcome.get('reason')} evidence={reason}",
+                  update_activity=False)
+        if outcome.get("clicked") and not stop():
+            last = (pane.get("messages") or [{}])[-1]
+            if last.get("role") == "candidate" and last.get("kind") in ("text", None) and last.get("text"):
+                self._pane_recheck = (session, account, self._monotonic() + 120, stamp,
+                                      self._missed_key(pane, last["text"]))
+        return bool(outcome.get("clicked"))
+
+    def _missed_row(self, rows, pane, session, account):
+        if not self._pane_recheck:
+            return None
+        owner, bound, expiry, stamp, proof = self._pane_recheck
+        if ((session, account) != (owner, bound) or self._monotonic() >= expiry
+                or stamp in self._handled_pane_turns or pane.get("ok")):
+            self._pane_recheck = None
+            return None
+        if pane.get("reason") != "no_open_chat_dialog" or any(
+                row.get("is_selected") or row.get("is_unread") for row in rows):
+            return None
+        matches = [row for row in rows if self._missed_key(row, row.get("preview")) == proof]
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        if (not row.get("conversation_id") or not self._row_safe(row, rows)
+                or row.get("delivery_prefix") or self.manual_cooling(row)
+                or self._is_conversation_in_cooldown(row["conversation_id"])):
+            return None
+        self._pane_recheck = None
+        self._log("info", "reply_inbox missed_turn=review", update_activity=False)
+        return {**row, "_missed_turn": stamp}
+
+    def _pane_pending(self, row, dialog, session):
+        if (not row or row.get("is_unread") or dialog.get("closed") or dialog.get("draft_conflict")
+                or str(dialog.get("draft") or "").strip() or self.manual_cooling(dialog)
+                or self._is_conversation_in_cooldown(row["conversation_id"]) or be.latest_turn_recalled(dialog)):
+            return False
+        if self._pane_turn(session, dialog) in self._handled_pane_turns:
+            return False
+        cid = str(dialog.get("selected_row_id") or dialog["conversation_id"])
+        if has_unacknowledged_wechat_exchange(dialog, now=self._clock()):
+            return not self._has_sent_wechat_ack(
+                str(dialog.get("native_conversation_id") or ""), cid,
+                record_owner=self._business_record_owner(session[0], dialog))
+        messages = dialog.get("messages") or []
+        events = dialog.get("all_messages") or dialog.get("archive_messages") or messages
+        if (not messages or messages[-1].get("role") != "candidate" or _notice_at_end(dialog)
+                or events[-1].get("role") != "candidate" or events[-1].get("kind") not in ("text", None)
+                or not str(messages[-1].get("text") or "").strip()):
+            return False
+        last = messages[-1]
+        if (last.get("native_id") and events[-1].get("native_id")
+                and last["native_id"] != events[-1]["native_id"]):
+            return False
+        when = last.get("sent_at_text") or (not last.get("sent_at") and row.get("date"))
+        if when and (be.parse_chat_list_date(str(when), observed_at=self._clock()).get("days_ago") or 0) > 0:
+            return False
+        if last.get("sent_at"):
+            with contextlib.suppress(ValueError, TypeError, OverflowError):
+                sent = datetime.fromisoformat(str(last["sent_at"]))
+                if sent.tzinfo is None:
+                    sent = sent.replace(tzinfo=CN_TZ)
+                if sent.astimezone(CN_TZ).date() < self._clock().astimezone(CN_TZ).date():
+                    return False
+        fp = compute_turn_fingerprint(cid, messages)
+        return (fp not in self._replied_fingerprints and not self._receipt_locked(dialog, fp)
+                and (self._manual_key(dialog), compute_turn_fingerprint("", messages)) not in self._exhausted_turns)
+
+    def _scan_past_retained_rows(self, rows, badge, known_titles, account, session, cancelled):
+        """Look past an unreplyable first screen. Never click a row from an old viewport."""
+        scroll = getattr(self.boss, "scroll_chat_conversation_list", None)
+        reset = getattr(self.boss, "reset_chat_conversation_list_top", None)
+        if not callable(scroll) or not callable(reset):
+            return rows, [], None, False
+        previous = {}
+        at_end = False
+        last_page = None
+        observed_move = False
+        stalled = 0
+        for page in range(10):
+            unread = [r for r in rows if r.get("is_unread")]
+            visible = {r.get("conversation_id") for r in rows}
+            for cid in visible:
+                previous.pop(cid, None)
+            if len(previous) + len(unread) >= badge or at_end or page == 9 or not rows:
+                break
+            # A dispatched wheel on a frozen first screen is not proof of
+            # reaching the bottom. Require actual movement before a stall.
+            if last_page is not None and visible != last_page:
+                observed_move = True
+            stalled = stalled + 1 if visible == last_page else 0
+            if stalled >= 2:
+                at_end = observed_move
+                break
+            # A virtual list can expose only a few of the unread conversations.
+            # Count a thread once, even when several messages or overlapping screens
+            # are present. Stop on any row needing the normal identity/reply checks.
+            passive = {}
+            for row in unread:
+                cid = row.get("conversation_id")
+                title = str(row.get("job_title") or "").strip()
+                if (not cid or not title or title in be._PLACEHOLDER_CHAT_JOB_TITLES
+                        or row.get("title_conflict") or row.get("identity_ambiguous")
+                        or row.get("native_identity_conflict") or not row.get("candidate_name")
+                        or row["candidate_name"] in be._PLACEHOLDER_CHAT_CANDIDATE_NAMES
+                        or self.manual_cooling(row) or self._is_conversation_in_cooldown(cid)):
+                    break
+                mapping = self._resolve_job_mapping(title)
+                reason = mapping.get("unmapped_reason")
+                if mapping.get("mapped") and not mapping.get("reply_enabled"):
+                    reason = "reply_disabled"
+                if reason not in ("job_closed", "reply_disabled", "job_not_mapped", "ambiguous_job_title"):
+                    break
+                passive[cid] = (row, reason)
+            if len(passive) != len(unread):
+                break
+            if cancelled and (reason := cancelled()):
+                return [], [], {"reason": f"cancelled:{reason}"}, False
+            if alert := self._safety_check():
+                return [], [], {"reason": f"anomaly:{alert.get('code')}", "active_alert": alert}, False
+            if self._read_name_account() != account or self._platform_reply_session() != session:
+                return [], [], {"reason": "conversation_account_mismatch"}, False
+            if not page:
+                # A mixed viewport can show just six passive rows out of twenty
+                # unread messages. Narrow the list only after validating every
+                # visible unread and the account. Re-read after any dispatch.
+                dispatch = getattr(self.boss, "dispatch_action_once", None)
+                if unread and len(unread) < len(rows) and callable(dispatch):
+                    tab = self._unread_tab(selected=False)
+                    if tab is not None:
+                        try:
+                            dispatch(tab)
+                        except be.BossElectronError:
+                            pass  # Dispatch may have arrived. Never click twice.
+                        self._sleep(.35)
+                        # Selection can change before the old mixed viewport
+                        # disappears. Never relabel an old read row as unread.
+                        rows = self.boss.scan_chat_conversations(known_job_titles=known_titles)
+                        if (not rows or self._unread_tab(selected=True) is None
+                                or any(not r.get("is_unread") and r.get("conversation_id") in visible
+                                       for r in rows)):
+                            break
+                        if cancelled and (reason := cancelled()):
+                            return [], [], {"reason": f"cancelled:{reason}"}, False
+                        if alert := self._safety_check():
+                            return [], [], {"reason": f"anomaly:{alert.get('code')}", "active_alert": alert}, False
+                        if self._read_name_account() != account or self._platform_reply_session() != session:
+                            return [], [], {"reason": "conversation_account_mismatch"}, False
+                if not reset(known_job_titles=known_titles):
+                    break
+            else:
+                move = scroll(direction="down", rows=rows, known_job_titles=known_titles, step_percent=1)
+                if not move.get("ok"):
+                    break
+                if not move.get("moved"):
+                    at_end = bool(move.get("at_end") or move.get("reached_bottom"))
+                    break
+                at_end = bool(move.get("ok") and (move.get("at_end") or move.get("reached_bottom")))
+                previous.update(passive)
+                last_page = visible
+            self._sleep(.15)
+            rows = self._scan_unread_view(known_titles)
+        return rows, list(previous.values()), None, at_end
+
     def process_unread_round(
         self,
         *,
@@ -4698,6 +5433,13 @@ class ElectronAutoReplyController:
             with contextlib.suppress(Exception):
                 badge_count = max(0, int(self.boss.read_unread_chat_badge(refresh_state=False) or 0))
 
+            # The greeting loop just read the live navigation counter. A second
+            # non-refreshing read can lose its UIA document during navigation.
+            # Only use the earlier value if the unread rows corroborate it below.
+            if not badge_count:
+                hint = re.search(r":unread_badge=(\d{1,4})$", trigger or "")
+                if hint:
+                    badge_count = int(hint.group(1))
             nav_res = self.boss.ensure_chat_page()
             if not nav_res.get("ok"):
                 if trigger != "standalone_poll":
@@ -4713,34 +5455,90 @@ class ElectronAutoReplyController:
             known_titles = self._known_boss_job_titles()
             operation_session = self.operation_counts.observe() if self.operation_counts else None
             name_account = self._read_name_account()
-            conversations = self.boss.scan_chat_conversations(
-                recover_unread_tab=(badge_count > 0), known_job_titles=known_titles,
-            )
-            if name_account != self._read_name_account():
+            standalone = trigger == "standalone_poll"
+            scan_start = self._monotonic()
+            conversations, pane = self._observe_inbox(known_titles, watch=standalone or not navigated_chat)
+            if pane.get("reason") == "conversation_account_mismatch":
+                return {"ok": False, "reason": "conversation_account_mismatch", "replied_count": 0}
+            pane_row, pane_reason = self._resolve_pane(conversations, pane, name_account)
+            pane_pending = self._pane_pending(pane_row, pane, platform_session)
+            # A filter action or list scroll can detach the active row. Resolve
+            # the open incoming turn first, still keeping any visible unread rows.
+            restored = (standalone and not pane_pending and not any(r.get("is_unread") for r in conversations)
+                    and (not badge_count or not conversations)
+                    and self._restore_all_conversations(platform_session, name_account, cancel_check_fn))
+            if restored:
+                conversations, pane = self._observe_inbox(known_titles, watch=True)
+                pane_row, pane_reason = self._resolve_pane(conversations, pane, name_account)
+                pane_pending = self._pane_pending(pane_row, pane, platform_session)
+            elif badge_count and not pane_pending:
+                conversations = self._scan_unread_view(known_titles, recover=True, initial=conversations)
+            if pane.get("reason") == "conversation_account_mismatch":
+                return {"ok": False, "reason": "conversation_account_mismatch", "replied_count": 0}
+            earlier_skips = []
+            allow_message_total = trigger == "standalone_poll"
+            if (not pane_pending and not allow_message_total
+                    and badge_count > sum(bool(r.get("is_unread")) for r in conversations)
+                    and not self._pending_retry_conversations and not self._manual_pending):
+                conversations, earlier_skips, failure, allow_message_total = self._scan_past_retained_rows(
+                    conversations, badge_count, known_titles, name_account, platform_session, cancel_check_fn)
+                if failure:
+                    return {"ok": False, "replied_count": 0, "navigated_chat": navigated_chat, **failure}
+            if name_account != self._read_name_account() or platform_session != self._platform_reply_session():
                 return {"ok": False, "reason": "conversation_account_mismatch", "replied_count": 0}
             if name_account:
                 for row in conversations:
                     row["native_account_id"] = name_account
             unread_items = [c for c in conversations if c.get("is_unread")]
+            earlier = [row for row, _ in earlier_skips]
+            observed_unreads = earlier + unread_items
 
             with self._state_lock:
                 self._stats["scanned_rounds"] += 1
-                self._stats["unread_detected"] += len(unread_items)
+                self._stats["unread_detected"] += len(observed_unreads)
                 self._last_scan_at = self._clock().astimezone(CN_TZ).strftime("%H:%M:%S")
                 rounds = self._stats["scanned_rounds"]
                 pending_retry_ids = set(self._pending_retry_conversations.keys())
 
-            if unread_items or pending_retry_ids or badge_count > 0 or trigger != "standalone_poll" or rounds == 1 or rounds % 15 == 0:
+            pane_changed = self._pane_turn(platform_session, pane) != self._observed_pane if pane.get("ok") else False
+            if (pane_changed or pane_pending or unread_items or pending_retry_ids
+                    or badge_count > 0 or not standalone or rounds == 1 or rounds % 15 == 0):
                 self._log(
                     "info",
-                    f"扫描消息列表（{trigger}）：未读红点={badge_count}，可见会话={len(conversations)}，待处理未读={len(unread_items)}",
+                    f"扫描消息列表（{trigger}）：未读红点={badge_count}，可见会话={len(conversations)}，待处理未读={len(unread_items)}，前页保留={len(earlier)} "
+                    f"pane={int(bool(pane_row))} pending={int(pane_pending)} evidence={pane_reason} "
+                    f"selected_count={sum(bool(r.get('is_selected')) for r in conversations)} scan_ms={round((self._monotonic()-scan_start)*1000)}",
                 )
+
+            if standalone and not (badge_count or unread_items or pending_retry_ids or self._manual_pending):
+                if self._release_stalled_pane(pane_reason, pane, platform_session, name_account,
+                                              known_titles, cancel_check_fn):
+                    # No row captured before navigation may be clicked afterwards.
+                    return {"ok": True, "reason": "pane_released", "replied_count": 0,
+                            "selected_replied": 0, "badge_count": 0, "unread_count": 0, "outcomes": []}
+            else:
+                self._pane_failure = None
 
             # A previous failure may have cleared the badge. Never reuse an old UI element.
             cooldown_skipped_count = 0
             targets: list[dict[str, Any]] = []
             # Standalone polling already sees the inbox. Ignore only an unchanged row,
             # never a new preview, another account, or an explicit recovery attempt.
+            with self._state_lock:
+                review, self._mapping_recheck = self._mapping_recheck, None
+            recheck_keys = set()
+            if review and name_account and review[0] == platform_session:
+                try:
+                    still_open = reply_handoffs.open_mappings(self.reply_db_path, review[1])
+                except (sqlite3.Error, OSError):
+                    still_open = {}
+                for row in unread_items:
+                    key = "handoff-skip-" + reply_handoffs.thread_key(review[1], row)
+                    if (key in still_open and review[2].get(key) == row.get("job_title") == still_open[key]
+                            and self._row_safe(row, conversations)
+                            and not self.manual_cooling(row)):
+                        recheck_keys.add(key)
+                self._log("info", f"handoff mapping_recheck=live eligible={len(recheck_keys)}", update_activity=False)
             if trigger == "standalone_poll":
                 now = self._monotonic()
                 self._unmapped_rows = {k: due for k, due in self._unmapped_rows.items() if due > now}
@@ -4749,6 +5547,8 @@ class ElectronAutoReplyController:
                         str(row.get("job_title") or ""), str(row.get("preview") or row.get("last_message") or ""),
                         str(row.get("unread_count") or ""))
             for row in unread_items:
+                if recheck_keys and "handoff-skip-" + reply_handoffs.thread_key(review[1], row) in recheck_keys:
+                    self._unmapped_rows.pop(unmapped_key(row), None)
                 if (trigger == "standalone_poll" and row.get("conversation_id")
                         and row.get("conversation_id") not in pending_retry_ids
                         and unmapped_key(row) in self._unmapped_rows):
@@ -4768,7 +5568,14 @@ class ElectronAutoReplyController:
                     cooldown_skipped_count += 1
                     continue
                 targets.append(row)
+            if recheck_keys:
+                targets.sort(key=lambda row: "handoff-skip-" + reply_handoffs.thread_key(review[1], row) not in recheck_keys)
             target_ids = {str(t.get("conversation_id") or "") for t in targets if t.get("conversation_id")}
+            if standalone and not (badge_count or pending_retry_ids or self._manual_pending or targets):
+                missed = self._missed_row(conversations, pane, platform_session, name_account)
+                if missed:
+                    targets.append(missed)
+                    target_ids.add(missed["conversation_id"])
             # A conversation opened during the pause may have lost its unread dot.
             # Require the same account and native thread, then revalidate the live turn.
             if self._manual_pending:
@@ -4817,76 +5624,43 @@ class ElectronAutoReplyController:
                     f"未读会话处于冷却期（{cooldown_skipped_count} 条），暂不重复切页重试",
                 )
 
-            selected_item = next(
-                (
-                    c
-                    for c in conversations
-                    if c.get("is_selected")
-                    and not c.get("is_unread")
-                    and str(c.get("conversation_id") or "") not in target_ids | pending_retry_ids
-                ),
-                None,
-            )
-            if (archive_scope or name_owner) and (cancel_check_fn is None or not cancel_check_fn()):
-                selected_rows = [row for row in conversations if row.get("is_selected")]
-                if len(selected_rows) == 1 and selected_rows[0].get("native_conversation_id") and self._safety_check() is None:
-                    current = self._read_dialog_full_history(
-                        known_job_titles=known_titles,
-                        cancel_check_fn=cancel_check_fn,
-                        safety_check_fn=self._safety_check,
-                    )
-                    if (not selected_rows[0].get("native_identity_conflict")
-                            and current.get("native_conversation_id") == selected_rows[0]["native_conversation_id"]
-                            and not be._chat_native_conflict(selected_rows[0], current)):
-                        self.sync_opened_dialog_history(
-                            current,
-                            archive_scope=archive_scope,
-                            name_owner=name_owner,
-                            cancel_check_fn=cancel_check_fn,
-                            trigger="selected_poll",
-                        )
-                        if current.get("ok"):
-                            self._observe_chat_name(name_owner, current)
-            if selected_item is not None and not targets:
-                cur_dlg = self._read_dialog_full_history(
-                    known_job_titles=known_titles,
-                    cancel_check_fn=cancel_check_fn,
-                    safety_check_fn=self._safety_check,
-                )
-                if cur_dlg.get("ok"):
-                    self.sync_opened_dialog_history(
-                        cur_dlg,
-                        archive_scope=archive_scope,
-                        name_owner=name_owner,
-                        cancel_check_fn=cancel_check_fn,
-                        trigger="selected_idle",
-                    )
-                if (cur_dlg.get("ok") and not cur_dlg.get("closed") and not self.manual_cooling(cur_dlg)
-                        and not str(cur_dlg.get("draft") or "").strip()):
-                    msgs = cur_dlg.get("messages") or []
-                    cur_cid = str(cur_dlg.get("conversation_id") or "")
-                    cur_ack_done = self._has_sent_wechat_ack(
-                        str(cur_dlg.get("native_conversation_id") or ""),
-                        cur_cid,
-                    )
-                    if has_unacknowledged_wechat_exchange(cur_dlg, ack_already_sent=cur_ack_done):
-                        targets.append(selected_item)
-                    elif msgs and msgs[-1].get("role") == "candidate":
-                        fp = compute_turn_fingerprint(cur_cid, msgs)
-                        if (fp not in self._replied_fingerprints and not self._receipt_locked(cur_dlg, fp)
-                                and (self._manual_key(cur_dlg), compute_turn_fingerprint("", msgs)) not in self._exhausted_turns):
-                            targets.append(selected_item)
+            selected_detected = selected_replied = 0
+            pane_stamp = self._pane_turn(platform_session, pane) if pane.get("ok") else None
+            if (pane_pending and pane_row["conversation_id"] not in target_ids | pending_retry_ids
+                    and not (cancel_check_fn and cancel_check_fn())):
+                # Give the open pane a dedicated slot. It must precede any click
+                # that switches thread and must not consume another row's budget.
+                targets.insert(0, {**pane_row, "_pane_turn": pane_stamp})
+                selected_detected = 1
+                all_unread_cooled_down = False
+            elif (pane_stamp and pane_stamp != self._observed_pane and (archive_scope or name_owner)
+                    and not (cancel_check_fn and cancel_check_fn()) and not pane.get("native_identity_conflict")
+                    and pane.get("native_conversation_id") and any(
+                        row.get("is_selected") and not row.get("native_identity_conflict")
+                        and row.get("native_conversation_id") == pane.get("native_conversation_id")
+                        and not be._chat_native_conflict(row, pane) for row in conversations)):
+                # A stationary pane does not need a full-history scroll or a
+                # repeated archive upload on every poll.
+                self.sync_opened_dialog_history(pane, archive_scope=archive_scope, name_owner=name_owner,
+                                                cancel_check_fn=cancel_check_fn, trigger="selected_poll")
+                self._observe_chat_name(name_owner, pane)
+            self._observed_pane = pane_stamp
 
-            replied_count = 0
+            replied_count = unread_replies = 0
             aborted_reason: str | None = None
             active_alert_out: dict[str, Any] | None = None
             outcomes: list[dict[str, Any]] = []
+            retained_job_rows = []
+            for row, reason in earlier_skips:
+                if reason in ("job_not_mapped", "ambiguous_job_title"):
+                    self._queue_skipped_handoff(dict(row, native_account_id=name_account), platform_session, reason, standalone_issue=True)
+                outcomes.append({"ok": True, "action": "skipped", "reason": reason})
             # A retained unread badge must not consume the budget for other jobs.
             open_budget = max(1, int(max_conversations))
+            pane_followed = False
             for idx, item in enumerate(targets):
                 retry = item.get("_recovery")
-                if open_budget <= 0 and not item.get("_in_place"):
-                    break
+                watched = item.get("_pane_turn")
                 if retry and self._pending_retry_conversations.get(item["conversation_id"]) is not retry:
                     continue
                 if cancel_check_fn is not None:
@@ -4967,18 +5741,28 @@ class ElectronAutoReplyController:
                 mapping_info = self._resolve_job_mapping(
                     row_job, trace_id=trace_id, stage="row_mapping", allow_active_fallback=False,
                 )
+                if watched and not (mapping_info.get("mapped") and mapping_info.get("reply_enabled")):
+                    self._remember_pane_turn(watched)
+                # Only row-level skips retain a dot. Rejections after opening
+                # the dialog and transient failures must never suppress new mail.
+                if item.get("is_unread") and (
+                    (mapping_info.get("mapped") and not mapping_info.get("reply_enabled"))
+                    or mapping_info.get("unmapped_reason") in ("job_closed", "job_not_mapped", "ambiguous_job_title")
+                ):
+                    retained_job_rows.append(item)
                 if not mapping_info.get("mapped"):
                     if retry:
                         self._review_recovery(row_conv_id, retry, "岗位已关闭或映射不可用")
                     self._clear_pending_retry_conversation(row_conv_id)
                     if mapping_info.get("unmapped_reason") == "job_closed":
                         self._log("info", f"跳过已下架岗位会话：{alias}（{row_job}）")
+                        outcomes.append({"ok": True, "action": "skipped", "reason": "job_closed"})
                         continue
                     if trigger == "standalone_poll" and row_conv_id:
                         self._unmapped_rows[unmapped_key(item)] = self._monotonic() + 60
                     # Leave the unread badge and open budget untouched.
                     self._queue_skipped_handoff(item, platform_session,
-                                                mapping_info.get("unmapped_reason") or "job_not_mapped")
+                                                mapping_info.get("unmapped_reason") or "job_not_mapped", standalone_issue=True)
                     outcomes.append({"ok": True, "action": "skipped",
                                      "reason": mapping_info.get("unmapped_reason") or "job_not_mapped"})
                     continue
@@ -4988,8 +5772,13 @@ class ElectronAutoReplyController:
                         self._review_recovery(row_conv_id, retry, "岗位已停用自动回复")
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._log("info", f"跳过未启用自动回复的岗位会话：{alias}（{row_job}）")
+                    outcomes.append({"ok": True, "action": "skipped", "reason": "reply_disabled"})
                     continue
 
+                # A full opening budget does not prevent classifying later
+                # unopened rows. Any eligible remainder must still wake the loop.
+                if open_budget <= 0 and not item.get("_in_place") and not watched:
+                    continue
                 if cancel_check_fn is not None:
                     creason = cancel_check_fn()
                     if creason:
@@ -5006,11 +5795,34 @@ class ElectronAutoReplyController:
                     self._review_recovery(row_conv_id, retry, "账号或岗位映射变化")
                     continue
                 self._emit_queue_event(pending_count=max(1, len(targets) - idx), candidate_label=f"{alias} · {row_job}")
-                self._log("info", f"{'核对待补回复' if retry else '进入未读候选人会话'}：{alias}（{row_job}）")
+                step_label = "核对待补回复" if retry else "当前会话收到新消息" if watched else "进入未读候选人会话"
+                if item.get("_missed_turn"):
+                    step_label = "复核当前会话遗漏消息"
+                self._log("info", f"{step_label}：{alias}（{row_job}）")
                 if self.manual_cooling(item):
                     cooldown_skipped_count += 1
                     continue
-                if item.get("_in_place") or (item.get("is_selected") and not item.get("is_unread")):
+                if watched and not retry:
+                    by_preview = item.get("_by_preview")
+                    try:
+                        dialog = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
+                    except Exception:
+                        self._log("info", "reply_inbox pane_read_failed=1", update_activity=False)
+                        continue
+                    # Same read as 1.6.111. Reuse the observed rows and the
+                    # current dialog's own header/uniqueness evidence.
+                    if by_preview:
+                        proof, _ = self._resolve_pane(conversations, dialog, name_account)
+                        if not proof or self._pane_key(proof) != self._pane_key(item):
+                            self._log("info", "reply_inbox preview_changed=1", update_activity=False)
+                            continue
+                    if (name_account != self._read_name_account() or platform_session != self._platform_reply_session()
+                            or (not by_preview and not self._pane_matches(item, dialog))
+                            or not self._pane_continues(platform_session, dialog, watched)
+                            or not self._pane_pending(item, dialog, platform_session)):
+                        self._log("info", "reply_inbox pane_changed=1", update_activity=False)
+                        continue
+                elif item.get("_in_place") or (item.get("is_selected") and not item.get("is_unread")):
                     dialog = self._read_dialog_full_history(
                         known_job_titles=known_titles,
                         cancel_check_fn=cancel_check_fn,
@@ -5018,10 +5830,25 @@ class ElectronAutoReplyController:
                     )
                 else:
                     open_budget -= 1
+                    target = {**item, "require_unread": not (retry or item.get("_manual_resume") or item.get("_missed_turn"))}
+                    if (target["require_unread"] and getattr(self.boss.open_chat_conversation, "__func__", None)
+                            is be.BossElectronAdapter.open_chat_conversation):
+                        target["_recheck_unread_view"] = self._scan_unread_view
                     dialog = self.boss.open_chat_conversation(
-                        {**item, "require_unread": not (retry or item.get("_manual_resume"))}, known_job_titles=known_titles, cancel_check_fn=cancel_check_fn,
+                        target, known_job_titles=known_titles, cancel_check_fn=cancel_check_fn,
                     )
-                    if dialog.get("ok") and callable(getattr(self.boss, "read_full_chat_dialog", None)):
+                    if dialog.get("ok") and item.get("_missed_turn"):
+                        fresh, current = self._refresh_preview(item, known_titles, name_account, platform_session)
+                        if (not fresh or self._pane_turn(platform_session, current) != item["_missed_turn"]
+                                or be._chat_native_conflict(dialog, current)
+                                or not self._pane_pending(fresh, current, platform_session)):
+                            self._log("info", "reply_inbox missed_turn=changed", update_activity=False)
+                            continue
+                        item = {**item, **fresh, "_by_preview": True}
+                        dialog = current
+                        watched = item["_missed_turn"]
+                        selected_detected += 1
+                    elif dialog.get("ok") and callable(getattr(self.boss, "read_full_chat_dialog", None)):
                         full_dlg = self._read_dialog_full_history(
                             known_job_titles=known_titles,
                             cancel_check_fn=cancel_check_fn,
@@ -5031,6 +5858,13 @@ class ElectronAutoReplyController:
                             dialog = full_dlg
                 if not dialog.get("ok"):
                     open_reason = str(dialog.get("reason") or "conversation_switch_timeout")
+                    if (dialog.get("preclick_skip") and item.get("is_unread")
+                            and not (retry or item.get("_manual_resume") or item.get("_in_place"))
+                            and open_reason in ("conversation_already_read", "conversation_list_changed")):
+                        open_budget += 1  # No click was attempted. Keep room for a remaining unread row.
+                        self._log("info", f"点击前复核未读状态已变化，本轮跳过 reason={open_reason}")
+                        outcomes.append({"ok": True, "action": "skipped", "reason": open_reason})
+                        continue
                     self._log_job_diagnostic(
                         trace_id, "dialog_identity", ok=False, reason=_chat_diagnostic_reason(open_reason),
                         detail_reason=_chat_diagnostic_reason(dialog.get("detail_reason")),
@@ -5091,7 +5925,7 @@ class ElectronAutoReplyController:
                 if not matched_open:
                     if retry:
                         self._review_recovery(row_conv_id, retry, "打开后身份不符")
-                        self._queue_skipped_handoff(item, platform_session, "conversation_mismatch")
+                        self._queue_skipped_handoff(item, platform_session, "conversation_mismatch", standalone_issue=True)
                         continue
                     if dialog.get("ok") and not dialog.get("native_identity_conflict"):
                         self.sync_opened_dialog_history(
@@ -5125,7 +5959,7 @@ class ElectronAutoReplyController:
                         archive_scope=archive_scope,
                         name_owner=name_owner,
                         cancel_check_fn=cancel_check_fn,
-                        trigger="recovery" if retry else "unread_open",
+                        trigger="recovery" if retry else "selected_idle" if watched else "unread_open",
                     )
                 self._log_job_diagnostic(trace_id, "history_sync", ok=bool((sync_result or {}).get("ok", True)), recovery=bool(retry),
                                          elapsed_ms=int((self._monotonic()-sync_start)*1000))
@@ -5161,13 +5995,17 @@ class ElectronAutoReplyController:
                         self._clear_pending_retry_conversation(dlg_conv_id)
                         continue
 
+                reply_cancel = cancel_check_fn
+                if watched or (recheck_keys and "handoff-skip-" + reply_handoffs.thread_key(review[1], item) in recheck_keys):
+                    reply_cancel = self._mapping_recheck_guard(platform_session, dlg_job, mapping_info, cancel_check_fn)
+                before_turn = self._pane_turn(platform_session, dialog)
                 res = self._execute_dialog_reply(
                     dialog,
                     mapping_info,
                     force=False,
                     preview_only=False,
                     allow_active_mapping_fallback=False,
-                    cancel_check_fn=cancel_check_fn,
+                    cancel_check_fn=reply_cancel,
                     trace_id=trace_id,
                     archive_scope=archive_scope,
                     name_owner=name_owner,
@@ -5180,6 +6018,24 @@ class ElectronAutoReplyController:
                 self._review_skipped_result(item, platform_session, res)
                 if res.get("ok") and res.get("action") == "replied":
                     replied_count += 1
+                    self._remember_pane_turn(before_turn)
+                    if watched and watched != before_turn:
+                        self._remember_pane_turn(watched)
+                    selected_replied += int(bool(watched))
+                    if item.get("is_unread") and not retry:
+                        unread_replies += 1
+                        # A settings change alone never resolves a task. Wait for a verified reply
+                        # on the same live, unambiguous thread under the originating account.
+                        if (name_account and self._row_safe(item, conversations)
+                                and self._platform_reply_session() == platform_session):
+                            owner = self._business_record_owner(name_owner, dialog)
+                            thread = reply_handoffs.thread_key(owner, item)
+                            if owner and thread:
+                                try:
+                                    if reply_handoffs.resolve(self.reply_db_path, owner, mapping_key="handoff-skip-" + thread):
+                                        self._log("info", "handoff mapping_recheck=confirmed", update_activity=False)
+                                except (OSError, sqlite3.Error):
+                                    self._log("warning", "handoff mapping_recheck=resolve_failed", update_activity=False)
                     with self._state_lock:
                         self._recovery_reviews.pop(row_conv_id, None)
                     self._clear_pending_retry_conversation(row_conv_id)
@@ -5222,6 +6078,8 @@ class ElectronAutoReplyController:
                         "snapshot": self._recovery_snapshot(dialog),
                     }, "会话关闭" if res.get("reason") == "conversation_closed" else "无法确认可安全重试")
                 elif res.get("action") in ("skipped", "manual"):
+                    if watched and res.get("reason") not in ("chat_turn_changed", "manual_cooldown"):
+                        self._remember_pane_turn(watched)
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._clear_pending_retry_conversation(dlg_conv_id)
                     if res.get("action") == "skipped" and not res.get("technical_skip"):
@@ -5236,15 +6094,68 @@ class ElectronAutoReplyController:
                     aborted_reason = str(res.get("reason") or "cancelled:requested")
                     break
 
+                # A reply can arrive before the next click and never set a
+                # list badge. One fresh turn per round keeps the queue fair.
+                if (standalone and not pane_followed and idx + 1 < len(targets)
+                        and (res.get("action") == "replied" or res.get("reason") == "chat_turn_changed")
+                        and not (res.get("pending_verification") or res.get("sent_texts"))
+                        and not (cancel_check_fn and cancel_check_fn())):
+                    try:
+                        latest = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
+                    except Exception:
+                        continue
+                    follow = {**item, "is_selected": True, "is_unread": False}
+                    if (self._platform_reply_session() == platform_session and self._read_name_account() == name_account
+                            and self._pane_matches(follow, latest)
+                            and self._pane_pending(follow, latest, platform_session)
+                            and (new_turn := self._pane_turn(platform_session, latest)) != before_turn):
+                        pane_followed = True
+                        follow.pop("_recovery", None)
+                        follow.pop("_in_place", None)
+                        targets.insert(idx+1, {**follow, "_pane_turn": new_turn})
+                        selected_detected += 1
+
             self._emit_queue_event(pending_count=0, candidate_label=None)
+            # On a partial screen the sum of per-thread message counts can
+            # accidentally equal the number of unread threads across all pages.
+            retained_badge = 0
+            unique_rows = {row.get("conversation_id") for row in observed_unreads}
+            coverage_safe = (len(unique_rows) == len(observed_unreads) and all(unique_rows)
+                             and not any(r.get("title_conflict") or r.get("native_identity_conflict")
+                                         or r.get("identity_ambiguous") for r in observed_unreads))
+            if coverage_safe and (allow_message_total or badge_count == len(observed_unreads)):
+                retained_badge = self._retained_job_badge(badge_count, observed_unreads, earlier + retained_job_rows)
+            # A permanent row-level skip must not defeat the normal retry delay
+            # for the remaining rows. Do not permanently suppress partial scans.
+            only_retained = bool(earlier or retained_job_rows) and len(retained_job_rows) == len(targets)
+            # A partial scan is never proof that the whole badge should be ignored.
+            # Return a process-local signature for bounded retry backoff, never log it.
+            partial_stamp = None
+            if (trigger != "standalone_poll" and only_retained and not retained_badge
+                    and not aborted_reason and not cooldown_skipped_count and coverage_safe
+                    and not pending_retry_ids and not self._manual_pending
+                    and len(observed_unreads) == len(earlier) + len(retained_job_rows)):
+                partial_stamp = hashlib.sha256(json.dumps(sorted(
+                    (str(r.get("conversation_id")), str(r.get("job_title")), str(r.get("unread_count")))
+                    for r in observed_unreads)).encode()).hexdigest()
+                self._log("info", f"未读未完全核实 badge={badge_count} rows={len(observed_unreads)} "
+                          f"bottom={int(allow_message_total)}")
             out: dict[str, Any] = {
                 "ok": aborted_reason is None,
                 "badge_count": badge_count,
                 "scanned_count": len(conversations),
-                "unread_count": len(unread_items),
+                "selected_detected": selected_detected,
+                "selected_replied": selected_replied,
+                "unread_count": len(observed_unreads),
+                "retained_job_badge": retained_badge if aborted_reason is None else 0,
+                "retained_incomplete": only_retained and not retained_badge,
+                "partial_retained_stamp": partial_stamp,
+                "covered_unread_replies": unread_replies if (
+                    len(earlier) + len(retained_job_rows) + unread_replies == len(observed_unreads)
+                    and not cooldown_skipped_count and not aborted_reason) else 0,
                 "replied_count": replied_count,
                 "cooldown_skipped_count": cooldown_skipped_count,
-                "all_unread_cooled_down": all_unread_cooled_down,
+                "all_unread_cooled_down": all_unread_cooled_down or bool(only_retained and cooldown_skipped_count),
                 "navigated_chat": navigated_chat,
                 "outcomes": outcomes,
             }
@@ -5318,7 +6229,7 @@ class ElectronAutoReplyController:
                 )
                 self._log("warning", msg)
                 if not preview_only and str(dialog.get("reason") or "").startswith("conversation_"):
-                    self._queue_skipped_handoff(dialog, platform_session, dialog["reason"])
+                    self._queue_skipped_handoff(dialog, platform_session, dialog["reason"], standalone_issue=True)
                 return {
                     "ok": False,
                     "action": "skipped" if str(dialog.get("reason") or "").startswith("conversation_") else "error",
@@ -5343,7 +6254,7 @@ class ElectronAutoReplyController:
             if not valid_id or not mapping_info.get("mapped"):
                 reason = id_reason if not valid_id else str(mapping_info.get("unmapped_reason") or "job_not_mapped")
                 if not preview_only:
-                    self._queue_skipped_handoff(dialog, platform_session, reason)
+                    self._queue_skipped_handoff(dialog, platform_session, reason, standalone_issue=True)
                 msg = "当前会话身份或岗位映射无法确认，已跳过，未发送"
                 self._log("warning", f"{msg}（{reason}）")
                 return {
@@ -5371,6 +6282,10 @@ class ElectronAutoReplyController:
             return res
 
     # ------------------------------------------------------------------ Standalone Background Hosting
+
+    def running_reply_session(self) -> str:
+        with self._state_lock:
+            return self._latest_run_id if self._standalone_state == "running" else ""
 
     def is_standalone_active_or_stopping(self) -> bool:
         with self._state_lock:
@@ -5461,6 +6376,7 @@ class ElectronAutoReplyController:
             self._reply_elapsed = float(elapsed_before)
             self._reply_running_since = self._monotonic()
             self._standalone_state = "running"
+            self._pane_failure = self._pane_recheck = None
             t = threading.Thread(
                 target=self._standalone_worker,
                 args=(run_cancel, self._latest_run_id),

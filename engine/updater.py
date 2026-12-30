@@ -40,7 +40,7 @@ from zipfile import ZipFile
 
 import state_paths
 
-APP_VERSION = "1.6.80"
+APP_VERSION = "1.6.112"
 DEFAULT_RELEASE_CHANNEL = "stable"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
 INSTALLER_MIRRORS = ("gh-proxy.com", "gh-proxy.org")
@@ -68,6 +68,104 @@ class UpdateError(RuntimeError):
     def __init__(self, message: str, *, code: str = "update_error") -> None:
         super().__init__(message)
         self.code = code
+
+
+_PROBE_BYTES = 1024 * 1024
+_SLOW_RATE = 1024 * 1024
+_SLOW_WINDOW = 6.
+_RECHECK_INTERVAL = 30.
+
+
+@dataclass
+class _InstallerStream:
+    url: str
+    response: Any
+    prefix: bytes
+    total: int
+    rate: float
+
+
+class _InstallerRace:
+    """Transfer ownership of one open GET to the writer. Losing workers never touch disk."""
+
+    def __init__(self, urls, context, timeout):
+        self.ready = threading.Event()
+        self._lock = threading.Lock()
+        self._winner = None
+        self._remaining = len(urls)
+        self._start = time.monotonic()
+        self._deadline = self._start + timeout
+        for url in urls:
+            threading.Thread(target=self._probe, args=(url, context, timeout, _PROBE_BYTES),
+                             daemon=True, name="update-route").start()
+
+    def _probe(self, url, context, timeout, sample):
+        response = None
+        try:
+            if self.ready.is_set():
+                return
+            req = urllib.request.Request(url, headers={
+                "Accept": "application/octet-stream", "Accept-Encoding": "identity",
+                "User-Agent": "BossHostingDesktop"})
+            response = urllib.request.urlopen(req, timeout=timeout, context=context)
+            if response.status != 200 or not response.geturl().startswith("https://"):
+                return
+            total = int(response.headers.get("Content-Length") or 0)
+            if total and total < sample:
+                return
+            data = bytearray()
+            while len(data) < sample:
+                if self.ready.is_set() or time.monotonic() >= self._deadline:
+                    return
+                chunk = response.read1(min(65536, sample - len(data)))
+                if not chunk:
+                    return
+                data.extend(chunk)
+                if len(data) >= 2 and not data.startswith(b"MZ"):
+                    return
+            with self._lock:
+                now = time.monotonic()
+                if not self.ready.is_set() and now < self._deadline:
+                    rate = len(data) / max(.001, now - self._start)
+                    self._winner = _InstallerStream(url, response, bytes(data), total, rate)
+                    response = None
+                    self.ready.set()
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        finally:
+            with self._lock:
+                self._remaining -= 1
+                if not self._remaining:
+                    self.ready.set()
+            if response is not None:
+                response.close()
+
+    def finished(self):
+        return self.ready.is_set() or time.monotonic() >= self._deadline
+
+    def take(self):
+        self.ready.wait(max(0., self._deadline - time.monotonic()))
+        with self._lock:
+            self.ready.set()
+            winner, self._winner = self._winner, None
+            return winner
+
+    def cancel(self):
+        with self._lock:
+            self.ready.set()
+            if self._winner:
+                self._winner.response.close()
+                self._winner = None
+
+
+def _worth_switching(rate, candidate_rate, downloaded, total):
+    # Across hosts the next file must start from zero. Include that cost and
+    # require a material gain even if the current connection briefly dips.
+    if candidate_rate < 1.5 * rate:
+        return False
+    if not total:
+        return downloaded < 8 * 1024 * 1024 and candidate_rate > 2 * rate
+    return total / candidate_rate + 3 < (total - downloaded) / max(1., rate)
 
 
 @dataclass(frozen=True)
@@ -887,6 +985,7 @@ class DesktopUpdater:
         self._http_get_json = http_get_json or self._default_http_get_json
         self._http_get_text = http_get_text or self._default_http_get_text
         self._http_download = http_download or self._default_http_download
+        self._use_stream_race = http_download is None
         self._process_launcher = process_launcher or self._default_launch_detached
 
         self._last_check: dict[str, Any] | None = None
@@ -1356,42 +1455,77 @@ class DesktopUpdater:
             return ""
         return f"https://gh-proxy.com/https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/v{version}/{name}"
 
-    def _fast_installer_routes(self, alternate: str, primary: str) -> list[str]:
-        """Race small public byte ranges only. Never give mirrors the feed URL or credentials."""
-        public = alternate.removeprefix("https://gh-proxy.com/")
-        mirrors = [f"https://{host}/{public}" for host in INSTALLER_MIRRORS]
-        ready = threading.Event()
-        winners = []
-        lock = threading.Lock()
-        remaining = len(mirrors)
-
-        def probe(url):
-            nonlocal remaining
-            ok = False
+    def _download_installer(self, urls, dest, expected_sha, progress):
+        """Race trusted public asset paths. Only the selected stream writes to .part."""
+        timeout = min(8., self.download_timeout_seconds)
+        remaining = list(urls)
+        part = dest.with_suffix(dest.suffix + ".part")
+        active = None
+        while remaining or active:
+            if not active:
+                active = _InstallerRace(remaining, self._ssl_context, timeout).take()
+                if not active:
+                    break
+            stream, active = active, None
+            remaining.remove(stream.url)
+            challenge = None
             try:
-                req = urllib.request.Request(url, headers={"Range": "bytes=0-262143",
-                    "Accept-Encoding": "identity", "User-Agent": "BossHostingDesktop"})
-                with urllib.request.urlopen(req, timeout=3, context=self._ssl_context) as resp:
-                    if resp.status in (200, 206) and resp.geturl().startswith("https://"):
-                        data = resp.read(262144)
-                        ok = len(data) == 262144 and data.startswith(b"MZ")
-            except (OSError, ValueError, http.client.HTTPException):
-                pass
+                with stream.response as response, part.open("wb") as fh:
+                    total = stream.total
+                    progress(stream.url, "downloading", 0, total)
+                    fh.write(stream.prefix)
+                    downloaded = checkpoint = len(stream.prefix)
+                    since = retry_after = time.monotonic()
+                    while True:
+                        chunk = response.read1(65536)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        if total and downloaded > total:
+                            raise http.client.IncompleteRead(b"")
+                        progress(stream.url, "downloading", downloaded, total)
+                        now = time.monotonic()
+                        if challenge and challenge.finished():
+                            candidate = challenge.take()
+                            challenge = None
+                            rate = (downloaded - checkpoint) / max(.001, now - since)
+                            if candidate:
+                                if (_worth_switching(rate, candidate.rate, downloaded, total)
+                                        and rate < _SLOW_RATE):
+                                    active = candidate
+                                    break
+                                candidate.response.close()
+                            retry_after = now + _RECHECK_INTERVAL
+                            since, checkpoint = now, downloaded
+                        elif not challenge and now - since >= _SLOW_WINDOW:
+                            rate = (downloaded - checkpoint) / (now - since)
+                            if (remaining and now >= retry_after and rate < _SLOW_RATE
+                                    and (not total or total - downloaded > 3 * rate)):
+                                challenge = _InstallerRace(remaining, self._ssl_context, timeout)
+                            else:
+                                since, checkpoint = now, downloaded
+                if active:
+                    continue
+                if total and downloaded != total:
+                    continue
+                progress(stream.url, "verifying", downloaded, downloaded)
+                verified = verify_file_sha256(part, expected_sha)
+                os.replace(part, dest)
+                return verified
+            except (urllib.error.URLError, ConnectionError, TimeoutError, ssl.SSLError,
+                    http.client.HTTPException):
+                continue
+            except UpdateError as exc:
+                if exc.code != "sha256_mismatch":
+                    raise
             finally:
-                with lock:
-                    remaining -= 1
-                    if ok:
-                        winners.append(url)
-                    if ok or not remaining:
-                        ready.set()
-
-        for url in mirrors:
-            threading.Thread(target=probe, args=(url,), name="update-route", daemon=True).start()
-        ready.wait(3.2)
-        with lock:
-            if not winners:
-                return [primary, *mirrors]
-            return [winners[0], *(url for url in mirrors if url != winners[0]), primary]
+                if challenge:
+                    challenge.cancel()
+                part.unlink(missing_ok=True)
+        # Preserve same-origin Range resume and retries on the original source
+        # when all ordinary GETs failed or finished with invalid content.
+        return None
 
     def download_and_prepare_update(
         self,
@@ -1489,6 +1623,7 @@ class DesktopUpdater:
         dest_file = version_dir / filename
 
         route = "platform"
+        route_history = []
         last_event = 0.
         started = time.monotonic()
         def _emit_prog(stage: str, downloaded: int, total: int) -> None:
@@ -1506,6 +1641,8 @@ class DesktopUpdater:
                 "percent": max(0, min(100, pct)),
                 "downloaded_bytes": downloaded,
                 "use_alternate": route == "mirror",
+                "switch_count": max(0, len(route_history) - 1),
+                "selecting_route": not route_history,
                 "route": route,
                 "total_bytes": total,
             }
@@ -1523,23 +1660,45 @@ class DesktopUpdater:
                         official_sha or self._resolve_expected_sha256(info, artifact_url, is_portable=is_portable_pkg))
         if not expected_sha:
             raise UpdateError("缺少官方 SHA-256 校验值", code="missing_sha256")
-        urls = [artifact_url]
-        if artifact_url.startswith(f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/") and not parsed_url.query:
-            urls.extend(prefix + artifact_url for prefix in ("https://gh-proxy.com/", "https://ghfast.top/"))
-        elif (not is_portable_pkg and not use_alternate and info.get("source") in ("database", "platform_api")
-              and (alternate := self._alternate_installer_url(info))):
-            from platform_client import DEFAULT_PLATFORM_BASE_URL
-            expected_url = (f"{DEFAULT_PLATFORM_BASE_URL}/api/v1/desktop/updates/files/"
-                            f"BossHostingDesktop-Setup-{target_version}-x64.exe")
-            if artifact_url == expected_url:
-                urls = self._fast_installer_routes(alternate, artifact_url)
-            else:
-                urls.append(alternate)
-        for index, url in enumerate(urls):
+        def route_name(url):
             host = urllib.parse.urlsplit(url).hostname
-            route = ("mirror" if host in (*INSTALLER_MIRRORS, "ghfast.top") else
-                     "github" if host == "github.com" else "platform")
+            return ("mirror" if host in (*INSTALLER_MIRRORS, "ghfast.top") else
+                    "github" if host == "github.com" else "platform")
+
+        def record(url, stage, downloaded, total):
+            nonlocal route
+            if stage == "downloading" and not downloaded:
+                route = route_name(url)
+                host = urllib.parse.urlsplit(url).hostname
+                route_history.append(host if host in INSTALLER_MIRRORS else route)
+            _emit_prog(stage, downloaded, total)
+
+        urls = [artifact_url]
+        alternate = "" if is_portable_pkg or use_alternate else self._alternate_installer_url(info)
+        public = alternate.removeprefix("https://gh-proxy.com/")
+        from platform_client import DEFAULT_PLATFORM_BASE_URL
+        official = (f"{DEFAULT_PLATFORM_BASE_URL}/api/v1/desktop/updates/files/"
+                    f"BossHostingDesktop-Setup-{target_version}-x64.exe")
+        if (alternate and self._use_stream_race and (artifact_url == public or
+                (artifact_url == official and info.get("source") in ("database", "platform_api")))):
+            candidates = [f"https://{host}/{public}" for host in INSTALLER_MIRRORS]
+            candidates.extend(dict.fromkeys([public, artifact_url]))
             _emit_prog("downloading", 0, 0)
+            try:
+                verified_sha = self._download_installer(candidates, dest_file, expected_sha, record)
+            except Exception as exc:
+                _emit_prog("error", 0, 0)
+                if isinstance(exc, UpdateError):
+                    raise
+                raise UpdateError(f"下载或保存安装包失败（{type(exc).__name__}）", code="download_failed") from exc
+            if verified_sha:
+                urls = []
+        elif artifact_url.startswith(f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/") and not parsed_url.query:
+            urls.extend(prefix + artifact_url for prefix in ("https://gh-proxy.com/", "https://ghfast.top/"))
+        elif alternate and info.get("source") in ("database", "platform_api"):
+            urls.append(alternate)
+        for index, url in enumerate(urls):
+            record(url, "downloading", 0, 0)
             try:
                 self._http_download(
                     url, dest_file, ({"Accept": "application/octet-stream", "User-Agent": "BossHostingDesktop"}
@@ -1589,6 +1748,7 @@ class DesktopUpdater:
             "channel": str(info.get("target_channel") or info.get("channel") or "stable"),
             "install_mode": "portable" if is_portable_pkg else "installed",
             "download_route": route,
+            "route_history": route_history,
             "artifact_path": str(dest_file),
             "sha256": verified_sha,
             "staged_dir": staged_dir,

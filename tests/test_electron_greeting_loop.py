@@ -812,6 +812,76 @@ class ElectronGreetingLoopTests(unittest.TestCase):
                 loop._auto_reply_handler.assert_called_once()
                 self.assertEqual((summary.replied, harness.greet_clicks), (0, 0))
 
+    def _loop_with_job_badge(self, badge):
+        harness = _MockBossHarness([])
+        loop = self._build_loop(_write_job_md(self.tmp_dir), harness)
+        loop.config.auto_reply_enabled = True
+        harness.read_unread_chat_badge = Mock(return_value=badge)
+        harness.detect_state = Mock(return_value={"active_module": "recommend"})
+        loop._auto_reply_handler = Mock(return_value={
+            "ok": True, "retained_job_badge": badge,
+            "outcomes": [{"ok": True, "action": "skipped", "reason": "reply_disabled"}],
+        })
+        return loop, egl.LoopSummary(loop.run_id, "", "running", "", 5, False)
+
+    def test_disabled_job_badge_stays_ignored_until_new_unread(self):
+        loop, summary = self._loop_with_job_badge(2)
+        scan = loop._maybe_interleave_auto_reply
+        scan(summary, trigger="after_candidate")
+        for trigger in ("after_candidate", "batch_boundary", "rest_interval"):
+            self.clock.sleep(3600)
+            scan(summary, trigger=trigger)
+        self.assertIsNone(loop._pending_reply_badge("unread_badge"))  # Keep current resume open.
+        loop.boss.read_unread_chat_badge.return_value = 1
+        scan(summary, trigger="after_candidate")
+        self.assertEqual(loop._auto_reply_handler.call_count, 1)
+        loop.boss.read_unread_chat_badge.return_value = 2
+        scan(summary, trigger="batch_boundary")
+        self.assertEqual(loop._auto_reply_handler.call_count, 2)
+        loop.boss.read_unread_chat_badge.return_value = 0
+        scan(summary, trigger="after_candidate")
+        loop.boss.read_unread_chat_badge.return_value = 2
+        scan(summary, trigger="batch_boundary")
+        self.assertEqual(loop._auto_reply_handler.call_count, 3)
+
+    def test_retained_badge_does_not_block_recovery_resume_or_reconfiguration(self):
+        loop, summary = self._loop_with_job_badge(1)
+        loop._platform_client = Mock()
+        loop._platform_client.daily_mappings_list.return_value = []
+        loop._platform_client.reply_session_stamp.return_value = ("demo", 1)
+        scan = lambda **kwargs: loop._maybe_interleave_auto_reply(summary, trigger="batch_boundary", **kwargs)
+        scan()
+        scan()
+        self.assertEqual(loop._auto_reply_handler.call_count, 1)
+        scan(force_scan=True)
+        loop._auto_reply_due = lambda: True
+        scan()
+        loop._auto_reply_due = lambda: False
+        self.assertEqual(loop._auto_reply_handler.call_count, 3)
+        loop.request_pause()
+        loop.request_resume()
+        scan()
+        loop._platform_client.daily_mappings_list.return_value = [{"auto_reply": True, "job_id": 12}]
+        scan()
+        loop._platform_client.reply_session_stamp.return_value = ("other", 2)
+        scan()
+        scan()
+        self.assertEqual(loop._auto_reply_handler.call_count, 6)
+
+    def test_disabled_and_enabled_unreads_share_one_round_then_new_badge_wakes(self):
+        loop, summary = self._loop_with_job_badge(2)
+        loop._auto_reply_handler.return_value.update(replied_count=1, retained_job_badge=1)
+        scan = loop._maybe_interleave_auto_reply
+        scan(summary, trigger="after_candidate")
+        loop.boss.read_unread_chat_badge.return_value = 1
+        scan(summary, trigger="batch_boundary")
+        self.clock.sleep(240)
+        scan(summary, trigger="after_candidate")
+        self.assertEqual((summary.replied, loop._auto_reply_handler.call_count), (1, 1))
+        loop.boss.read_unread_chat_badge.return_value = 2
+        scan(summary, trigger="batch_boundary")
+        self.assertEqual((summary.replied, loop._auto_reply_handler.call_count), (2, 2))
+
     def test_unmapped_badge_backs_off_but_new_badge_interrupts(self):
         harness = _MockBossHarness([])
         loop = self._build_loop(_write_job_md(self.tmp_dir), harness)
@@ -1464,6 +1534,10 @@ class ElectronGreetingLoopTests(unittest.TestCase):
                     snapshot.append((ledger.control_state(db, run_id), ledger.pause_reason(db, run_id)))
 
         def resume(summary):
+            self.assertEqual(summary.pause_reason, "fixture_pause")
+            # The interrupted card stays seen. Provide a genuinely new recommendation on resume.
+            harness.candidates = [replace(harness.candidates[0], label="after-pause", card_texts=["电子测试 6年"])]
+            harness._cards = harness._build_cards()
             with contextlib.closing(ledger.connect(self.db_path)) as db:
                 with patch("project_vault.selectable", return_value=True):
                     ledger.control(db, egl.argparse.Namespace(run=summary.run_id, action="resume"), emit=False)
@@ -1489,7 +1563,8 @@ class ElectronGreetingLoopTests(unittest.TestCase):
 
         loop._prepare_greeting_dispatch = move
         result = loop.run()
-        self.assertEqual((result.state, result.skipped, harness.greet_clicks), ("completed", 1, 0))
+        self.assertEqual((result.state, result.skipped, harness.greet_clicks), ("paused", 1, 0))
+        self.assertEqual(result.stop_reason, "recommendations_exhausted")
         self.assertEqual(result.candidate_outcomes[0]["reason"], "resume_identity_unconfirmed_before_greet")
 
     def test_missing_overlay_after_authorization_is_skipped(self):
@@ -1505,7 +1580,8 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         original = harness.extract_resume_overlay
         harness.extract_resume_overlay = lambda **kw: original(**kw) if harness.active_overlay else None
         result = loop.run()
-        self.assertEqual((result.state, result.skipped, harness.greet_clicks), ("completed", 1, 0))
+        self.assertEqual((result.state, result.skipped, harness.greet_clicks), ("paused", 1, 0))
+        self.assertEqual(result.stop_reason, "recommendations_exhausted")
         self.assertEqual(result.candidate_outcomes[0]["reason"], "resume_identity_unconfirmed_before_greet")
 
     def test_pinned_changed_candidate_at_authorization_never_sent(self):
@@ -1518,7 +1594,8 @@ class ElectronGreetingLoopTests(unittest.TestCase):
             return blocked
         loop.config.quota_store.authorize_dispatch = switch
         result = loop.run()
-        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.state, "paused")
+        self.assertEqual(result.stop_reason, "recommendations_exhausted")
         self.assertEqual(result.candidate_outcomes[0]["reason"], "resume_identity_unconfirmed_before_greet")
         self.assertEqual(harness.greet_clicks, 0)
 
@@ -1608,13 +1685,14 @@ class ElectronGreetingLoopTests(unittest.TestCase):
             if title == "望春操作普工":
                 return {"ok": True, "already_selected": True}
             return {"ok": False, "reason": "target_job_not_in_dropdown",
-                    "options_count": 2, "option_labels": ["装配普工", "望春操作普工"]}
+                    "popup_complete": True, "options_count": 2, "option_labels": ["装配普工", "望春操作普工"]}
         harness.select_recommend_job = switch
         loop = self._quota_loop(profile, harness, store, ["短期临时工年底结清", "望春操作普工"])
         observed = []
         harness.extract_recommend_cards = lambda: observed.append(loop.boss_job_title) or []
         result = loop.run()
-        self.assertEqual(result.stop_reason, "job_quotas_finished")
+        self.assertEqual(result.stop_reason, "recommendations_exhausted")
+        self.assertEqual(result.state, "paused")
         self.assertNotIn("短期临时工年底结清", observed)
         self.assertIn("望春操作普工", observed)
         self.assertEqual(calls.count("短期临时工年底结清"), 3)
@@ -1624,7 +1702,7 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         profile = _write_job_md(self.tmp_dir)
         store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
         store.set_target("account-a", "目标岗位", 1)
-        for responses in (([], [], []), (["甲岗位"], ["甲岗位"], ["乙岗位"])):
+        for responses in (([], [], []), (["甲岗位"], ["甲岗位"], ["乙岗位"]), (["甲岗位"],) * 3):
             harness = _MockBossHarness([])
             seq = iter(responses)
             def switch(*args, **kwargs):
@@ -1636,6 +1714,44 @@ class ElectronGreetingLoopTests(unittest.TestCase):
             loop = self._quota_loop(profile, harness, store, ["目标岗位"])
             result = loop.run()
             self.assertEqual(result.stop_reason, "recommend_job_mapping_mismatch")
+
+    def test_new_five_after_three_waits_for_next_batch(self):
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        def make(n, prefix):
+            return _MockBossHarness([_CandidateFixture(f"{prefix}-{i}", [f"电子测试 {prefix}{i} 5年经验"],
+                "五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。") for i in range(n)])
+        store.set_target("account-a", "job-a", 3)
+        first = self._quota_loop(profile, make(3, "first"), store, ["job-a"], target=3).run()
+        self.assertEqual(first.sent, 3)
+        store.set_target("account-a", "job-a", first.sent + 5)
+        boss = make(5, "second")
+        loop = self._quota_loop(profile, boss, store, ["job-a"], target=5)
+        cards = boss.extract_recommend_cards()
+        gaps = []
+        def scan():
+            if boss.greet_clicks < 3:
+                return cards[:3]
+            if len(gaps) < 2:
+                gaps.append(1)
+                return []
+            return cards[3:]
+        loop._scan_greeting_cards = scan
+        result = loop.run()
+        self.assertEqual((result.sent, result.stop_reason), (5, "job_quotas_finished"))
+        self.assertEqual(len(gaps), 2)
+        self.assertEqual(store.snapshot("account-a", "job-a")["completed"], 8)
+
+    def test_exhaustion_after_three_does_not_complete_five(self):
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        store.set_target("account-a", "job-a", 5)
+        for i in range(3):
+            token, _ = store.reserve("account-a", "job-a", str(i))
+            store.resolve("account-a", token, "sent")
+        loop = self._quota_loop(_write_job_md(self.tmp_dir), _MockBossHarness([]), store, ["job-a"], target=5)
+        result = loop.run()
+        self.assertEqual((result.state, result.stop_reason), ("paused", "recommendations_exhausted"))
+        self.assertEqual(store.snapshot("account-a", "job-a")["remaining"], 2)
 
     def test_daily_quota_rotates_and_rechecks_zero_before_dispatch(self):
         profile = _write_job_md(self.tmp_dir)
@@ -1702,7 +1818,8 @@ class ElectronGreetingLoopTests(unittest.TestCase):
 
                 store.authorize_dispatch = switch_after_authorization
                 result = loop.run()
-                self.assertEqual(result.state, "completed")
+                self.assertEqual(result.state, "paused")
+                self.assertEqual(result.stop_reason, "recommendations_exhausted")
                 self.assertEqual(result.candidate_outcomes[0]["reason"], "resume_identity_unconfirmed_before_greet")
                 self.assertEqual((harness.greet_clicks, harness.close_clicks), (0, 0))
                 snapshot = store.snapshot("account-a", "job-a")
@@ -1826,7 +1943,7 @@ class ElectronGreetingLoopTests(unittest.TestCase):
             ),
         ])
         loop = self._quota_loop(profile, second_harness, restarted, ["job-b"])
-        self.assertEqual(loop.run().state, "completed")
+        self.assertEqual(loop.run().stop_reason, "recommendations_exhausted")
         self.assertEqual(second_harness.greet_clicks, 0)
 
     def test_daily_quota_checks_edit_between_resume_open_and_dispatch(self):

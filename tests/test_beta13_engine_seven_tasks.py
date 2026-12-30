@@ -1473,10 +1473,18 @@ class TestTask6WordbookListFiltersTwoStage(unittest.TestCase):
             stamp.return_value = changed
             sync()
         self.assertEqual(apply.call_count, 1)
-        loop.boss_job_title = "另一岗位"
+        loop._pending_job_switch = True
         loop.boss.select_recommend_job.return_value = {"ok": True, "switched": True}
         sync()
+        self.assertEqual(apply.call_count, 1)
+        loop.boss_job_title = "另一岗位"
+        sync()
         self.assertEqual(apply.call_count, 2)
+        loop.job_cfg = {"list_filters": {"age_max": 39}}
+        sync()
+        self.assertEqual(apply.call_count, 3)
+        sync()
+        self.assertEqual(apply.call_count, 3)
 
     def test_all_failed_ranges_are_explained(self):
         result = hr_job.evaluate_card_list_filters(["47岁", "期望 10-12K"], {

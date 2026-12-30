@@ -55,6 +55,30 @@ class HostingImprovements(unittest.TestCase):
             self.assertEqual(result["active_seconds"], 347)
             self.assertEqual(srv._idle_run_status()["active_seconds"], 0)
 
+    def test_hud_greeting_intervals_are_elapsed_between_confirmed_sends(self):
+        loop = object.__new__(ElectronGreetingLoop)
+        loop.active_seconds = Mock(side_effect=[15, 18, 24])
+        self.assertIsNone(loop.greeting_average())
+        loop._record_greet_speed(150.)
+        self.assertIsNone(loop.greeting_average())
+        loop._record_greet_speed(162.)
+        self.assertEqual(loop.greeting_average(), 12.)
+        loop._record_greet_speed(240.)
+        self.assertEqual(loop.greeting_average(), 45.)
+        srv = self.server()
+        srv._active_loop = loop
+        srv._active_run_id = "example"
+        with patch.object(srv, "_run_summary", return_value={}):
+            self.assertEqual(srv._rpc_run_status({"include_health": True})["health"]["greeting_average"], 45.)
+        srv._active_run_id = srv._active_loop = None
+        srv._reply_only_hosting_active = True
+        srv._reply_greet_average = ("same-round", 45.)
+        srv.auto_reply_controller.status = Mock(return_value={"standalone_state": "running"})
+        srv.auto_reply_controller._latest_run_id = "same-round"
+        self.assertEqual(srv._rpc_run_status({"include_health": True})["health"]["greeting_average"], 45.)
+        srv.auto_reply_controller._latest_run_id = "new-round"
+        self.assertIsNone(srv._rpc_run_status({"include_health": True})["health"]["greeting_average"])
+
     def test_eta_samples_receipts_and_excludes_pauses(self):
         loop = object.__new__(ElectronGreetingLoop)
         loop.active_seconds = Mock(return_value=60)
@@ -72,7 +96,7 @@ class HostingImprovements(unittest.TestCase):
     def test_config_persists_and_applies_without_restart(self):
         srv = self.server()
         self.assertTrue(srv._keep_awake)
-        self.assertFalse(srv._prevent_lock)
+        self.assertTrue(srv._prevent_lock)
         srv._rpc_config_save({"behavior": {"prevent_lock": True}})
         self.assertTrue(srv._prevent_lock)
         self.assertTrue(srv._keep_awake)
@@ -116,7 +140,10 @@ class HostingImprovements(unittest.TestCase):
         client._user = dict(id=101, username="synthetic", role="recruiter")
         client._access_token = "fake"
         client._offline_mode = False
-        today = _china_today_iso()
+        today = "2026-12-30"
+        clock = patch("platform_client._china_today_iso", return_value=today)
+        clock.start()
+        self.addCleanup(clock.stop)
         yesterday = (date.fromisoformat(today)-timedelta(days=1)).isoformat()
         origin = OperationSession(client.operation_person_stamp(), 1)
         srv.operation_counts.observe = Mock(return_value=origin)
@@ -127,21 +154,107 @@ class HostingImprovements(unittest.TestCase):
             return dict(stat_date=day, interview_accepted=2, **dict.fromkeys(be.MONTHLY_METRIC_COLUMNS.values(), 4))
         days = [yesterday, (date.fromisoformat(yesterday)-timedelta(days=1)).isoformat()]
         srv.boss.collect_monthly_performance = Mock(return_value={
-            "boss_account_label": "synthetic", "scopes": [{"items": [row(day) for day in [today, *days, "2099-01-01"]]}]})
+            "boss_account_label": "synthetic", "boss_account_id": "bound", "scopes": [{"scope_index":0,"items": [row(day) for day in [today, *days, "2099-01-01"]]}]})
         srv.boss.collect_daily_performance = Mock(side_effect=AssertionError("unnecessary daily navigation"))
         client.ingest_daily_performance = Mock(return_value={"ok": True})
-        client.ingest_boss_history = Mock(return_value={"ok": True})
+        srv._published_jobs_date, srv._published_jobs_meta = today, {"ok":True}
+        srv._daily_check_key = Mock(return_value=(today, client.operation_person_stamp()[0], "bound"))
+        client.boss_monthly_missing = Mock(return_value=[sorted(days)])
+        client.ingest_boss_monthly_missing = Mock(return_value={"ok":True,"saved_count":2,"existing_count":0})
+        client.ingest_boss_history = Mock(side_effect=AssertionError("no upserts"))
         self.assertFalse(srv.schedule_background_yesterday_performance_sync(delay_seconds=0, force=True))
-        self.assertTrue(srv._sync_self_check_history()["skipped"])
+        srv._self_check_in_progress = 0
+        self.assertTrue(srv._sync_self_check_history(threading.Event())["skipped"])
         srv.boss.collect_monthly_performance.assert_not_called()
         srv._self_check_in_progress = 1
-        result = srv._sync_self_check_history()
+        result = srv._sync_self_check_history(threading.Event())
         self.assertTrue(result["uploaded"], result)
         srv._self_check_in_progress = 0
-        self.assertEqual(client.ingest_daily_performance.call_args.kwargs["stat_date"], yesterday)
-        self.assertEqual([r["stat_date"] for r in client.ingest_boss_history.call_args.args[1]["items"]], days)
+        client.ingest_daily_performance.assert_not_called()
+        client.ingest_boss_history.assert_not_called()
+        client.ingest_boss_monthly_missing.assert_called_once()
+        self.assertEqual([r["stat_date"] for r in client.ingest_boss_monthly_missing.call_args.args[0]["items"]], days)
         self.assertFalse(srv.schedule_background_yesterday_performance_sync(delay_seconds=0))
         srv.boss.collect_monthly_performance.assert_called_once()
+
+    def test_foreground_monthly_distinguishes_timeout_from_other_sync(self):
+        srv = self.server()
+        srv._self_check_in_progress = 1
+        client = srv.platform_client
+        client._user = dict(id=101, username="synthetic", role="recruiter")
+        client._access_token = "fake"
+        client._offline_mode = False
+        origin = OperationSession(client.operation_person_stamp(), 1)
+        srv.operation_counts.observe = Mock(return_value=origin)
+        srv.current_performance.start_snapshot = Mock(return_value=None)
+        srv.current_performance.awaiting_activation = Mock(return_value=False)
+        srv.boss.collect_daily_performance = Mock()
+        today = "2026-12-30"
+        fixed = patch("platform_client._china_today_iso", return_value=today)
+        fixed.start()
+        self.addCleanup(fixed.stop)
+        srv._published_jobs_date, srv._published_jobs_meta = today, {"ok":True}
+        srv._daily_check_key = Mock(return_value=(today, origin.person[0], "bound"))
+        client.boss_monthly_missing = Mock(return_value=[["2026-12-29"]])
+        clock = [100.]
+        def slow(*args, **kwargs):
+            clock[0] += 64.219
+            return {}
+        srv.boss.collect_monthly_performance = Mock(side_effect=slow)
+        with srv._performance_sync_lock:
+            seq = srv._performance_request_seq
+            self.assertEqual(srv._sync_self_check_history(threading.Event())["code"], "performance_busy")
+            self.assertEqual(srv._performance_request_seq, seq)
+        with patch("hosting_sidecar.server.time.monotonic", side_effect=lambda: clock[0]):
+            result = srv._sync_self_check_history(threading.Event())
+        self.assertEqual(result["code"], "monthly_timeout")
+        self.assertEqual(result["monthly_ms"], 64219)
+        srv.boss.collect_daily_performance.assert_not_called()
+        srv._self_check_in_progress = 0
+
+    def test_monthly_cache_persists_only_for_successful_scope(self):
+        srv = self.server()
+        client = srv.platform_client
+        client._user = dict(id=101, username="synthetic", role="recruiter")
+        client._access_token = "fake"
+        client._offline_mode = False
+        key = (_china_today_iso(), client.operation_person_stamp()[0], "scope-a")
+        client.boss_monthly_day = Mock(return_value=None)
+        srv._daily_check_key = Mock(return_value=key)
+        srv._update_self_check_step = Mock()
+        srv._sync_self_check_history = Mock(return_value={"uploaded": True, "history_complete": True, "history_days": 4})
+        srv._check_monthly({}, key, {}, True, threading.Event(), None)
+        self.assertEqual(srv._update_self_check_step.call_args.kwargs["monthly_outcome"], "complete")
+        other = self.server()
+        other._self_check_timings_path = srv._self_check_timings_path
+        self.assertTrue(other._daily_check_read(key)["monthly"]["uploaded"])
+        for alternate in [("1999-01-01", *key[1:]), (*key[:2], "scope-b"), (key[0], "another", key[2])]:
+            self.assertNotIn("monthly", other._daily_check_read(alternate))
+
+    def test_verified_summary_cannot_hide_skipped_jobs_on_next_check(self):
+        srv = self.server()
+        client = srv.platform_client
+        client._user = dict(id=101, username="synthetic", role="recruiter")
+        client._access_token = "fake"
+        client._offline_mode = False
+        key = ("2026-12-29", client.operation_person_stamp()[0], "workbench:sample")
+        client.boss_monthly_day = Mock(return_value=None)
+        srv._daily_check_key = Mock(return_value=key)
+        srv._update_self_check_step = Mock()
+        srv._sync_self_check_history = Mock(return_value={
+            "uploaded": True, "monthly_synced": True, "monthly_jobs_skipped": 5,
+            "history_complete": False, "history_days": 28, "monthly_ms": 106625})
+        with patch("hosting_sidecar.server.platform_mod._china_today_iso", return_value=key[0]):
+            srv._check_monthly({}, key, {}, True, threading.Event(), None)
+            saved = srv._daily_check_read(key)
+            report = {}
+            srv._check_monthly(report, key, saved, True, threading.Event(), None)
+            self.assertNotIn("monthly", saved)
+            self.assertEqual(srv._sync_self_check_history.call_count, 2)
+            ui = srv._update_self_check_step.call_args.kwargs
+            self.assertEqual(ui["monthly_outcome"], "partial")
+            self.assertIn("5 个岗位", ui["detail"])
+            self.assertNotIn("monthly", srv._daily_check_read(("2026-12-30", *key[1:])))
 
     def test_no_perf_navigation_during_quiet_reply_window(self):
         srv = self.server()
@@ -192,7 +305,12 @@ class HostingImprovements(unittest.TestCase):
                 called.clear()
         self.assertEqual(srv._safe_auto_report.call_count, 2)
         payload = srv._safe_auto_report.call_args.kwargs
-        self.assertEqual(payload["context_json"], {"code":"reply_input_failed", "repeat_window":"3in30"})
+        context = dict(payload["context_json"])
+        times = context.pop("trigger_times")
+        self.assertEqual(len(times), 3)
+        self.assertTrue(all(type(t) is int and abs(t-time.time()) < 30 for t in times))
+        self.assertEqual(times, sorted(times))
+        self.assertEqual(context, {"code":"reply_input_failed", "repeat_window":"3in30"})
         self.assertFalse(payload["include_recent_logs"])
         self.assertNotIn("示例姓名", str(payload))
 

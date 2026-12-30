@@ -66,6 +66,11 @@ describe('0.3.1-beta.18 reply conversation modal, mislabeling fix & HR UI contra
     const cssSrc = readFileSync(resolve(root, 'src/styles/app.css'), 'utf-8');
     const ipcSrc = readFileSync(resolve(root, 'src/lib/ipc.ts'), 'utf-8');
 
+    const dashboard = readFileSync(resolve(root, 'src/components/DashboardDetails.tsx'), 'utf-8');
+    assert.match(dashboard, /data\.sent_records\.map[\s\S]+buildSentReplyConversation\(r, account\)/);
+    assert.match(dashboard, /<ReplyConversationModal target=\{row\.conversation\}/);
+    assert.ok(replySrc.includes('setSelectedConversation(buildSentReplyConversation(rec, recordsAccount))'));
+
     // ReplyTab opens ReplyConversationModal from both sent replies and pending takeovers
     assert.ok(replySrc.includes('ReplyConversationModal'));
     assert.ok(replySrc.includes('openSentReplyConversation'));

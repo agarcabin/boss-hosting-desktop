@@ -31,6 +31,7 @@ import type {
   FollowupDateRange,
   FollowupStatusResult,
   ForceCurrentDialogReplyResult,
+  FrontendTiming,
   GreetingQuota,
   GreetingRecordItem,
   GreetingRecordsResult,
@@ -46,6 +47,7 @@ import type {
   JobSummary,
   JobSwitches,
   LogEntry,
+  LogPage,
   LogsCopyTextResult,
   LogsExportResult,
   MetricsByScope,
@@ -77,6 +79,8 @@ import type {
   SelfCheckResult,
   SystemHealthResult,
   TakeoverItem,
+  ReplyReceiptAction,
+  ReplyReceiptItem,
   UpdateApplyResult,
   UpdateCheckResult,
   UpdaterStatusResult,
@@ -204,6 +208,8 @@ function normalizeScopedMetrics(
     exchanged: num(obj.exchanged, fallback?.exchanged ?? 0),
     contact_exchanged: num(obj.contact_exchanged, fallback?.contact_exchanged ?? 0),
     pending_takeover: num(obj.pending_takeover, fallback?.pending_takeover ?? 0),
+    pending_takeover_unread: num(obj.pending_takeover_unread, num(obj.pending_takeover,
+      fallback?.pending_takeover_unread ?? fallback?.pending_takeover ?? 0)),
   };
 }
 
@@ -312,6 +318,8 @@ export function normalizeRunStatus(
             : (sessionScope?.review ?? fallback.stats.review_unread ?? fallback.stats.review ?? fallback.stats.takeover),
     exchanged: rawStats.exchanged ?? sessionScope?.exchanged ?? fallback.stats.exchanged ?? 0,
     contact_exchanged: rawStats.contact_exchanged ?? sessionScope?.contact_exchanged ?? fallback.stats.contact_exchanged ?? 0,
+    pending_takeover_unread: rawStats.pending_takeover_unread ?? rawStats.pending_takeover
+      ?? sessionScope?.pending_takeover_unread ?? fallback.stats.pending_takeover_unread,
     pending_takeover:
       typeof rawStats.pending_takeover === 'number'
         ? rawStats.pending_takeover
@@ -601,6 +609,8 @@ const previewState: {
     followup_after_greeting: true,
     followup_at_time_enabled: false,
     followup_at_time: '18:00',
+    followup_interval_enabled: false,
+    followup_interval_hours: 2,
   },
   followupStatus: {
     ok: true,
@@ -622,6 +632,8 @@ const previewState: {
       followup_after_greeting: true,
       followup_at_time_enabled: false,
       followup_at_time: '18:00',
+      followup_interval_enabled: false,
+      followup_interval_hours: 2,
     },
     stats: {
       pages_scanned: 0,
@@ -645,6 +657,8 @@ const previewState: {
       followup_after_greeting: true,
       followup_at_time_enabled: false,
       followup_at_time: '18:00',
+      followup_interval_enabled: false,
+      followup_interval_hours: 2,
       last_scheduled_date: '',
       last_scheduled_triggered_at: '',
       pending_scheduled: false,
@@ -861,21 +875,21 @@ async function rpcCall<T>(method: string, params: Record<string, unknown> = {}):
   return previewRpc<T>(method, params);
 }
 
-const previewReminders = { enabled: true, schedule_enabled: false, anomaly_enabled: true };
+const previewReminders = { enabled: true, schedule_enabled: false, anomaly_enabled: true, job_switch_enabled: false };
 
 function previewRpc<T>(method: string, params: Record<string, unknown>): T {
   switch (method) {
     case 'platform.xiaoba': {
-      const key = params.kind === 'schedule' ? 'schedule_enabled' : params.kind === 'anomaly' ? 'anomaly_enabled' : 'enabled';
+      const key = params.kind === 'schedule' ? 'schedule_enabled' : params.kind === 'anomaly' ? 'anomaly_enabled' : params.kind === 'job_switch' ? 'job_switch_enabled' : 'enabled';
       if (typeof params.enabled === 'boolean') previewReminders[key] = params.enabled;
       return { ...previewReminders, bound: true, online: true, reachable: true } as T;
     }
     case 'system.health':
       return {
         ok: true,
-        app_version: '1.6.80',
+        app_version: '1.6.112',
         release_channel: 'stable',
-        sidecar_version: '1.6.80',
+        sidecar_version: '1.6.112',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -885,6 +899,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         summary: '预览模式（只读演示）',
       } satisfies SystemHealthResult as T;
 
+    case 'system.restart_wait_action':
+      return { ok: false, reason: 'expired' } as T;
     case 'system.self_check_status':
       return structuredClone(previewState.selfCheckProgress) as T;
 
@@ -1214,7 +1230,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           duration_ms: 420,
         },
         {
-          id: 'monthly_data', key: 'monthly_data', title: '当月数据', label: '当月数据',
+          id: 'monthly_data', key: 'monthly_data', title: '月报数据', label: '月报数据',
           status: 'passed', detail: '今日已完成同步，无需重复读取', will_navigate: false, duration_ms: 1,
         },
       ];
@@ -1230,6 +1246,10 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       emitPreviewEvent('onSelfCheckProgress', structuredClone(previewState.selfCheckProgress));
       return {
         ok: hasSec,
+        ...(params.include_startup_data === true && {
+          selector_catalog: structuredClone(previewState.selectorCatalog),
+          daily_mappings: previewRpc<PlatformDailyMappingsResult>('platform.daily_mappings', {}),
+        }),
         checked_at: checkedAt,
         monitors,
         monitor_count: monitors.length,
@@ -1682,11 +1702,30 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       } satisfies ForceCurrentDialogReplyResult as T;
     }
 
+    case 'reply.receipts.list':
+      return { ok: true, items: [] } as T;
+    case 'reply.receipt.resolve':
+    case 'reply.handoff.resolve':
+      return { ok: false, resolved: false, message: '请在桌面端核对。' } as T;
+
     case 'reply.takeovers.list':
       return structuredClone(previewState.takeovers) as T;
 
+    case 'logs.page': {
+      const query = String(params.query ?? '').trim().toLowerCase();
+      const rows = previewState.logs.slice().reverse().filter((entry) =>
+        [entry.timestamp, entry.stage, entry.level, entry.message].some((value) =>
+          value.toLowerCase().includes(query)),
+      );
+      const start = params.before ? rows.findIndex((entry) => entry.id === params.before) + 1 : 0;
+      const limit = Math.min(100, Math.max(1, Number(params.limit) || 80));
+      return {
+        ok: true, items: rows.slice(start, start + limit), total: previewState.logs.length,
+        matched: rows.length, has_more: start + limit < rows.length,
+      } as T;
+    }
     case 'logs.recent':
-      return structuredClone(previewState.logs) as T;
+      return structuredClone(previewState.logs.slice(-Number(params.limit || 80))) as T;
 
     case 'logs.copy_text': {
       const lines = previewState.logs.map((e) => `[${e.timestamp}] [${e.stage}] ${e.message}`);
@@ -1697,6 +1736,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         sanitized: true,
       } satisfies LogsCopyTextResult as T;
     }
+
+    case 'logs.feedback':
+      throw new Error('预览模式无法发送反馈，请在桌面端操作。');
 
     case 'logs.export':
       return {
@@ -2025,6 +2067,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     }
 
     case 'platform.selector_catalog':
+      if (params.knowledge_only) return { items: previewState.selectorCatalog.items.flatMap(
+        c => c.jobs.map(j => [j.job_id, j.rag_sync.active_slices, Boolean(j.rag_sync.rag_pending)])
+      ) } as T;
       return structuredClone(previewState.selectorCatalog) as T;
 
     case 'platform.confirm_mapping': {
@@ -2124,7 +2169,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '1.6.80',
+        current_version: '1.6.112',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -2148,18 +2193,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '1.6.80',
+        current_version: '1.6.112',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '1.6.80',
+        latest_version: '1.6.112',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v1.6.80（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v1.6.112（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -2167,12 +2212,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '1.6.80',
+        current_version: '1.6.112',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '1.6.80',
+        latest_version: '1.6.112',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -2182,7 +2227,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '1.6.80',
+        version: '1.6.112',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -2200,7 +2245,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '1.6.80',
+        app_version: '1.6.112',
         release_channel: 'stable',
         pending_count: 0,
         online_ready: true,
@@ -2454,6 +2499,14 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       if (raw.followup_at_time_enabled !== undefined) {
         next.followup_at_time_enabled = Boolean(raw.followup_at_time_enabled);
       }
+      if (raw.followup_interval_enabled !== undefined) {
+        next.followup_interval_enabled = raw.followup_interval_enabled === true;
+      }
+      if (raw.followup_interval_hours !== undefined) {
+        const hours = Number(raw.followup_interval_hours);
+        if (!Number.isInteger(hours) || hours < 1 || hours > 168) throw new Error('invalid_followup_interval_hours');
+        next.followup_interval_hours = hours;
+      }
       if (raw.followup_at_time !== undefined) {
         const tm = String(raw.followup_at_time).trim();
         if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(tm)) {
@@ -2471,6 +2524,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           followup_after_greeting: next.followup_after_greeting,
           followup_at_time_enabled: next.followup_at_time_enabled,
           followup_at_time: next.followup_at_time,
+          followup_interval_enabled: next.followup_interval_enabled,
+          followup_interval_hours: next.followup_interval_hours,
         },
       };
       return {
@@ -2539,12 +2594,27 @@ export const ipc = {
   systemHealth: () => rpcCall<SystemHealthResult>('system.health'),
   findBoss: () => rpcCall<{ found: boolean }>('system.find_boss'),
   systemWakeBoss: () => rpcCall<{ ok: boolean; message?: string }>('system.wake_boss'),
-  xiaobaStatus: (userId: number, enabled?: boolean, kind: "exchange" | "schedule" | "anomaly" = "exchange") =>
-    rpcCall<{ enabled: boolean; bound: boolean; online: boolean; reachable: boolean; last_failed?: boolean; schedule_enabled?: boolean; anomaly_enabled?: boolean }>(
-      'platform.xiaoba', { user_id: userId, enabled, kind },
+  xiaobaStatus: (userId: number, enabled?: boolean, kind: "exchange" | "schedule" | "anomaly" | "job_switch" = "exchange", checkId?: string) =>
+    rpcCall<{ enabled: boolean; bound: boolean; online: boolean; reachable: boolean; last_failed?: boolean; schedule_enabled?: boolean; anomaly_enabled?: boolean; job_switch_enabled?: boolean }>(
+      'platform.xiaoba', { user_id: userId, enabled, kind, ...(checkId ? {check_id: checkId} : {}) },
     ),
+  openRestartWindow: (waitId: string) =>
+    invoke<void>('open_restart_window', { waitId }),
+  closeRestartWindow: (waitId: string) =>
+    invoke<void>('close_restart_window', { waitId }),
+  setRestartWaitVisible: async (waitId: string, visible: boolean) => {
+    if (isTauriRuntime()) await invoke<void>('set_restart_wait_visible', { waitId, visible });
+  },
+  restartWaitAction: (wait_id: string, action: 'open' | 'cancel') =>
+    rpcCall<{ ok: boolean; reason?: string }>('system.restart_wait_action', { wait_id, action }),
+  reportCheckPanel: (check_id: string, times: Record<string, number>) =>
+    isTauriRuntime() ? rpcCall('system.self_check_panel', { check_id, ...times }) : Promise.resolve(),
   systemSelfCheckStatus: () => rpcCall<SelfCheckProgressEvent>('system.self_check_status'),
   systemSelfCheck: (options?: {
+    check_id?: string;
+    recovery_id?: string;
+    include_startup_data?: boolean;
+    frontend_timing?: FrontendTiming;
     startup?: boolean;
     include_screenshot?: boolean;
     fetch_jobs?: boolean;
@@ -2554,7 +2624,11 @@ export const ipc = {
     auto_download_update?: boolean;
   }) =>
     rpcCall<SelfCheckResult>('system.self_check', {
+      ...(options?.check_id ? { check_id: options.check_id } : {}),
       ...(options?.startup ? { startup: true } : {}),
+      ...(options?.include_startup_data ? { include_startup_data: true } : {}),
+      ...(options?.frontend_timing ? { frontend_timing: options.frontend_timing } : {}),
+      ...(options?.recovery_id ? { recovery_id: options.recovery_id } : {}),
       ...(options?.include_screenshot !== undefined
         ? { include_screenshot: options.include_screenshot }
         : {}),
@@ -2813,6 +2887,13 @@ export const ipc = {
     rpcCall<ForceCurrentDialogReplyResult>('reply.force_current_dialog', {
       preview_only: options?.preview_only ?? false,
     }),
+  replyReceiptsList: (records_account: string) =>
+    rpcCall<{ ok: boolean; items: ReplyReceiptItem[] }>('reply.receipts.list', { records_account }),
+  replyReceiptResolve: (records_account: string, token: string, action: ReplyReceiptAction) =>
+    rpcCall<{ ok: boolean; resolved: boolean; status: 'sent' | 'not_sent' | 'partial' | 'pending' | 'unavailable'; message: string }>(
+      'reply.receipt.resolve', { records_account, token, action }),
+  replyHandoffResolve: (records_account: string, token: string) =>
+    rpcCall<{ ok: boolean; resolved: boolean; reason?: string }>('reply.handoff.resolve', { records_account, token }),
   replyTakeoversList: (recordsAccount?: string) =>
     rpcCall<TakeoverItem[]>('reply.takeovers.list', recordsAccount === undefined ? {} : { records_account: recordsAccount }),
   replyRecordsList: (options?: { dashboard_metric?: 'replied' | 'exchanged' | 'pending_takeover'; records_account?: string; limit?: number; offset?: number; scope?: 'recent' | 'today' | 'all' }) =>
@@ -2829,6 +2910,8 @@ export const ipc = {
     }),
 
   // --- Logs, diagnostics, auto-updater & error reports ---
+  logsPage: (query = '', before?: string, limit = 80) =>
+    rpcCall<LogPage>('logs.page', { query, ...(before ? { before } : {}), limit }),
   logsRecent: (limit = 80) => rpcCall<LogEntry[]>('logs.recent', { limit }),
   logsCopyText: (limit = 500) => rpcCall<LogsCopyTextResult>('logs.copy_text', { limit }),
   logsExport: (options?: { limit?: number; output_path?: string; prefer_desktop?: boolean }) =>
@@ -2837,6 +2920,10 @@ export const ipc = {
       ...(options?.output_path ? { output_path: options.output_path } : {}),
       ...(options?.prefer_desktop !== undefined ? { prefer_desktop: options.prefer_desktop } : {}),
     }),
+  logsFeedback: (feedback: { account: string; message: string; request_id: string }) =>
+    rpcCall<{ ok: boolean; delivered: boolean; queued: boolean; line_count: number; filename: string }>(
+      'logs.feedback', feedback,
+    ),
   diagnosticsExport: () => rpcCall<DiagnosticsExportResult>('diagnostics.export'),
   showUpdateWindow: () => {
     if (!isTauriRuntime()) return Promise.resolve();
@@ -2890,7 +2977,7 @@ export const ipc = {
   platformLogin: (payload: PlatformLoginPayload) =>
     rpcCall<PlatformStatusResult>(
       'platform.login',
-      payload as unknown as Record<string, unknown>,
+      { ...payload, defer_queue_flush: true },
     ),
   platformSaveLoginPrefs: (prefs: {
     username?: string;
@@ -2941,6 +3028,8 @@ export const ipc = {
     rpcCall<PlatformRuntimeAiResult>('platform.runtime_ai', {
       refresh: options?.refresh ?? true,
     }),
+  platformKnowledgeStatus: () =>
+    rpcCall<{ items: [number, number, boolean][] }>('platform.selector_catalog', { knowledge_only: true }),
   platformSelectorCatalog: (options?: { active_only?: boolean }) =>
     rpcCall<SelectorCatalogResult>('platform.selector_catalog', {
       active_only: options?.active_only ?? true,
@@ -3239,9 +3328,9 @@ export const ipc = {
     };
   },
 
-  wakeBossClient: async (): Promise<string> => {
+  wakeBossClient: async (startup = false): Promise<string> => {
     if (isTauriRuntime()) {
-      return invoke<string>('wake_boss_client');
+      return invoke<string>('wake_boss_client', { startup });
     }
     return 'preview://boss-zhipin.exe';
   },
@@ -3275,7 +3364,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '1.6.80',
+      app_version: '1.6.112',
       release_channel: 'stable',
       sidecar_connected: true,
       legacy_conflicts: [],
@@ -3467,6 +3556,10 @@ export const ipc = {
     }
     if (handlers.onLog) {
       unlisteners.push(await listen<LogEntry>('event:log', (e) => handlers.onLog?.(e.payload)));
+      unlisteners.push(await listen<string>('event:second_launch', ({ payload }) => {
+        // Persist the native action with the other events so it can be searched and exported.
+        void rpcCall('logs.second_launch', { action: payload }).catch(() => {});
+      }));
     }
     if (handlers.onHealthAlert) {
       unlisteners.push(

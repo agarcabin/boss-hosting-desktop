@@ -78,7 +78,7 @@ class PublishedTitleTests(unittest.TestCase):
         rows = be.merge_boss_published_jobs([dict(a,boss_job_id="a"), dict(a,boss_job_id="b")], [])
         self.assertEqual(len(rows), 2)
 
-    def test_real_clipped_title_stays_unconfirmed_without_second_slow_scan(self):
+    def test_real_clipped_title_is_valid_without_second_slow_scan(self):
         adapter = adapter_for(["示例岗位…"])
         def slow(*args, **kwargs):
             adapter._sleep(43)
@@ -87,4 +87,4 @@ class PublishedTitleTests(unittest.TestCase):
         adapter._read_job_list_paged = Mock(side_effect=slow)
         result = adapter.fetch_published_jobs(confirm_management=True)
         self.assertEqual(adapter._read_job_list_paged.call_count, 1)
-        self.assertIsNone(paging._confirmed_job_set(result))
+        self.assertEqual(paging._confirmed_job_set(result)[0][1], "示例岗位…")

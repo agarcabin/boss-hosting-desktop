@@ -193,8 +193,11 @@ describe('0.3.1-beta.16 multi-slot schedule, clear manual reminders, and UI guar
       assert.match(options, /智能后台[\s\S]*启动后台托管/);
       assert.equal(switches.length, 4);
       assert.match(switches[0], /\schecked/);
-      assert.doesNotMatch(switches[1], /\schecked/);
+      assert.match(switches[1], /\schecked/);
       assert.match(switches[2], /\schecked/);
+      const changeJob = draftHtml.match(/<input[^>]*>\s*切换岗位时提醒/)?.[0];
+      assert.ok(changeJob);
+      assert.doesNotMatch(changeJob, /\schecked/);
       assert.doesNotMatch(switches[3], /\schecked/);
       assert.doesNotMatch(draftHtml, /默认在前台启动|自动隐藏 BOSS 窗口和任务栏图标。点击|启动自检时，如果|运行满 5 分钟|schedule-notice-hint/);
       const stopButton = draftHtml.match(/<button[^>]*class="btn btn-danger"[^>]*>[\s\S]*?终止<\/button>/)?.[0];
@@ -202,13 +205,13 @@ describe('0.3.1-beta.16 multi-slot schedule, clear manual reminders, and UI guar
       assert.doesNotMatch(stopButton, /\sdisabled/);
       assert.match(draftHtml, /尚未启动，点击「开始托管」后生效/);
       assert.doesNotMatch(draftHtml, /schedule-slot-(greet|reply)-|等待下个时段|当前定时运行中/);
-      const footer = draftHtml.slice(draftHtml.indexOf('step2-start-footer'), draftHtml.indexOf('step2-start-btn'));
-      const other = draftHtml.slice(draftHtml.indexOf('hosting-schedule-panel'), draftHtml.indexOf('step2-start-footer'));
+      const footer = draftHtml.slice(draftHtml.indexOf('step2-start-footer'), draftHtml.indexOf('hosting-schedule-panel'));
+      const other = draftHtml.slice(draftHtml.indexOf('hosting-schedule-panel'), draftHtml.indexOf('step2-start-btn'));
       assert.match(other, /托管选项.*托管时禁止息屏.*小八提醒.*定时招呼进度与结束提醒.*收到联系方式时提醒我.*运行异常时立即提醒我/s);
       assert.doesNotMatch(footer, /收到联系方式时提醒我|托管时禁止息屏/);
       assert.doesNotMatch(footer, /xiaoba-hint|重新检查/);
       // Independent sections must remain available even when the job editor is collapsed.
-      assert.match(draftHtml, /托管配置.*岗位映射.*定时招呼.*跟进回复.*托管选项.*step2-start-footer/s);
+      assert.match(draftHtml, /托管配置.*岗位映射.*step2-start-footer.*定时招呼.*跟进回复.*托管选项/s);
       assert.match(draftHtml, /hosting-options"[^>]*data-open="false"/);
       assert.match(draftHtml, /followup-reply-card"[^>]*data-open="false"/);
       assert.match(draftHtml, /schedule-timeline/);

@@ -1,4 +1,22 @@
-import type { SelfCheckProgressItem } from '../types/ipc';
+import type { SelfCheckProgressEvent, SelfCheckProgressItem } from '../types/ipc';
+
+// Progress snapshots and push notifications share one per-request sequence.
+// A result (including an error) closes that request even if a poll is still in flight.
+export function acceptsCheckProgress(activeId: string | null, previous: SelfCheckProgressEvent | null,
+                                     next: SelfCheckProgressEvent): boolean {
+  if ((next.check_id || null) !== activeId) return false;
+  if (!activeId) return true; // untagged, lightweight display checks
+  return previous?.running === true && previous.check_id === activeId &&
+    (next.sequence ?? 0) > (previous.sequence ?? 0);
+}
+
+export function interruptedCheck(previous: SelfCheckProgressEvent): SelfCheckProgressEvent {
+  return {
+    ...previous, running: false, ok: false, restart_wait: null, active_step_id: null,
+    items: previous.items.map(item => item.status === 'running'
+      ? { ...item, status: 'failed', detail: '自检中断，请重新检查' } : item),
+  };
+}
 
 export const SELF_CHECK_BOOTSTRAP_STEP_ID = 'bootstrap_self_check';
 export const SELF_CHECK_BOOTSTRAP_STEP_MS = 1000;
@@ -144,7 +162,7 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
       will_navigate: true,
     },
     {
-      id: 'monthly_data', key: 'monthly_data', title: '当月数据', label: '当月数据',
+      id: 'monthly_data', key: 'monthly_data', title: '月报数据', label: '月报数据',
       status: 'pending', detail: '等待检查', will_navigate: true,
     },
   ];
@@ -169,11 +187,16 @@ export interface SelfCheckVisualQueueState {
   allPassedAt: number | null;
 }
 
+export function checkItemComplete(item: SelfCheckProgressItem): boolean {
+  return item.status === 'passed' && !item.scope_unverified &&
+    (!item.monthly_outcome || item.monthly_outcome === 'cached' || item.monthly_outcome === 'complete');
+}
+
 export function createSettledVisualQueue(
   items: SelfCheckProgressItem[],
 ): SelfCheckVisualQueueState {
   const failedIndex = items.findIndex((it) => it.status === 'failed');
-  const allPassed = items.length > 0 && items.every((it) => it.status === 'passed');
+  const allPassed = items.length > 0 && items.every(checkItemComplete);
   return {
     animating: false,
     settled: true,

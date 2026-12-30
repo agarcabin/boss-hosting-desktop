@@ -58,8 +58,10 @@ describe('0.0.1-beta.5 dual force-start controls, auto-reply closed loop & timeo
       'ReplyTab must expose exact button label "强制从当前对话框开始回复"',
     );
     const settingsSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsTab.tsx'), 'utf-8');
-    assert.ok(settingsSrc.includes('实时阶段日志'));
-    assert.ok(settingsSrc.includes('[{entry.stage}]'));
+    assert.ok(settingsSrc.includes('<RunningLogs'));
+    const logsSrc = readFileSync(resolve(process.cwd(), 'src/components/RunningLogs.tsx'), 'utf-8');
+    assert.ok(logsSrc.includes('实时阶段日志'));
+    assert.ok(logsSrc.includes('[{entry.stage}]'));
 
     const ipcSrc = readFileSync(resolve(process.cwd(), 'src/lib/ipc.ts'), 'utf-8');
     assert.ok(ipcSrc.includes("'run.force_start_from_current_resume'"));

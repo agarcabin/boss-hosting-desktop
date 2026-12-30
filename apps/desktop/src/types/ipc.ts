@@ -91,6 +91,8 @@ export interface SelfCheckProgressItem {
   detail: string;
   will_navigate?: boolean;
   duration_ms?: number | null;
+  scope_unverified?: boolean;
+  monthly_outcome?: 'complete' | 'partial' | 'cached' | 'incomplete' | 'skipped';
 }
 
 export interface BossWindowRect {
@@ -127,7 +129,29 @@ export interface BossJobsFetchStateEvent {
   timing_baseline?: BossJobsFetchTimingBaseline;
 }
 
+export interface BossRestartWaitState {
+  timed_out?: boolean;
+  wait_id: string;
+  elapsed_ms: number;
+  can_open: boolean;
+  requested: boolean;
+}
+
+export interface CloudMappingReference {
+  saved_at: string;
+  items: { boss_published_title: string; company_name: string; job_title: string }[];
+}
+
 export interface SelfCheckProgressEvent {
+  complete?: boolean;
+  check_id?: string;
+  sequence?: number;
+  cloud_recovery?: {
+    id: string;
+    selector_catalog: SelectorCatalogResult;
+    daily_mappings?: PlatformDailyMappingsResult;
+  };
+  restart_wait?: BossRestartWaitState | null;
   ok: boolean | null;
   running: boolean;
   checked_at: string;
@@ -141,6 +165,7 @@ export interface SelfCheckProgressEvent {
 }
 
 export interface SelfCheckItem {
+  recovery_id?: string;
   id?: string;
   key: string;
   title?: string;
@@ -222,6 +247,10 @@ export interface CachedPublishedJobsResult {
 
 export interface JobConfigItem {
   boss_job_key: string;
+  boss_account_id?: string | number | null;
+  boss_original_title?: string;
+  boss_display_title?: string;
+  boss_title_aliases?: string[];
   boss_job_id?: string | null;
   boss_published_title: string;
   boss_account_label?: string;
@@ -238,6 +267,7 @@ export interface JobConfigItem {
   job_title?: string;
   wordbook_id?: number | null;
   auto_reply: boolean;
+  auto_followup?: boolean;
   reply_enabled?: boolean;
   auto_greet: boolean;
   greet_target: number;
@@ -248,6 +278,7 @@ export interface JobConfigItem {
 
 export interface JobConfigsSnapshot {
   ok: boolean;
+  mapping_check?: { ok: boolean; checked: number; failed: number; issues: { boss_job_key: string; reason: string }[] };
   items: JobConfigItem[];
   total_greet_target: number;
   auto_greet_job_count: number;
@@ -256,10 +287,15 @@ export interface JobConfigsSnapshot {
   followup_after_greeting?: boolean;
   followup_at_time_enabled?: boolean;
   followup_at_time?: string;
+  followup_interval_enabled?: boolean;
+  followup_interval_hours?: number;
   followup_config?: FollowupConfig;
 }
 
 export interface BossPublishedJobsResult {
+  scope_unverified?: boolean;
+  partial?: boolean;
+  paging?: { complete?: boolean; expected_rows?: number; reason?: string };
   boss_account_id?: string | number | null;
   observed_account_label?: string;
   ok: boolean;
@@ -309,7 +345,22 @@ export interface VirtualDisplayInstallResult {
   switch_verification?: DisplaySwitchVerifyResult;
 }
 
+export interface FrontendTiming {
+  dispatch_at_ms: number;
+  prefs_ms?: number;
+  login_rpc_ms?: number;
+  boss_wait_ms?: number;
+  mount_ms?: number;
+  login_to_dispatch_ms?: number;
+}
+
 export interface SelfCheckResult {
+  complete?: boolean;
+  cloud_retry_id?: string;
+  cloud_reference?: CloudMappingReference;
+  selector_catalog?: SelectorCatalogResult;
+  daily_mappings?: PlatformDailyMappingsResult;
+  cancelled?: boolean;
   ok: boolean;
   checked_at: string;
   items: SelfCheckItem[];
@@ -436,6 +487,7 @@ export interface ScopedRunMetrics {
   exchanged?: number;
   contact_exchanged?: number;
   pending_takeover: number;
+  pending_takeover_unread?: number;
 }
 
 export type MetricsByScope = Record<DashboardScope, ScopedRunMetrics>;
@@ -457,6 +509,7 @@ export interface TodayStats {
   exchanged?: number;
   contact_exchanged?: number;
   pending_takeover?: number;
+  pending_takeover_unread?: number;
 }
 
 export interface ResumeHighlightItem {
@@ -530,6 +583,8 @@ export interface ResumeImageResult {
 export type FollowupDateRange = 'today' | 'recent_3d' | 'all';
 
 export interface FollowupConfig {
+  followup_interval_enabled: boolean;
+  followup_interval_hours: number;
   date_range: FollowupDateRange;
   reply_peer_read_unreplied: boolean;
   reply_we_unreplied: boolean;
@@ -563,6 +618,9 @@ export interface FollowupStats {
 }
 
 export interface FollowupSchedulerState {
+  followup_interval_enabled?: boolean;
+  followup_interval_hours?: number;
+  pending_interval?: boolean;
   followup_before_greeting?: boolean;
   followup_after_greeting: boolean;
   followup_at_time_enabled: boolean;
@@ -827,7 +885,7 @@ export type RecentHrRecordsByScope = Record<DashboardScope, HrSummaryRecordItem[
 
 export interface RunStatusResult {
   display_revision?: number;
-  health?: { average: number | null; rate: number | null; pending: number; errors: number; stage: string; seconds: number };
+  health?: { average: number | null; greeting_average?: number | null; rate: number | null; pending: number; errors: number; stage: string; seconds: number };
   records_account?: string;
   active_seconds?: number;
   ok?: boolean;
@@ -878,7 +936,34 @@ export interface ReplyQueueEvent {
   last_activity?: string;
 }
 
+export type ReplyReceiptAction = 'verify' | 'sent' | 'not_sent';
+
+export interface ReplyReceiptItem {
+  token: string;
+  candidate_name: string;
+  job_title: string;
+  created_at: string;
+  segments: number;
+  confirmed: number;
+  state: 'pending' | 'partial';
+  detail: string;
+  attempts: number;
+  last_check_at?: string | null;
+  can_verify: boolean;
+  preview?: string;
+  submitted?: number;
+  unavailable?: boolean;
+}
+
 export interface TakeoverItem {
+  token?: string;
+  issue_kind?: string;
+  muted?: boolean;
+  first_seen?: string;
+  last_seen?: string;
+  hits?: number;
+  conversation_key?: string | null;
+  receipt_token?: string | null;
   resume_record?: GreetingRecordItem | null;
   id: string;
   conversation_id?: string | null;
@@ -898,6 +983,14 @@ export interface LogEntry {
   level: 'info' | 'warn' | 'error';
   stage: string;
   message: string;
+}
+
+export interface LogPage {
+  ok: boolean;
+  items: LogEntry[];
+  total: number;
+  matched: number;
+  has_more: boolean;
 }
 
 export interface ActiveAlert {
@@ -954,6 +1047,7 @@ export interface RecallBossResult {
 }
 
 export interface AnomalyStatusResult {
+  review_code?: string;
   running: boolean;
   interval_seconds: number;
   last_checked_at: string | null;
@@ -1063,6 +1157,10 @@ export interface PlatformLoginPrefs {
 }
 
 export interface DailyMappingResult {
+  boss_account_id?: string | number | null;
+  boss_job_id?: string | null;
+  boss_job_key?: string;
+  auto_followup?: boolean;
   company_name?: string;
   mapped_company_name?: string;
   cloud_job_name?: string;
@@ -1172,6 +1270,7 @@ export interface SelectorWordbookInfo {
 }
 
 export interface SelectorRagSyncInfo {
+  rag_pending?: boolean;
   active_slices: number;
   last_synced_at: string | null;
   rag_ready: boolean;
@@ -1271,6 +1370,8 @@ export interface WordbooksSyncResult {
 export interface UpdateProgress {
   route?: 'platform' | 'github' | 'mirror';
   use_alternate?: boolean;
+  selecting_route?: boolean;
+  switch_count?: number;
   stage: 'idle' | 'downloading' | 'verifying' | 'ready_to_restart' | 'error' | string;
   version?: string;
   percent: number;

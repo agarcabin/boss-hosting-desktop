@@ -58,6 +58,12 @@ def _make_server(tmp_dir: Path) -> SidecarServer:
         reply_db_path=reply_db_path,
         reply_prefs_root=tmp_dir / "reply_prefs",
         provider=provider,
+        # Never load or persist the user's login, mappings or pending uploads.
+        platform_client=platform_mod.PlatformClient(
+            base_url="https://example.test/platform",
+            secrets_store=secrets_dpapi.SecretsStore(tmp_dir / "platform_session.dpapi", in_memory=True),
+            in_memory=True,
+        ),
         auto_start_monitor=False,
     )
     # No background report thread or HTTP request may outlive a fixture.
@@ -65,7 +71,6 @@ def _make_server(tmp_dir: Path) -> SidecarServer:
     server.platform_client._offline_mode = False
     server.platform_client._access_token = "tok-test"
     server.platform_client._user = {"id": 42, "username": "hr_demo", "role": "recruiter"}
-    server.platform_client._base_url = "https://example.test/platform"
     server.platform_client.hosting_request = MagicMock(return_value={"queued": True})
     # Drain simulated events synchronously so all SQLite handles close before cleanup.
     server._hosting_notices.busy = True
@@ -209,6 +214,39 @@ class TestIndependentJobReadiness(unittest.TestCase):
             {"items": [dict(company_id=20, company_name="example", jobs=self.jobs)]}, {"items": []}])
         self.client.get_selector_catalog(include_paused=True)
 
+    def test_config_save_is_isolated_from_desktop_session(self):
+        self.assertTrue(self.client._store.in_memory)
+        self.assertEqual(self.client._store.path.parent, self.root)
+        self.assertIsNone(self.client._retry_queue_path)
+        self.server._save_job_configs_internal(self.rows)
+        self.assertEqual(self.client._store.get("platform_base_url"), "https://example.test/platform")
+        self.assertFalse((self.root / "platform_session.dpapi").exists())
+        self.assertFalse((self.root / "platform_session.dpapi.lock").exists())
+
+    def test_missing_pair_never_rebinds_to_another_company_and_can_recover(self):
+        self.client.save_local_job_configs([self.rows[3]], active_title="local4")
+        self.assertTrue(self.client.active_mapping["auto_reply"])
+        original = self.jobs.pop(3)
+        self.catalog()
+        def check_disabled():
+            saved = self.client.daily_mappings_list()[0]
+            self.assertEqual((saved["company_id"], saved["job_id"]), (20, 4))
+            self.assertFalse(saved["auto_reply"] or saved["auto_greet"])
+            self.assertFalse(self.client.active_mapping["reply_enabled"])
+        check_disabled()
+        self.client._request_json = MagicMock(side_effect=[
+            {"items": [dict(company_id=21, jobs=[original])]}, {"items": []}])
+        self.client.get_selector_catalog(include_paused=True)
+        check_disabled()
+        self.jobs.append(original)
+        self.catalog()
+        restored = self.client.active_mapping
+        self.assertTrue(restored["auto_reply"] and restored["auto_greet"])
+        self.client._request_json = MagicMock(return_value={})
+        with self.assertRaises(platform_mod.PlatformClientError):
+            self.client.get_selector_catalog(include_paused=True)
+        self.assertTrue(self.client.active_mapping["auto_reply"])
+
     def test_scheduled_actions_match_storage_and_snapshot(self):
         snap = self.server._save_job_configs_internal(self.rows)
         self.assertEqual((snap["auto_greet_job_count"], snap["auto_reply_job_count"], snap["total_greet_target"]),
@@ -241,6 +279,23 @@ class TestIndependentJobReadiness(unittest.TestCase):
         out = s._rpc_run_start({"job_configs": [self.rows[3]]})
         self.assertEqual(out["detail"], "reply_only_hosting_started")
         s.auto_reply_controller.start_standalone.assert_called_once()
+
+    def test_invalid_pair_is_not_pushed_when_saving_another_job(self):
+        stale = dict(self.rows[3], company_id=99)
+        self.server._save_job_configs_internal([stale, self.rows[1]])
+        synced = self.client.sync_daily_mappings_batch.call_args.args[0]
+        self.assertEqual([item["job_id"] for item in synced], [2])
+        saved = self.client.daily_mappings_list()[0]
+        self.assertEqual((saved["company_id"], saved["cloud_job_id"]), (99, 4))
+        self.assertFalse(saved["auto_reply"] or saved["auto_greet"])
+
+    def test_valid_job_target_mismatch_still_blocks_start(self):
+        s = self.server
+        s._startup_wordbook = MagicMock(return_value={"job_id": 4, "cache_path": str(self.root/"demo.md")})
+        with patch.object(s.greeting_quotas, "set_target", return_value=None):
+            with self.assertRaises(protocol.ProtocolError) as err:
+                s._rpc_run_start({"job_configs": [self.rows[3]], "dry_run": True})
+        self.assertEqual(err.exception.message, "greeting_target_changed")
 
     def test_missing_primary_and_secondary_books_leave_valid_job(self):
         s = self.server
@@ -511,7 +566,15 @@ class TestHostingScheduleEngine(unittest.TestCase):
                 self.assertTrue(server.auto_reply_controller._resolve_job_mapping("测试乙")["mapped"])
                 server.platform_client.sync_daily_mappings_batch = MagicMock()
                 server._sync_mapped_job_metrics_batch(server._published_jobs, account_label="hr_demo")
-                self.assertEqual(server.platform_client.sync_daily_mappings_batch.call_args.args[0][0]["job_id"], 2)
+                # Incomplete counters must not overwrite live metrics with zeros.
+                server.platform_client.sync_daily_mappings_batch.assert_not_called()
+                complete = [dict(job, viewed_me_count=7, chatted_count=3, interested_count=1)
+                            for job in server._published_jobs]
+                server._sync_mapped_job_metrics_batch(complete, account_label="hr_demo")
+                server.platform_client.sync_daily_mappings_batch.assert_called_once()
+                batch = server.platform_client.sync_daily_mappings_batch.call_args.args[0]
+                self.assertEqual([row["job_id"] for row in batch], [2])
+                self.assertEqual(batch[0]["viewed_me_count"], 7)
             finally:
                 server.shutdown(timeout_seconds=3)
 

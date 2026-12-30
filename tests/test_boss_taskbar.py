@@ -62,6 +62,18 @@ class TaskbarTests(unittest.TestCase):
         self.assertEqual(api.GetWindowLongW.return_value, 0x120)
         api.RemovePropW.assert_called_once_with(10, tabs._marker)
 
+    def test_restore_interrupted_secondary_button_without_alpha_layer(self):
+        tabs = WindowsTabs.__new__(WindowsTabs)
+        tabs.user = Mock()
+        tabs.reveal, tabs.change = Mock(), Mock()
+        tabs.user.GetPropW.side_effect = lambda hwnd, key: int(key == tabs._button_marker)
+        tabs.recover_interrupted((10, 12))
+        tabs.reveal.assert_not_called()
+        tabs.change.assert_called_once_with(10, visible=True)
+        tabs.user.GetPropW.side_effect = lambda *a: 0
+        tabs.recover_interrupted((11, 13))
+        tabs.change.assert_called_once()
+
     def test_recover_orphan_only_removes_our_bits(self):
         tabs = WindowsTabs.__new__(WindowsTabs)
         tabs.matches = Mock(return_value=True)

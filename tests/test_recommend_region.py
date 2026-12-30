@@ -181,6 +181,22 @@ class RegionTests(TestCase):
             self.loop._guard_region(configure=True)
         self.loop._platform_client.sync_boss_region.assert_not_called()
 
+    def test_return_from_chat_checks_header_without_reopening_region(self):
+        loop = self.loop
+        loop._guard_region(configure=True)
+        actions = list(self.adapter.actions)
+        loop._ui_lock = threading.RLock()
+        loop.config = Mock(recommend_ready_timeout_s=5, poll_interval_s=.1)
+        self.adapter.ensure_recommend_page = Mock(return_value={"ok": True, "navigated": True})
+        self.adapter.select_recommend_job = Mock(return_value={"ok": True, "switched": False})
+        loop._ensure_recommend_ready({"active_module": "chat"}, force_job_sync=True)
+        loop._guard_region(configure=True)
+        self.assertEqual(self.adapter.actions, actions)
+        self.adapter.selected = "别的商圈"
+        with self.assertRaises(_LoopHalt):
+            loop._guard_region(configure=True)
+        self.assertEqual(self.adapter.actions, actions)
+
     def test_header_change_blocks_dispatch(self):
         self.loop._guard_region(configure=True)
         self.adapter.selected = "别的商圈"

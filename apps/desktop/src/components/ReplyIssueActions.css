@@ -1,0 +1,27 @@
+.reply-issue {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 6px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  color: #34465b;
+  background: #f5f8fb;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.reply-issue strong, .reply-issue [role="status"] { color: #98501c; }
+.reply-issue__text {
+  max-height: 9em;
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+  padding: 6px 8px;
+  background: #fff;
+  border-left: 3px solid #188478;
+}
+.reply-issue__meta { display: grid; color: #50637a; font-size: 11px; }
+.reply-issue__buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.reply-issue__buttons button { flex: 0 1 auto; white-space: normal; }
+.reply-issue__buttons:empty { display: none; }

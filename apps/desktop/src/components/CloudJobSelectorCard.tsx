@@ -401,13 +401,13 @@ export function CloudJobSelectorCard({
               </span>
               <span
                 className={`cloud-pill ${
-                  selectedJob.rag_sync.rag_ready ? 'cloud-pill--ok' : 'cloud-pill--warn'
+                  !selectedJob.rag_sync.rag_pending && selectedJob.rag_sync.rag_ready ? 'cloud-pill--ok' : 'cloud-pill--warn'
                 }`}
               >
                 <Layers size={10} />
-                {selectedJob.rag_sync.rag_ready
+                {!selectedJob.rag_sync.rag_pending && selectedJob.rag_sync.rag_ready
                   ? '知识库就绪'
-                  : '知识库待同步'}
+                  : selectedJob.rag_sync.rag_pending ? '知识库待同步' : '知识库未就绪'}
               </span>
               {selectedJob.salary_structure && (
                 <span className="cloud-pill cloud-pill--muted" title={selectedJob.salary_structure}>

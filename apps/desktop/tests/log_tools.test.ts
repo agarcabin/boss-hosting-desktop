@@ -8,6 +8,7 @@ import {
   formatLogEntriesForCopy,
   sanitizeLogText,
 } from '../src/lib/logTools.ts';
+import { createLogFeed } from '../src/lib/logFeed.ts';
 import type { GreetingRecordItem, LogEntry } from '../src/types/ipc.ts';
 
 describe('0.0.1-beta.4 log copy/export sanitization, record summary & icon unification', () => {
@@ -87,9 +88,38 @@ describe('0.0.1-beta.4 log copy/export sanitization, record summary & icon unifi
     assert.ok(trayRs.includes('icons/32x32.png'));
 
     const conf = JSON.parse(readFileSync(resolve(process.cwd(), 'src-tauri/tauri.conf.json'), 'utf-8'));
-    assert.equal(conf.version, '1.6.80');
+    assert.equal(conf.version, '1.6.112');
     assert.ok(Array.isArray(conf.bundle.icon));
     assert.ok(conf.bundle.icon.includes('icons/icon.ico'));
     assert.ok(conf.bundle.icon.includes('icons/32x32.png'));
+  });
+});
+
+describe('running log feed', () => {
+  const entry = (n: number): LogEntry => ({
+    id: 'log-' + n, timestamp: '09:10:11', level: 'info', stage: 'jobs', message: '记录 ' + n,
+  });
+
+  it('keeps events received during startup without duplicating the initial snapshot', () => {
+    const feed = createLogFeed();
+    feed.append(entry(2));
+    feed.append(entry(3));
+    feed.seed([entry(1), entry(2)]);
+    assert.deepEqual(feed.recent().map(e => e.id), ['log-1', 'log-2', 'log-3']);
+    feed.recent().pop();
+    assert.equal(feed.recent().length, 3);
+  });
+
+  it('isolates subscriptions and keeps the disconnected copy buffer bounded', () => {
+    const feed = createLogFeed();
+    let notifications = 0;
+    const stop = feed.subscribe(() => { notifications++; });
+    feed.append(entry(1));
+    stop();
+    for (let n = 2; n <= 5000; n++) feed.append(entry(n));
+    assert.equal(notifications, 1);
+    assert.equal(feed.recent().length, 120);
+    assert.equal(feed.recent()[0].id, 'log-4881');
+    assert.equal(feed.recent().at(-1)?.id, 'log-5000');
   });
 });

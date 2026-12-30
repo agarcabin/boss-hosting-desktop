@@ -40,7 +40,11 @@ export type GreetingSubTab = 'settings' | 'records';
 type DecisionFilter = 'all' | 'sent' | 'skipped' | 'review';
 
 
+export type GreetingView = { subTab: GreetingSubTab; filter: DecisionFilter; scope: RecordScope; page: number };
+
 interface GreetingTabProps {
+  savedView?: GreetingView;
+  onViewChange?: (view: GreetingView) => void;
   recordsAccount: string;
   initialSubTab?: GreetingSubTab;
   initialItems?: GreetingRecordItem[];
@@ -87,6 +91,8 @@ function decisionBadgeMeta(decision: string): { label: string; cls: string } {
 export function GreetingTab({
   recordsAccount,
   initialSubTab = 'records',
+  savedView,
+  onViewChange,
   initialItems,
   runStatus,
   jobs,
@@ -102,10 +108,10 @@ export function GreetingTab({
   onClearManualReminders,
   onNotify,
 }: GreetingTabProps): React.JSX.Element {
-  const [subTab, setSubTab] = useState<GreetingSubTab>(initialSubTab);
-  const [filter, setFilter] = useState<DecisionFilter>('all');
-  const [scope, setScope] = useState<RecordScope>('recent');
-  const [page, setPage] = useState(0);
+  const [subTab, setSubTab] = useState<GreetingSubTab>(savedView?.subTab ?? initialSubTab);
+  const [filter, setFilter] = useState<DecisionFilter>(savedView?.filter ?? 'all');
+  const [scope, setScope] = useState<RecordScope>(savedView?.scope ?? 'recent');
+  const [page, setPage] = useState(savedView?.page ?? 0);
   const [summaryCopied, setSummaryCopied] = useState<boolean>(false);
   const [refreshingWb, setRefreshingWb] = useState<boolean>(false);
   const [clearingReminders, setClearingReminders] = useState<boolean>(false);
@@ -115,14 +121,11 @@ export function GreetingTab({
     Boolean(platformStatus.offline_mode),
   );
 
+  // The parent keys this tab by platform and BOSS identity. Keep choices only,
+  // so switching away still unmounts the modal and stops the records poll.
   useEffect(() => {
-    setSubTab(initialSubTab);
-  }, [initialSubTab]);
-
-  useEffect(() => {
-    setScope('recent');
-    setPage(0);
-  }, [recordsAccount]);
+    onViewChange?.({ subTab, filter, scope, page });
+  }, [subTab, filter, scope, page, onViewChange]);
 
   const activeMapping = platformStatus.active_mapping;
   const activeWordbook =

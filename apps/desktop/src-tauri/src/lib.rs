@@ -217,6 +217,74 @@ pub fn sync_window_taskbar_visibility<R: Runtime>(app: &AppHandle<R>, show_in_ta
     }
 }
 
+const RESTART_WINDOW_PREFIX: &str = "boss_restart_";
+
+fn restart_window_label(wait_id: &str) -> Result<String, String> {
+    if wait_id.len() != 32 || !wait_id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("重启等待编号无效".into());
+    }
+    Ok(format!("{RESTART_WINDOW_PREFIX}{wait_id}"))
+}
+
+/// Like the updater, create this WebView off the main thread. Do not show it
+/// until the view has checked the live wait ID, so a slow WebView cannot
+/// cover a QR window which arrived while the runtime was starting.
+#[tauri::command]
+async fn open_restart_window(app: AppHandle, wait_id: String) -> Result<(), String> {
+    let label = restart_window_label(&wait_id)?;
+    if app.get_webview_window(&label).is_some() {
+        return Ok(());
+    }
+    let url = format!("index.html?view=restart&wait={wait_id}");
+    tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(url.into()))
+        .title("招呼托管平台 · BOSS 重启")
+        .inner_size(520.0, 360.0)
+        .min_inner_size(360.0, 280.0)
+        .center()
+        .visible(false)
+        .focused(false)
+        .always_on_top(false)
+        .skip_taskbar(false)
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn close_restart_window(app: AppHandle, state: State<'_, AppState>, wait_id: String) -> Result<(), String> {
+    let label = restart_window_label(&wait_id)?;
+    state.dock.set_restart_wait_visible(wait_id, false, true);
+    if let Some(win) = app.get_webview_window(&label) {
+        // Programmatic cleanup is not a user cancellation.
+        win.destroy().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_restart_wait_visible(window: tauri::WebviewWindow, state: State<'_, AppState>,
+                            wait_id: String, visible: bool) -> Result<(), String> {
+    let detached = window.label() == restart_window_label(&wait_id)?;
+    if !detached && window.label() != "main" {
+        return Err("重启等待窗口不匹配".into());
+    }
+    if detached && visible && !window.is_visible().unwrap_or(false) {
+        // Never take activation from a BOSS login or challenge which appeared
+        // in the short interval between the status query and the first paint.
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+            let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+            unsafe { let _ = ShowWindow(HWND(hwnd.0 as _), SW_SHOWNOACTIVATE); }
+        }
+        #[cfg(not(windows))]
+        window.show().map_err(|e| e.to_string())?;
+    }
+    state.dock.set_restart_wait_visible(wait_id, visible, detached);
+    Ok(())
+}
+
 #[tauri::command]
 fn set_standalone_auth_mode(
     app: AppHandle,
@@ -332,21 +400,12 @@ fn get_dock_status(state: State<'_, AppState>) -> Result<BossWindowEvent, String
     Ok(state.dock.current_status())
 }
 
-const SMART_BOSS_ARGS: [&str; 3] = ["--disable-features=CalculateNativeWinOcclusion", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"];
-
-fn smart_boss_launch(state: &AppState) -> bool {
-    state.sidecar.call_rpc("config.get", serde_json::json!({}))
-            .map(|cfg| cfg["behavior"]["smart_background"].as_bool().unwrap_or(true)
-                && !cfg["behavior"]["secondary_hosting"].as_bool().unwrap_or(false))
-            .unwrap_or(false)
-}
-
 #[tauri::command]
-async fn wake_boss_client(app: AppHandle) -> Result<String, String> {
+async fn wake_boss_client(app: AppHandle, startup: Option<bool>) -> Result<String, String> {
+    let startup = startup.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let smart = smart_boss_launch(&state);
-        state.dock.wake_boss_client(smart).or_else(|original| {
+        state.dock.wake_boss_client(startup).or_else(|original| {
             let info = state.sidecar.call_rpc("system.find_boss", serde_json::json!({}))?;
             let path = std::path::Path::new(info["path"].as_str().unwrap_or(""));
             if !path.is_absolute() || !path.is_file()
@@ -354,14 +413,10 @@ async fn wake_boss_client(app: AppHandle) -> Result<String, String> {
             {
                 return Err(original);
             }
-            let mut cmd = std::process::Command::new(path);
-            if smart {
-                cmd.args(SMART_BOSS_ARGS);
-            }
-            cmd.current_dir(path.parent().ok_or(original)?)
-                .spawn().map_err(|err| err.to_string())?;
-            state.dock.request_boss_launch_focus();
-            Ok(path.to_string_lossy().into_owned())
+            #[cfg(windows)]
+            return state.dock.launch_verified_boss(path, startup);
+            #[cfg(not(windows))]
+            Err(original)
         })
     })
         .await
@@ -787,6 +842,15 @@ fn run_application() {
                 if window.label() == HUD_BAR_WINDOW_LABEL {
                     api.prevent_close();
                     let _ = set_hud_bar_visible_inner(window.app_handle(), false);
+                } else if let Some(id) = window.label().strip_prefix(RESTART_WINDOW_PREFIX) {
+                    // The title bar's close button only cancels this restart.
+                    let state = window.state::<AppState>();
+                    state.dock.set_restart_wait_visible(id.into(), false, true);
+                    let sidecar = state.sidecar.clone();
+                    let params = json!({"wait_id": id, "action": "cancel"});
+                    tauri::async_runtime::spawn(async move {
+                        let _ = invoke_sidecar_rpc(sidecar, "system.restart_wait_action".into(), params).await;
+                    });
                 } else if window.label() == "main" {
                     // The hidden HUD and tray can keep the runtime and instance
                     // lock alive after the main WebView disappears.
@@ -806,6 +870,9 @@ fn run_application() {
             dock_pointer_enter,
             dock_pointer_leave,
             set_input_focus_mode,
+            set_restart_wait_visible,
+            open_restart_window,
+            close_restart_window,
             set_standalone_auth_mode,
             show_main_window,
             ensure_main_window_visible,
@@ -844,9 +911,25 @@ fn run_application() {
                 if let Some(ref guard) = *guard_slot {
                     let app_for_wake = handle.clone();
                     guard.start_activation_listener(move || {
+                        let state = app_for_wake.state::<AppState>();
+                        if state.exit_cleanup_started.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        #[cfg(windows)]
+                        let action = state.dock.prepare_second_launch();
+                        #[cfg(not(windows))]
+                        let action = "panel";
+                        let _ = app_for_wake.emit("event:second_launch", action);
+                        if action == "background" {
+                            return;
+                        }
                         let app_inner = app_for_wake.clone();
                         let _ = app_for_wake.run_on_main_thread(move || {
-                            let _ = show_and_focus_main_window(&app_inner);
+                            let state = app_inner.state::<AppState>();
+                            if !state.exit_cleanup_started.load(Ordering::SeqCst) {
+                                let _ = show_and_focus_main_window(&app_inner);
+                                state.dock.signal_reconcile();
+                            }
                         });
                     });
                 }
@@ -927,6 +1010,17 @@ fn run_application() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_window_names_are_per_wait_and_cannot_target_main_or_hud() {
+        let first = restart_window_label(&"1".repeat(32)).unwrap();
+        let second = restart_window_label(&"b".repeat(32)).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.strip_prefix(RESTART_WINDOW_PREFIX), Some("1".repeat(32).as_str()));
+        for invalid in ["main", "hud_bar", "", "0&view=update", "aabbccddeeff0011aabbccddeeff00zz"] {
+            assert!(restart_window_label(invalid).is_err());
+        }
+    }
 
     #[test]
     fn test_validate_external_http_url_accepts_register_url_and_blocks_unsafe_schemes() {

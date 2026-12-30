@@ -47,6 +47,8 @@ DEFAULT_FOLLOWUP_CONFIG: dict[str, Any] = {
     "followup_after_greeting": True,
     "followup_at_time_enabled": False,
     "followup_at_time": "18:00",
+    "followup_interval_enabled": False,
+    "followup_interval_hours": 2,
 }
 
 _CANDIDATE_DECLINE_RE = re.compile(
@@ -310,7 +312,15 @@ def read_followup_config(provider: cfg_mod.ConfigProvider) -> dict[str, Any]:
     except ValueError:
         at_time = DEFAULT_FOLLOWUP_CONFIG["followup_at_time"]
 
+    interval_enabled = raw_settings.get("followup_interval_enabled") is True
+    try:
+        hours = cfg_mod.validate_followup_interval_hours(raw_settings.get("followup_interval_hours", 2))
+    except ValueError:
+        interval_enabled, hours = False, 2
+
     return {
+        "followup_interval_enabled": interval_enabled,
+        "followup_interval_hours": hours,
         "date_range": date_range,
         "reply_peer_read_unreplied": bool(
             raw_settings.get("followup_reply_peer_read_unreplied", DEFAULT_FOLLOWUP_CONFIG["reply_peer_read_unreplied"])
@@ -353,6 +363,8 @@ def save_followup_config(provider: cfg_mod.ConfigProvider, patch: dict[str, Any]
         "followup_after_greeting": "followup_after_greeting",
         "followup_at_time_enabled": "followup_at_time_enabled",
         "followup_at_time": "followup_at_time",
+        "followup_interval_enabled": "followup_interval_enabled",
+        "followup_interval_hours": "followup_interval_hours",
     }
     for in_key, out_key in key_map.items():
         if in_key not in src or src[in_key] is None:
@@ -360,6 +372,10 @@ def save_followup_config(provider: cfg_mod.ConfigProvider, patch: dict[str, Any]
         val = src[in_key]
         if out_key == "followup_date_range":
             settings_patch[out_key] = cfg_mod.validate_followup_date_range(val)
+        elif out_key == "followup_interval_hours":
+            settings_patch[out_key] = cfg_mod.validate_followup_interval_hours(val)
+        elif out_key == "followup_interval_enabled" and type(val) is not bool:
+            raise ValueError("invalid_followup_interval_enabled")
         elif out_key == "followup_at_time":
             settings_patch[out_key] = cfg_mod.validate_followup_at_time(val)
         else:
@@ -368,6 +384,11 @@ def save_followup_config(provider: cfg_mod.ConfigProvider, patch: dict[str, Any]
     if settings_patch:
         provider.save_settings(settings_patch=settings_patch)
     return read_followup_config(provider)
+
+
+def _allows_followup(mapping: dict[str, Any]) -> bool:
+    # Legacy rows followed the auto-reply switch. Explicit opt-outs always win.
+    return bool(mapping.get("mapped")) and mapping.get("auto_followup", mapping.get("reply_enabled")) is True
 
 
 def compute_backfill_digest(conv_id: str, date_text: str, preview: str) -> str:
@@ -581,6 +602,11 @@ class FollowUpController:
         self._stats: dict[str, int] = self._empty_stats()
         self._cancel_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
+        self._schedule_lock = threading.Lock()
+        self.interval_session_fn: Callable[[], str] = lambda: ""
+        self._interval_key = ("", 0)
+        self._interval_due_at = 0.0
+        self.interval_pending = False
         self._pending_scheduled: bool = False
         self._pending_scheduled_date: str = ""
         self._pending_scheduled_time: str = ""
@@ -667,6 +693,9 @@ class FollowUpController:
                     "followup_after_greeting": cfg["followup_after_greeting"],
                     "followup_at_time_enabled": cfg["followup_at_time_enabled"],
                     "followup_at_time": cfg["followup_at_time"],
+                    "followup_interval_enabled": cfg["followup_interval_enabled"],
+                    "followup_interval_hours": cfg["followup_interval_hours"],
+                    "pending_interval": self.interval_pending,
                     "last_scheduled_date": sched["last_scheduled_date"],
                     "last_scheduled_triggered_at": sched["last_scheduled_triggered_at"],
                     "pending_scheduled": self._pending_scheduled,
@@ -709,13 +738,30 @@ class FollowUpController:
 
     # ------------------------------------------------------------------ Scheduling (Task 4)
 
-    def check_scheduled_trigger(self, *, now_dt: datetime | None = None) -> dict[str, Any]:
-        """Check daily scheduled HH:MM trigger with YYYY-MM-DD dedup and safe busy queuing."""
+    def check_scheduled_trigger(self, *, now_dt: datetime | None = None,
+                                greeting_boundary: bool = False) -> dict[str, Any]:
+        """The timer and a greeting boundary may race. Claim at most one round."""
+        with self._schedule_lock:
+            return self._check_schedule(now_dt, greeting_boundary)
+
+    def _check_schedule(self, now_dt, greeting_boundary):
         cfg = self.get_config()
-        if not cfg.get("followup_at_time_enabled"):
+        local_now = now_dt.astimezone(CN_TZ) if (now_dt is not None and now_dt.tzinfo is not None) else (
+            now_dt.replace(tzinfo=CN_TZ) if now_dt is not None else self._now_local()
+        )
+        session = self.interval_session_fn() if cfg.get("followup_interval_enabled") else ""
+        hours = cfg.get("followup_interval_hours", 2)
+        now = local_now.timestamp()
+        if self._interval_key != (session, hours):
+            self._interval_key = (session, hours)
+            self._interval_due_at = now + hours * 3600
+        self.interval_pending = bool(session and now >= self._interval_due_at)
+        daily_enabled = bool(cfg.get("followup_at_time_enabled"))
+        if not daily_enabled:
             with self._state_lock:
                 self._pending_scheduled = False
-            return {"triggered": False, "queued": False, "reason": "disabled"}
+        if not self.interval_pending and (greeting_boundary or not daily_enabled):
+            return {"triggered": False, "queued": False, "reason": "interval_wait" if session else "disabled"}
 
         if (
             self.platform_client is not None
@@ -731,61 +777,48 @@ class FollowUpController:
         if active_al is not None and not (str(active_al.get("code") or "") == "window_lost" and not wl_enabled):
             return {"triggered": False, "queued": False, "reason": "anomaly_active"}
 
-        local_now = now_dt.astimezone(CN_TZ) if (now_dt is not None and now_dt.tzinfo is not None) else (
-            now_dt.replace(tzinfo=CN_TZ) if now_dt is not None else self._now_local()
-        )
         today_str = local_now.strftime("%Y-%m-%d")
-        now_hhmm = local_now.strftime("%H:%M")
-        target_hhmm = str(cfg.get("followup_at_time") or "18:00")
-
-        sched = self.state_store.scheduler_info()
-        if sched["last_scheduled_date"] == today_str:
+        target = str(cfg.get("followup_at_time") or "18:00")
+        done = self.state_store.scheduler_info()["last_scheduled_date"] == today_str
+        daily_due = daily_enabled and not done and local_now.strftime("%H:%M") >= target
+        if not daily_due:
             with self._state_lock:
                 self._pending_scheduled = False
-            return {"triggered": False, "queued": False, "reason": "already_triggered_today"}
+            if not self.interval_pending:
+                return {"triggered": False, "queued": False,
+                        "reason": "already_triggered_today" if done else "before_scheduled_time"}
 
-        if now_hhmm < target_hhmm:
-            return {"triggered": False, "queued": False, "reason": "before_scheduled_time"}
+        busy = self.is_running() or (not greeting_boundary and self._is_busy_fn and self._is_busy_fn())
+        if busy or not self.ui_lock.acquire(blocking=False):
+            if daily_due:
+                with self._state_lock:
+                    self._pending_scheduled = True
+                    self._pending_scheduled_date = today_str
+                    self._pending_scheduled_time = target
+            return {"triggered": False, "queued": True,
+                    "reason": "queued_waiting_idle" if busy else "queued_ui_lock_busy"}
 
-        busy = self.is_running() or (self._is_busy_fn is not None and bool(self._is_busy_fn()))
-        if busy:
-            with self._state_lock:
-                already_queued = self._pending_scheduled and self._pending_scheduled_date == today_str
-                self._pending_scheduled = True
-                self._pending_scheduled_date = today_str
-                self._pending_scheduled_time = target_hhmm
-            if not already_queued:
-                self._log("info", f"已到达每日定时跟进时间 {target_hhmm}，当前任务运行中，已安全排队等待空闲边界执行")
-            return {"triggered": False, "queued": True, "reason": "queued_waiting_idle"}
-
-        # Verify _boss_ui_lock is free right now without forcibly stealing UI
-        acquired = self.ui_lock.acquire(blocking=False)
-        if not acquired:
-            with self._state_lock:
-                self._pending_scheduled = True
-                self._pending_scheduled_date = today_str
-                self._pending_scheduled_time = target_hhmm
-            return {"triggered": False, "queued": True, "reason": "queued_ui_lock_busy"}
         self.ui_lock.release()
-
-        self.state_store.mark_scheduled_triggered(
-            local_date=today_str,
-            scheduled_time=target_hhmm,
-            now_iso=local_now.replace(microsecond=0).isoformat(),
-        )
-        with self._state_lock:
-            self._pending_scheduled = False
-            self._pending_scheduled_date = ""
-            self._pending_scheduled_time = ""
-
-        self._log("info", f"到达每日定时跟进时间 {target_hhmm}（{today_str}），开始执行定时跟进回复")
-        start_res = self.start(trigger="scheduled")
-        return {
-            "triggered": bool(start_res.get("ok")),
-            "queued": False,
-            "reason": "started" if start_res.get("ok") else str(start_res.get("reason") or "start_failed"),
-            "status": start_res,
-        }
+        # A daily and interval deadline reached together share a traversal. A
+        # failed/already-running start must not consume either deadline.
+        result = self.start(trigger="scheduled" if daily_due else "interval")
+        started = bool(result.get("ok") and not result.get("already_running"))
+        if started:
+            if daily_due:
+                self.state_store.mark_scheduled_triggered(
+                    local_date=today_str, scheduled_time=target,
+                    now_iso=local_now.replace(microsecond=0).isoformat(),
+                )
+            if session:
+                self._interval_due_at = now + hours * 3600
+            self.interval_pending = False
+            with self._state_lock:
+                self._pending_scheduled = False
+                self._pending_scheduled_date = self._pending_scheduled_time = ""
+            self._log("info", "开始每日定时跟进" if daily_due else f"开始循环跟进（每 {hours} 小时）")
+        return {"triggered": started, "queued": not started,
+                "reason": "started" if started else str(result.get("reason") or "start_failed"),
+                "status": result}
 
     def on_hosting_idle_boundary(self, *, now_dt: datetime | None = None) -> bool:
         """If a scheduled follow-up was queued while hosting/self-check was busy, run it now."""
@@ -809,6 +842,10 @@ class FollowUpController:
         """Start a background follow-up reply round."""
         base_cfg = self.get_config()
         effective_cfg = dict(base_cfg)
+        if trigger == "interval":
+            # Bind before the worker waits on the UI lock. A stop/new session
+            # must invalidate this round even if its first operation is delayed.
+            effective_cfg["_interval_session"] = self._interval_key[0]
         if isinstance(overrides, dict):
             if overrides.get("date_range") is not None:
                 effective_cfg["date_range"] = cfg_mod.validate_followup_date_range(overrides["date_range"])
@@ -843,12 +880,15 @@ class FollowUpController:
             self._state = "running"
 
             def _worker() -> None:
-                result = self.run_once(
-                    config_override=effective_cfg,
-                    trigger=self._trigger,
-                    cancel_event=cancel_ev,
-                    run_id=run_id,
-                )
+                # During an interval round the standalone reply poll must not
+                # change chat selection or scroll position between candidates.
+                with self.ui_lock if trigger == "interval" else contextlib.nullcontext():
+                    result = self.run_once(
+                        config_override=effective_cfg,
+                        trigger=self._trigger,
+                        cancel_event=cancel_ev,
+                        run_id=run_id,
+                    )
                 if on_finished is not None:
                     with contextlib.suppress(Exception):
                         on_finished(result)
@@ -957,6 +997,9 @@ class FollowUpController:
                     gen_result = dict(cloud_cli._generate_via_platform_knowledge(req) or {})
                 else:
                     gen_result = dict(cloud_cli.generate(req) or {})
+                if gen_result.get("action") and gen_result.get("action") != "reply":
+                    # Respect policy decisions even when no reply text was generated.
+                    return [], gen_result
                 if gen_result.get("action") == "reply":
                     raw_segs = gen_result.get("segments")
                     if isinstance(raw_segs, list) and raw_segs:
@@ -1047,6 +1090,25 @@ class FollowUpController:
             "needs_verification": False,
         }
 
+    def _followup_send_guard(self, dialog, mapping_info, platform_session, cancel):
+        expected = (mapping_info.get("job_id"), mapping_info.get("company_id"))
+        title = str(dialog.get("job_title") or "").strip()
+
+        def check():
+            if reason := cancel():
+                return reason
+            if platform_session != self.auto_reply._platform_reply_session():
+                return "platform_session_changed"
+            if self.auto_reply.manual_cooling(dialog):
+                return "manual_cooldown"
+            live = self.auto_reply._resolve_job_mapping(title, allow_active_fallback=False)
+            if (not _allows_followup(live) or not expected[0]
+                    or (live.get("job_id"), live.get("company_id")) != expected):
+                return "followup_disabled"
+            return None
+
+        return check
+
     def _execute_peer_read_followup(
         self,
         *,
@@ -1060,12 +1122,15 @@ class FollowUpController:
         run_id: str,
         cancel_check_fn: Callable[[], str | None],
         operation_session: Any,
+        platform_session: tuple[str, int] | None = None,
     ) -> dict[str, Any]:
         valid_id, id_reason = be._has_valid_chat_identity(dialog)
         if not valid_id:
             return {"ok": False, "action": "skipped", "reason": id_reason}
         if dialog.get("closed"):
             return {"ok": False, "action": "skipped", "reason": "conversation_closed"}
+        if ear._notice_at_end(dialog):
+            return {"ok": True, "action": "skipped", "reason": "system_notice"}
         if str(dialog.get("draft") or "").strip():
             return {"ok": False, "action": "skipped", "reason": "human_draft_present"}
         if is_dialog_last_recruiter_message_delivered(dialog):
@@ -1110,12 +1175,18 @@ class FollowUpController:
         candidate_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
         alias = ear.mask_candidate_alias(candidate_name)
         job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
+        cancel_check_fn = self._followup_send_guard(
+            dialog, mapping_info, platform_session or self.auto_reply._platform_reply_session(), cancel_check_fn)
+        if creason := cancel_check_fn():
+            return {"ok": False, "action": "cancelled", "reason": f"cancelled:{creason}"}
         segments, gen_result = self._generate_peer_read_followup_reply(
             dialog=dialog,
             mapping_info=mapping_info,
             conv_id=conv_id,
             name_owner=name_owner,
         )
+        if gen_result.get("action") and gen_result.get("action") != "reply":
+            return {"ok": True, "action": "skipped", "reason": "followup_policy_blocked"}
         if not segments:
             return {"ok": False, "action": "skipped", "reason": "empty_followup_segments"}
 
@@ -1135,8 +1206,11 @@ class FollowUpController:
             send_options["expected_row_identity"] = row_only_ids
 
         safety_check = lambda: self.auto_reply._safety_check(allow_recent_scan=True)
-        send_res = self.boss.send_chat_reply_segments(
-            segments,
+        operation_id = uuid.uuid4().hex
+        send_res = ear.reply_receipts.submit(
+            self.auto_reply, self.boss, dialog, segments, token=operation_id, fp=turn_fp, run_id=run_id,
+            source="auto_followup", row=target_row, question="[对方已读未回 · 自动跟进]",
+            turn_check_fn=ear.reply_turn_guard(dialog),
             expected_candidate_name=candidate_name,
             expected_job_title=job_title,
             expected_conversation_id=str(dialog.get("conversation_id") or "").strip(),
@@ -1149,12 +1223,19 @@ class FollowUpController:
         )
         if not send_res.get("ok"):
             err_reason = str(send_res.get("reason") or "send_failed")
+            if send_res.get("confirmed_only"):
+                return {"ok": False, "action": "frozen" if send_res.get("frozen") else "skipped",
+                        "reason": err_reason, "active_alert": send_res.get("active_alert")}
             uncertain = bool(send_res.get("pending_verification") or send_res.get("submit_unconfirmed")
                              or send_res.get("sent_texts") or err_reason == "send_receipt_unconfirmed")
             if uncertain:
                 self.auto_reply._uncertain_inbound.add(self.auto_reply._inbound_key(dialog))
                 self.auto_reply._unconfirmed_turns[turn_fp] = {"reason": err_reason, "conversation_id": conv_id}
-                self.auto_reply._skip_technical("reply_receipt_unconfirmed", conv_id)
+                self.auto_reply._skip_technical("reply_receipt_unconfirmed", conv_id,
+                                                receipt_detail=ear._receipt_detail(send_res))
+                self.auto_reply._queue_skipped_handoff(
+                    dict(target_row or dialog, _receipt_token=send_res.get("receipt_token")),
+                    self.auto_reply._platform_reply_session(), "reply_receipt_unconfirmed")
             if send_res.get("frozen") or err_reason.startswith("anomaly:"):
                 return {
                     "ok": False,
@@ -1164,7 +1245,8 @@ class FollowUpController:
                 }
             if send_res.get("cancelled") or err_reason.startswith("cancelled:"):
                 return {"ok": False, "action": "cancelled", "reason": err_reason}
-            return {"ok": False, "action": "unconfirmed" if uncertain else "error", "reason": err_reason}
+            return {"ok": False, "action": "unconfirmed" if uncertain else "error", "reason": err_reason,
+                    "receipt_token": send_res.get("receipt_token")}
 
         full_text = " ".join(segments)
         self.auto_reply.record_auto_sent_ledger(
@@ -1187,11 +1269,13 @@ class FollowUpController:
             )
         if self.auto_reply.operation_counts and operation_session is not None:
             with contextlib.suppress(Exception):
-                self.auto_reply.operation_counts.confirm(operation_session, "replied", uuid.uuid4().hex)
+                self.auto_reply.operation_counts.confirm(operation_session, "replied", operation_id)
 
         # After peer-read follow-up message, proactively request WeChat exchange unless WeChat is already exchanged.
         provided_kinds = self.auto_reply._candidate_already_provided_kinds(dialog)
-        if "wechat" in provided_kinds:
+        if creason := cancel_check_fn():
+            exchange_result = {"triggered": False, "ok": False, "state": "cancelled", "reason": creason}
+        elif "wechat" in provided_kinds:
             exchange_result = {
                 "triggered": False,
                 "ok": False,
@@ -1289,7 +1373,10 @@ class FollowUpController:
         today_date = local_now.strftime("%Y-%m-%d")
         now_iso = local_now.replace(microsecond=0).isoformat()
 
+        interval_session = cfg.get("_interval_session", "")
         def check_cancel() -> str | None:
+            if trigger == "interval" and (not interval_session or self.interval_session_fn() != interval_session):
+                return "hosting_stopped"
             if eff_cancel.is_set():
                 return "followup_stopped"
             return None
@@ -1529,12 +1616,12 @@ class FollowUpController:
                         # Opening alone clears BOSS's unread badge, even if no message is sent.
                         before_open = (self.auto_reply._resolve_job_mapping(row_job, allow_active_fallback=False)
                                        if row_job and row_job not in be._PLACEHOLDER_CHAT_JOB_TITLES else {})
-                        if not before_open.get("mapped") or not before_open.get("reply_enabled"):
+                        if not _allows_followup(before_open):
                             with self._state_lock:
                                 self._stats["skipped"] += 1
                             outcomes.append({"ok": True, "action": "skipped",
                                              "reason": before_open.get("unmapped_reason") or
-                                             ("reply_disabled" if before_open else "missing_job_title"),
+                                             ("followup_disabled" if before_open else "missing_job_title"),
                                              "candidate_name": cand_name, "date": date_str})
                             continue
                         dialog = self._open_and_read_full_dialog(
@@ -1591,9 +1678,8 @@ class FollowUpController:
                             allow_active_fallback=False,
                         )
 
-                        if (not mapping_info.get("mapped") or dlg_job != row_job
-                                or mapping_info.get("job_id") != before_open.get("job_id")
-                                or not mapping_info.get("reply_enabled")):
+                        if (not _allows_followup(mapping_info) or dlg_job != row_job
+                                or mapping_info.get("job_id") != before_open.get("job_id")):
                             outcomes.append(self.auto_reply._skip_technical("conversation_mismatch", row.get("conversation_id")))
                             continue
 
@@ -1648,7 +1734,9 @@ class FollowUpController:
                         msgs = list(dialog.get("messages") or [])
                         last_role = msgs[-1].get("role") if msgs else None
                         effective_mode = followup_state
-                        if followup_state == "peer_read_unreplied" and last_role == "candidate":
+                        if ear._notice_at_end(dialog):
+                            effective_mode = "skip"
+                        elif followup_state == "peer_read_unreplied" and last_role == "candidate":
                             effective_mode = "we_unreplied" if reply_we_unreplied else "skip"
                         elif followup_state == "we_unreplied" and last_role == "recruiter":
                             effective_mode = "skip"
@@ -1680,7 +1768,8 @@ class FollowUpController:
                                 force=False,
                                 preview_only=False,
                                 allow_active_mapping_fallback=False,
-                                cancel_check_fn=check_cancel,
+                                cancel_check_fn=self._followup_send_guard(
+                                    dialog, mapping_info, platform_session, check_cancel),
                                 archive_scope=archive_scope,
                                 name_owner=name_owner,
                                 run_id=eff_run_id,
@@ -1691,6 +1780,7 @@ class FollowUpController:
                         else:
                             res = self._execute_peer_read_followup(
                                 dialog=dialog,
+                                platform_session=platform_session,
                                 mapping_info=mapping_info,
                                 target_row=row,
                                 today_date=today_date,

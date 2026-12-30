@@ -175,7 +175,14 @@ class NativeIdentityTests(unittest.TestCase):
             )
             adapter.read_current_chat_dialog = boss.read_current_chat_dialog
             adapter.detect_state = boss.detect_state
-            boss.send_chat_reply_segments = Mock(wraps=adapter.send_chat_reply_segments)
+            adapter_results = []
+
+            def send_checked(*args, **kwargs):
+                result = adapter.send_chat_reply_segments(*args, **kwargs)
+                adapter_results.append(dict(result))
+                return result
+
+            boss.send_chat_reply_segments = Mock(side_effect=send_checked)
 
             def generate(_request):
                 boss.current.update({key: f"replacement-{key}" for key in original_ids})
@@ -189,7 +196,10 @@ class NativeIdentityTests(unittest.TestCase):
             ):
                 result = controller.force_reply_current_dialog()
             self.assertFalse(result["ok"])
-            self.assertEqual(result["reason"], "conversation_changed_before_send")
+            # The forced reply surfaces the more specific adapter diagnosis.
+            self.assertEqual([r["reason"] for r in adapter_results], ["conversation_changed_before_send"])
+            self.assertEqual(adapter_results[0]["detail_reason"], "conversation_account_mismatch")
+            self.assertEqual(result["reason"], "conversation_account_mismatch")
             sent_kwargs = boss.send_chat_reply_segments.call_args.kwargs
             self.assertTrue(all(sent_kwargs[key] == value for key, value in be._chat_native_expectations(original_ids).items()))
             writer.assert_not_called()

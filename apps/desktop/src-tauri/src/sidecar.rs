@@ -894,6 +894,19 @@ mod win_pipe {
                                     Duration::from_secs(2),
                                 );
                             });
+                        } else if method == "event.boss_tray_wake" {
+                            // Internal pipe event only. Never expose native paths to the webview.
+                            use tauri::Manager;
+                            if let (Some(pid), Some(birth), Some(path)) = (
+                                params["pid"].as_u64().and_then(|v| u32::try_from(v).ok()),
+                                params["birth"].as_u64(),
+                                params["path"].as_str(),
+                            ) {
+                                let dock = &app.state::<crate::AppState>().dock;
+                                if dock.wake_verified_tray(pid, birth, std::path::Path::new(path)).is_err() {
+                                    eprintln!("BOSS tray activation failed");
+                                }
+                            }
                         } else if method == "event.boss_render_relaunch" {
                             // The old process is gone. Launch outside the sidecar job so BOSS
                             // survives a subsequent desktop exit. Never accept extra arguments.
@@ -902,12 +915,8 @@ mod win_pipe {
                             if path.is_absolute() && path.is_file()
                                 && path.file_name().and_then(|n| n.to_str()).unwrap_or("").eq_ignore_ascii_case("boss-zhipin.exe")
                             {
-                                if let Some(parent) = path.parent() {
-                                    if std::process::Command::new(path).current_dir(parent)
-                                        .args(crate::SMART_BOSS_ARGS).spawn().is_ok()
-                                    {
-                                        app.state::<crate::AppState>().dock.request_boss_launch_focus();
-                                    }
+                                if app.state::<crate::AppState>().dock.launch_verified_boss(path, false).is_err() {
+                                    eprintln!("BOSS relaunch failed");
                                 }
                             }
                         } else if method == "event.boss_workbench_ready" {

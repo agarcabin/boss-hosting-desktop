@@ -126,7 +126,10 @@ test('defaults both tabs to records, with filtering, scope and expandable detail
   const app = source('App.tsx');
   const greeting = source('components/GreetingTab.tsx');
   const reply = source('components/ReplyTab.tsx');
-  assert.match(app, /useState<GreetingSubTab>\('records'\)/);
+  assert.match(app, /greetingView\?\.account === recordsAccount \? greetingView\.view : undefined/);
+  assert.match(greeting, /savedView\?\.subTab \?\? initialSubTab/);
+  assert.match(greeting, /onViewChange\?\.\(\{ subTab, filter, scope, page \}\)/);
+  assert.doesNotMatch(greeting, /setScope\('recent'\)/);
   assert.match(greeting, /initialSubTab = 'records'/);
   assert.match(reply, /initialSubTab = 'records'/);
   assert.match(reply, /useState<ReplySubTab>\((?:'records'|initialSubTab)\)/);
@@ -143,7 +146,11 @@ test('puts the signed-in account strip and collapsed diagnostics in settings', (
   assert.doesNotMatch(app, /<PlatformStatusBar/);
   assert.match(settings, /<PlatformStatusBar/);
   assert.match(settings, /ipc\.openExternalUrl\(buildPlatformHomeUrl\(platformStatus\.base_url/);
-  assert.match(settings, /<details className="card settings-diagnostics">/);
+  assert.match(settings, /<details className="card settings-diagnostics" onToggle=/);
+  assert.doesNotMatch(settings, /<details[^>]*settings-diagnostics[^>]*\sopen[ =>]/);
+  assert.doesNotMatch(settings, /导出脱敏诊断包|ipc\.diagnosticsExport/);
+  assert.match(settings, /ipc\.logsExport\(\{ limit: 5000, prefer_desktop: true \}\)/);
+  assert.match(source('components/RunningLogs.tsx'), /<FocusSafeInput type="search"/);
   assert.doesNotMatch(source('components/HostingTab.tsx'), /className="log-stream"/);
   assert.doesNotMatch(source('components/ReplyTab.tsx'), /className="log-stream/);
 });

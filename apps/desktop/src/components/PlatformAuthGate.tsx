@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import type { PlatformRole, PlatformStatusResult } from '../types/ipc';
+import type { LoginStart } from '../lib/startupCheck';
 import { DEFAULT_PLATFORM_BASE_URL, ipc } from '../lib/ipc';
 import {
   buildPlatformRegisterUrl,
@@ -43,7 +44,7 @@ interface PlatformAuthGateProps {
   releaseChannel?: 'stable' | 'beta';
   onAuthenticated: (
     next: PlatformStatusResult,
-    options?: { autoLaunchBoss: boolean },
+    options?: { autoLaunchBoss: boolean; login?: LoginStart },
   ) => Promise<void>;
   onEnterOffline: (next: PlatformStatusResult) => void;
   onRefreshPermissions?: () => Promise<PlatformStatusResult>;
@@ -59,7 +60,7 @@ export function PlatformAuthGate({
   status,
   standalone = false,
   connectionPending = false,
-  appVersion = '1.6.80',
+  appVersion = '1.6.112',
   releaseChannel = appVersion.includes('-beta') ? 'beta' : 'stable',
   onAuthenticated,
   onEnterOffline,
@@ -333,7 +334,9 @@ export function PlatformAuthGate({
 
     setBusy(true);
     try {
+      const submitted = performance.now();
       await preferenceWrite.current;
+      const rpcStarted = performance.now();
       const next = await ipc.platformLogin({
         base_url: trimmedUrl,
         username: trimmedUser,
@@ -342,7 +345,7 @@ export function PlatformAuthGate({
         auto_launch_boss: autoLaunchBoss,
         use_saved_password: savedCredReadyForCurrentUser,
       });
-      await onAuthenticated(next, { autoLaunchBoss });
+      await onAuthenticated(next, { autoLaunchBoss, login: { submitted, rpcStarted } });
       setPassword('');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

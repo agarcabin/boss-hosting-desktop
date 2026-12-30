@@ -122,7 +122,16 @@ describe('0.3.1-beta.20 HudBar rendering, BOSS window-lost toggle & greeting_rec
       const idleMatches = expandedIdleHtml.match(/待机中/g) ?? [];
       assert.equal(idleMatches.length, 1, `Expected 待机中 once, got ${idleMatches.length}`);
       assert.doesNotMatch(expandedIdleHtml, /hud-capsule__stage/);
-      assert.match(expandedIdleHtml, /前台运行/);
+      assert.match(expandedIdleHtml, /切回前台/);
+      for (const [visible, hidden, want] of [
+        [true, false, '后台运行'], [false, false, '切回前台'], [true, true, '切回前台'],
+      ] as const) {
+        const html = renderToStaticMarkup(createElement(HudBarApp, {
+          initialExpanded: true, initialViewportHeight: 66, initialBossVisible: visible,
+          initialRunStatus: { ...idleRun, phase: 'running', background_hidden: hidden },
+        }));
+        assert.ok(html.includes('<span>' + want + '</span>'));
+      }
       assert.match(expandedIdleHtml, /微<\/span><strong>0<\/strong>/);
       const contacts = renderToStaticMarkup(createElement(HudBarApp, {
         initialExpanded: true, initialViewportHeight: 66,
@@ -137,12 +146,12 @@ describe('0.3.1-beta.20 HudBar rendering, BOSS window-lost toggle & greeting_rec
       }));
       assert.match(coldStart, /data-hud-mode="expanded"/);
       assert.doesNotMatch(coldStart, /data-hud-mode="collapsed"/);
-      assert.doesNotMatch(expandedIdleHtml, /切回主屏/);
+      assert.doesNotMatch(expandedIdleHtml, /前台运行/);
       const secondaryHtml = renderToStaticMarkup(createElement(HudBarApp, {
         initialExpanded: true, initialViewportHeight: 44,
-        initialRunStatus: { ...idleRun, phase: 'running', on_secondary_display: true },
+        initialBossVisible: true, initialRunStatus: { ...idleRun, phase: 'running', on_secondary_display: true },
       }));
-      assert.match(secondaryHtml, /切回主屏/);
+      assert.match(secondaryHtml, /切回前台/);
       assert.doesNotMatch(secondaryHtml, /收起悬浮/);
 
       // 4) CSS guarantees @media (max-height: 24px) guard, flex-nowrap/overflow-hidden, and zero transition: all

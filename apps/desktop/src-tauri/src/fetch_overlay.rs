@@ -205,6 +205,65 @@ pub fn compute_finish_sprint(
     (progress, opacity, false)
 }
 
+// One summary per self-check. Only relative timings and the random round ID
+// are persisted. Count a frame only after both painting and placement succeed.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+struct MaskTiming {
+    id: String,
+    armed_ms: u64,
+    target_ms: Option<u64>,
+    first_frame_ms: Option<u64>,
+    last_frame_ms: Option<u64>,
+    end_ms: u64,
+    frames: u64,
+    interruptions: u32,
+    visible_at_end: bool,
+    #[serde(skip)]
+    expected_pid: Option<u32>,
+}
+
+impl MaskTiming {
+    fn for_check(params: &Value) -> Option<Self> {
+        if params["source"] != "self_check" { return None; }
+        let id = params["round_id"].as_str()?;
+        if id.len() != 32 || !id.bytes().all(|v| v.is_ascii_hexdigit()) { return None; }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+        let armed_ms = now.saturating_sub(params["started_at_ms"].as_u64()?);
+        Some(Self {
+            id: id.to_owned(), armed_ms,
+            expected_pid: params["target_pid"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|p| *p > 0),
+            ..Self::default()
+        })
+    }
+
+    fn record(&mut self, elapsed: u64, visible: bool) {
+        if visible {
+            let now = self.armed_ms + elapsed;
+            self.first_frame_ms.get_or_insert(now);
+            self.last_frame_ms = Some(now);
+            self.frames += 1;
+        } else if self.visible_at_end {
+            self.interruptions += 1;
+        }
+        self.visible_at_end = visible;
+    }
+
+    fn save(self) {
+        #[cfg(not(test))]
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            let dir = std::path::PathBuf::from(dir).join("BossHostingDesktop");
+            if let Ok(bytes) = serde_json::to_vec(&self) {
+                let tmp = dir.join(format!("overlay-{}.tmp", self.id));
+                if std::fs::write(&tmp, bytes).and_then(|_| {
+                    std::fs::rename(&tmp, dir.join("last_overlay_metrics.json"))
+                }).is_err() {
+                    let _ = std::fs::remove_file(tmp);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct OverlaySharedState {
     generation: u64,
@@ -222,9 +281,16 @@ struct OverlaySharedState {
     finished_at: Option<Instant>,
     finish_start_progress: f64,
     worker_running: bool,
+    timing: Option<MaskTiming>,
 }
 
 impl OverlaySharedState {
+    fn take_timing(&mut self) -> Option<MaskTiming> {
+        let mut timing = self.timing.take()?;
+        timing.end_ms = timing.armed_ms + self.started_at.elapsed().as_millis() as u64;
+        Some(timing)
+    }
+
     // Meet real milestones gently, then interpolate into the remaining time budget.
     // A slow preflight cannot consume the room reserved for reading the job list.
     fn progress_at(&self, now: Instant) -> f64 {
@@ -287,6 +353,7 @@ impl Default for OverlaySharedState {
             finished_at: None,
             finish_start_progress: 0.0,
             worker_running: false,
+            timing: None,
         }
     }
 }
@@ -320,7 +387,8 @@ impl BossFetchOverlayManager {
                 preserve_progress,
             } => {
                 if !preserve_progress {
-                    self.start_overlay(boss_hwnd, fallback_rect, recommended_duration_ms);
+                    let _ = (boss_hwnd, fallback_rect); // Never use hints to select a native target.
+                    self.begin(recommended_duration_ms, MaskTiming::for_check(params));
                 }
             }
             FetchOverlayCommand::Cancel => self.force_hide(),
@@ -344,6 +412,10 @@ impl BossFetchOverlayManager {
         _fallback_rect: Option<PhysicalRect>,
         recommended_duration_ms: u64,
     ) {
+        self.begin(recommended_duration_ms, None);
+    }
+
+    fn begin(&self, recommended_duration_ms: u64, timing: Option<MaskTiming>) {
         let should_spawn = {
             let Ok(mut st) = self.shared.lock() else {
                 return;
@@ -354,6 +426,7 @@ impl BossFetchOverlayManager {
             st.estimated_end_ms =
                 recommended_duration_ms.clamp(MIN_RECOMMENDED_DURATION_MS, MAX_RECOMMENDED_DURATION_MS);
             st.started_at = Instant::now();
+            st.timing = timing;
             st.reading_jobs = false;
             st.stage = "准备读取".to_owned();
             st.milestone_at = st.started_at;
@@ -393,6 +466,9 @@ impl BossFetchOverlayManager {
             if st.active && st.finished_at.is_none() {
                 st.finish_start_progress = st.progress_at(Instant::now());
                 st.finished_at = Some(Instant::now());
+                let timing = st.take_timing();
+                drop(st);
+                if let Some(t) = timing { t.save(); }
             }
         }
     }
@@ -403,6 +479,9 @@ impl BossFetchOverlayManager {
             st.active = false;
             st.force_close = true;
             st.finished_at = None;
+            let timing = st.take_timing();
+            drop(st);
+            if let Some(t) = timing { t.save(); }
         }
     }
 }
@@ -679,13 +758,23 @@ mod win_overlay {
             }
 
             let mut visible = false;
-            if let Some(target) = snap.target.filter(|_| shown || snap.finished_at.is_none()) {
+            let expected = snap.timing.as_ref().and_then(|t| t.expected_pid);
+            if let Some(target) = snap.target.filter(|(_, pid)| {
+                (shown || snap.finished_at.is_none()) && expected.is_none_or(|p| p == *pid)
+            }) {
                 if let Some((rect, dpi_scale)) = live_frame(target) {
-                    render_layered_frame(hwnd, rect, dpi_scale, progress, opacity, &snap);
+                    if let Ok(mut st) = shared.lock() {
+                        if st.generation == snap.generation {
+                            if let Some(t) = st.timing.as_mut() {
+                                t.target_ms.get_or_insert(t.armed_ms + snap.started_at.elapsed().as_millis() as u64);
+                            }
+                        }
+                    }
+                    let painted = render_layered_frame(hwnd, rect, dpi_scale, progress, opacity, &snap);
                     // Rendering a large screen can span a minimize, exit or rebind.
                     let current = shared.lock().is_ok_and(|st| st.active && !st.force_close
                         && st.generation == snap.generation && st.target == Some(target));
-                    if current {
+                    if current && painted {
                         if let Some(boss) = visible_target(target) {
                             visible = place_above_boss(hwnd, boss, shown);
                         }
@@ -694,6 +783,13 @@ mod win_overlay {
             }
             if !visible && shown {
                 unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+            }
+            if let Ok(mut st) = shared.lock() {
+                if st.generation == snap.generation {
+                    if let Some(t) = st.timing.as_mut() {
+                        t.record(snap.started_at.elapsed().as_millis() as u64, visible && opacity > 0.0);
+                    }
+                }
             }
             shown = visible;
 
@@ -962,7 +1058,7 @@ mod win_overlay {
         progress: f64,
         opacity: f64,
         snap: &OverlaySharedState,
-    ) {
+    ) -> bool {
         let w = rect.width.clamp(120, 4096);
         let h = rect.height.clamp(80, 2560);
         let scale = dpi_scale.clamp(1.0, 3.0) as f32;
@@ -985,13 +1081,13 @@ mod win_overlay {
             let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
                 let _ = DeleteDC(mem_dc);
                 let _ = ReleaseDC(HWND::default(), screen_dc);
-                return;
+                return false;
             };
             if bits.is_null() {
                 let _ = DeleteObject(hbmp);
                 let _ = DeleteDC(mem_dc);
                 let _ = ReleaseDC(HWND::default(), screen_dc);
-                return;
+                return false;
             }
             let old_bmp = SelectObject(mem_dc, hbmp);
             let uw = w as usize;
@@ -1127,7 +1223,7 @@ mod win_overlay {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            let painted = UpdateLayeredWindow(
                 hwnd,
                 screen_dc,
                 Some(&dst_pt),
@@ -1137,12 +1233,13 @@ mod win_overlay {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
+            ).is_ok();
 
             let _ = SelectObject(mem_dc, old_bmp);
             let _ = DeleteObject(hbmp);
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(HWND::default(), screen_dc);
+            painted
         }
     }
 }
@@ -1150,6 +1247,21 @@ mod win_overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_only_presented_mask_frames_and_flag_interruptions() {
+        let mut timing = MaskTiming { armed_ms: 100, ..MaskTiming::default() };
+        timing.record(50, false);
+        timing.record(60, true);
+        timing.record(77, true);
+        timing.record(100, false);
+        timing.record(116, false);
+        timing.record(159, true);
+        assert_eq!((timing.first_frame_ms, timing.last_frame_ms), (Some(160), Some(259)));
+        assert_eq!((timing.frames, timing.interruptions), (3, 1));
+        assert!(timing.visible_at_end);
+        assert!(MaskTiming::for_check(&serde_json::json!({"source":"self_check","round_id":"invalid"})).is_none());
+    }
 
     #[test]
     fn tray_and_replacement_keep_progress_but_never_resurrect_a_finished_job() {

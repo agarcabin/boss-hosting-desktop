@@ -91,7 +91,7 @@ class SameVisitTests(unittest.TestCase):
 
     @patch("job_paging.time.sleep")
     def test_still_requires_full_management_records(self, _):
-        for source, title, complete in [("job_management", "短期…", True),
+        for source, title, complete in [("job_management", "…", True),
                                         ("job_management", "短期", False),
                                         ("recommend_header", "其他", True)]:
             raw = dict(ok=True, source=source, source_counts={}, management_confirmed=True,

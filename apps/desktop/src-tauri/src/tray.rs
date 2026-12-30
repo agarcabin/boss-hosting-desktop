@@ -133,7 +133,7 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let state = app.state::<AppState>();
-                let _ = state.dock.wake_boss_client(crate::smart_boss_launch(&state));
+                let _ = state.dock.wake_boss_client(false);
             });
         }
         MENU_TOGGLE_SIDEBAR => {

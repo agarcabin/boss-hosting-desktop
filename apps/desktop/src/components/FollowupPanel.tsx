@@ -22,6 +22,8 @@ const DEFAULT_FOLLOWUP_CONFIG: FollowupConfig = {
   followup_after_greeting: true,
   followup_at_time_enabled: false,
   followup_at_time: '18:00',
+  followup_interval_enabled: false,
+  followup_interval_hours: 2,
 };
 
 function followupStageLabel(stage: string): string {
@@ -122,6 +124,7 @@ export function FollowupPanel({ isGuestOnline, onNotify }: {
     };
   }, []);
 
+  const [hoursDraft, setHoursDraft] = useState<string | null>(null);
   const handleFollowupConfigPatch = async (patch: Partial<FollowupConfig>) => {
     const next = { ...followupConfig, ...patch };
     setFollowupConfig(next);
@@ -183,6 +186,7 @@ export function FollowupPanel({ isGuestOnline, onNotify }: {
             followupConfig.followup_before_greeting && '招呼前',
             followupConfig.followup_after_greeting && '招呼后',
             followupConfig.followup_at_time_enabled && followupConfig.followup_at_time,
+            followupConfig.followup_interval_enabled && '每' + followupConfig.followup_interval_hours + '小时',
           ].filter(Boolean).join('、') || '未开启'}
       </span>}
       icon={<Send size={15} className="text-brand" />}
@@ -253,6 +257,38 @@ export function FollowupPanel({ isGuestOnline, onNotify }: {
               请输入有效 24 小时制时间（HH:MM，如 18:00）
             </div>
           )}
+        <div className="followup-trigger-time-row">
+          <label className="job-action-check">
+            <input
+              type="checkbox"
+              checked={followupConfig.followup_interval_enabled}
+              disabled={followupRunning || !loaded || saving || isGuestOnline}
+              onChange={(e) => void handleFollowupConfigPatch({ followup_interval_enabled: e.target.checked })}
+            />
+            <span title="仅在托管期间按间隔跟进已勾选的岗位">循环跟进</span>
+          </label>
+          <label className="followup-hours">
+            每
+            <FocusSafeInput
+              aria-label="循环跟进间隔（小时）"
+              type="number" min={1} max={168} step={1} inputMode="numeric"
+              disabled={followupRunning || !loaded || saving || isGuestOnline}
+              value={hoursDraft ?? String(followupConfig.followup_interval_hours)}
+              onChange={(e) => setHoursDraft(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+              onBlur={(e) => {
+                const hours = Number(e.currentTarget.value);
+                setHoursDraft(null);
+                if (!Number.isInteger(hours) || hours < 1 || hours > 168) {
+                  onNotify('循环跟进间隔请填 1 至 168 的整数小时', 'error');
+                } else if (hours !== followupConfig.followup_interval_hours) {
+                  void handleFollowupConfigPatch({ followup_interval_hours: hours });
+                }
+              }}
+            />
+            小时
+          </label>
+        </div>
       </div>
       <div className="followup-range-row">
         <span className="field-label">日期范围</span>

@@ -136,51 +136,114 @@ class TestUpdaterLogic(unittest.TestCase):
         self.assertTrue(ok_beta)
         self.assertEqual(reason_beta, "update_available")
 
+    def _race_fixture(self, tmp):
+        body = b"MZ" + bytes(updater._PROBE_BYTES * 2)
+        primary = (platform_client.DEFAULT_PLATFORM_BASE_URL +
+                   "/api/v1/desktop/updates/files/BossHostingDesktop-Setup-1.6.65-x64.exe")
+        feed = dict(source="database", latest_version="1.6.65", channel="stable",
+                    download_url=primary, sha256=hashlib.sha256(body).hexdigest())
+        upd = updater.DesktopUpdater(platform_base_url_getter=lambda: platform_client.DEFAULT_PLATFORM_BASE_URL,
+            platform_token_getter=lambda: "synthetic", updates_dir=Path(tmp) / "updates",
+            install_dir=Path(tmp) / "install", current_version="1.6.64", current_channel="stable",
+            http_get_json=lambda *_: feed)
+        return upd, upd.check_for_updates(), body
+
+    @staticmethod
+    def _stream(req, data):
+        resp = io.BytesIO(data)
+        resp.status = 200
+        resp.headers = {"Content-Length": str(len(data))}
+        resp.geturl = lambda: req.full_url
+        return resp
+
     def test_official_installer_races_mirrors_and_rejects_bad_copies(self):
-        from unittest.mock import MagicMock
         with tempfile.TemporaryDirectory() as tmp:
-            body = b"verified test installer"
-            digest = hashlib.sha256(body).hexdigest()
-            primary = platform_client.DEFAULT_PLATFORM_BASE_URL + "/api/v1/desktop/updates/files/BossHostingDesktop-Setup-1.6.65-x64.exe"
-            feed = dict(source="database", latest_version="1.6.65", channel="stable",
-                        download_url=primary, sha256=digest)
-            calls = []
-            def download(url, dest, headers, timeout, callback):
-                calls.append(url)
-                self.assertNotIn("Authorization", headers)
-                if len(calls) == 1:
-                    dest.write_bytes(b"bad mirror")
-                elif len(calls) == 2:
-                    self.assertFalse(dest.exists())
-                    raise TimeoutError()
+            upd, info, body = self._race_fixture(tmp)
+            calls, streams, events = [], [], []
+            def fetch(req, **kwargs):
+                calls.append(req)
+                if req.full_url.startswith("https://gh-proxy.org/"):
+                    response = self._stream(req, body[:-1] + b"x")
+                elif req.full_url == info["download_url"] and events and events[-1]["stage"] == "verifying":
+                    response = self._stream(req, body)
                 else:
-                    dest.write_bytes(body)
-            upd = updater.DesktopUpdater(platform_base_url_getter=lambda: platform_client.DEFAULT_PLATFORM_BASE_URL,
-                platform_token_getter=lambda: "synthetic", updates_dir=Path(tmp) / "updates",
-                install_dir=Path(tmp) / "install", current_version="1.6.64", current_channel="stable",
-                http_get_json=lambda *_: feed, http_download=download)
-            info = upd.check_for_updates()
-            def probe(req, **kwargs):
-                if req.has_header("Authorization") or platform_client.DEFAULT_PLATFORM_BASE_URL in req.full_url:
-                    raise AssertionError("unexpected mirror data")
-                if req.full_url.startswith("https://gh-proxy.com/"):
                     raise TimeoutError()
-                response = MagicMock()
-                response.__enter__.return_value = response
-                response.status = 206
-                response.geturl.return_value = req.full_url
-                response.read.return_value = b"MZ" + bytes(262142)
+                streams.append(response)
                 return response
-            with patch.object(updater.urllib.request, "urlopen", side_effect=probe):
+            with patch.object(updater.urllib.request, "urlopen", side_effect=fetch):
+                result = upd.download_and_prepare_update(info, on_progress=events.append)
+            self.assertTrue(events[0]["selecting_route"])
+            self.assertEqual(result["route_history"], ["gh-proxy.org", "platform"])
+            self.assertEqual(events[-1]["switch_count"], 1)
+            self.assertEqual(result["sha256"], info["sha256"])
+            self.assertTrue(all(r.closed for r in streams))
+            self.assertEqual(Path(result["artifact_path"]).read_bytes(), body)
+            self.assertFalse(list(Path(tmp).rglob("*.part")))
+            for req in calls:
+                self.assertFalse(req.has_header("Authorization") or req.has_header("Range"))
+                if req.full_url != info["download_url"]:
+                    self.assertNotIn(platform_client.DEFAULT_PLATFORM_BASE_URL, req.full_url)
+
+    def test_race_reuses_stream_and_rejects_invalid_responses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upd, info, body = self._race_fixture(tmp)
+            req = updater.urllib.request.Request(info["download_url"])
+            valid = self._stream(req, body)
+            def fetch(request, **kwargs):
+                if request.full_url.startswith("https://gh-proxy.org/"):
+                    return valid
+                raise TimeoutError()
+            with patch.object(updater.urllib.request, "urlopen", side_effect=fetch):
                 result = upd.download_and_prepare_update(info)
-            self.assertTrue(calls[0].startswith("https://gh-proxy.org/https://github.com/"))
-            self.assertTrue(calls[1].startswith("https://gh-proxy.com/https://github.com/"))
-            self.assertEqual(calls[2:], [primary])
-            self.assertEqual(result["sha256"], digest)
-            self.assertEqual(result["download_route"], "platform")
-            with patch.object(updater.urllib.request, "urlopen", side_effect=TimeoutError):
+            self.assertEqual(result["route_history"], ["gh-proxy.org"])
+            self.assertTrue(valid.closed)
+            for case in ("html", "partial", "insecure", "short"):
+                resp = self._stream(req, b"xx" + body if case == "html" else body)
+                if case == "partial":
+                    resp.status = 206
+                if case == "insecure":
+                    resp.geturl = lambda: "http://example.test/download"
+                if case == "short":
+                    resp.headers["Content-Length"] = "20"
+                with patch.object(updater.urllib.request, "urlopen", return_value=resp):
+                    self.assertIsNone(updater._InstallerRace([req.full_url], None, 1).take())
+
+    def test_race_slow_replacement_restarts_cleanly_and_respects_remaining_time(self):
+        self.assertFalse(updater._worth_switching(100, 120, 0, 10000))
+        self.assertFalse(updater._worth_switching(100, 500, 9800, 10000))
+        self.assertTrue(updater._worth_switching(100, 500, 200, 10000))
+        with tempfile.TemporaryDirectory() as tmp:
+            upd, info, body = self._race_fixture(tmp)
+            url = info["download_url"]
+            mirror = upd._alternate_installer_url(info)
+            def candidate(src, data, rate):
+                resp = self._stream(updater.urllib.request.Request(src), data)
+                return updater._InstallerStream(src, resp, resp.read(128), len(data), rate)
+            old = candidate(url, b"MZxx" + body[4:], 1)
+            new = candidate(mirror, body, 10000000)
+            import time
+            read = old.response.read1
+            def limited(n):
+                time.sleep(.01)
+                return read(512)
+            old.response.read1 = limited
+            with patch.object(updater, "_SLOW_WINDOW", .005), patch.object(updater, "_InstallerRace") as race:
+                race.return_value.take.side_effect = [old, new]
+                race.return_value.finished.return_value = True
                 result = upd.download_and_prepare_update(info)
-            self.assertEqual(calls[3:], [primary])
+            self.assertEqual(result["route_history"], ["platform", "gh-proxy.com"])
+            self.assertTrue(old.response.closed and new.response.closed)
+            self.assertEqual(Path(result["artifact_path"]).read_bytes(), body)
+
+    def test_race_all_unavailable_retries_original_with_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upd, info, body = self._race_fixture(tmp)
+            with patch.object(updater.urllib.request, "urlopen", side_effect=TimeoutError), \
+                    patch.object(upd, "_http_download", side_effect=lambda url, dest, *a: dest.write_bytes(body)) as dl:
+                result = upd.download_and_prepare_update(info)
+            self.assertEqual(result["route_history"], ["platform"])
+            self.assertEqual(dl.call_args.args[0], info["download_url"])
+            self.assertEqual(result["sha256"], info["sha256"])
 
     def test_alternate_download_uses_checked_digest_and_can_retry_primary(self):
         import hashlib

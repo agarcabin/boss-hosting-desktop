@@ -139,6 +139,7 @@ export interface HudBarAppProps {
   initialRunStatus?: RunStatusResult;
   initialAlert?: ActiveAlert | null;
   initialViewportHeight?: number;
+  initialBossVisible?: boolean;
 }
 
 export function HudBarApp({
@@ -147,12 +148,14 @@ export function HudBarApp({
   initialRunStatus,
   initialAlert = null,
   initialViewportHeight,
+  initialBossVisible,
 }: HudBarAppProps = {}): React.JSX.Element {
   const [runStatus, setRunStatus] = useState<RunStatusResult>(initialRunStatus ?? INITIAL_HUD_RUN);
   const [activeAlert, setActiveAlert] = useState<ActiveAlert | null>(
     initialAlert ?? initialRunStatus?.active_alert ?? null,
   );
   const [schedule, setSchedule] = useState(initialScheduleStatus);
+  const [bossVisible, setBossVisible] = useState<boolean | null>(initialBossVisible ?? null);
   const [health, setHealth] = useState(initialRunStatus?.health);
   const [expanded, setExpanded] = useState<boolean>(initialExpanded);
   const [viewportHeight, setViewportHeight] = useState<number>(() => {
@@ -184,6 +187,14 @@ export function HudBarApp({
   useEffect(() => {
     let active = true;
 
+    let windowRevision = 0;
+    const refreshWindow = () => {
+      const rev = ++windowRevision;
+      void ipc.getDockStatus().then(win => {
+        if (active && rev === windowRevision) setBossVisible(win.boss_visible);
+      }).catch(() => {});
+    };
+    refreshWindow();
     let readSequence = 0;
     let lastRead = 0;
     const hydrate = async () => {
@@ -218,6 +229,12 @@ export function HudBarApp({
     let unlisten: (() => void) | undefined;
     void ipc
       .subscribeEvents({
+        onBossWindow: (win) => {
+          if (active && typeof win.boss_visible === 'boolean') {
+            windowRevision++;
+            setBossVisible(win.boss_visible);
+          }
+        },
         onReplyQueue: (q) => {
           if (active) setRunStatus(prev => prev.hosting_mode === 'reply_only'
             ? { ...prev, reply_processing: !!q.active_candidate_label } : prev);
@@ -263,6 +280,7 @@ export function HudBarApp({
     // Periodic lightweight sync in case HUD opened mid-run
     const timer = window.setInterval(() => {
       const revision = runRevision.current;
+      refreshWindow();
       const read = ++readSequence;
       void ipc
         .hudRunStatus()
@@ -386,6 +404,8 @@ export function HudBarApp({
     }
   };
 
+  const sendToBackground = !isCriticalAlert && bossVisible === true &&
+    !runStatus.background_hidden && !runStatus.on_secondary_display && runStatus.display_target !== 'secondary';
   const handleRestorePrimary = async () => {
     setBusy('restore');
     try {
@@ -396,8 +416,16 @@ export function HudBarApp({
           // Fall through to restoreFromHud
         }
       }
-      const result = await ipc.restoreFromHud();
-      if (result.ok !== false && runStatus.phase === 'idle' && !schedule?.armed) {
+      const result = sendToBackground ? await ipc.runSwitchDisplay('background') : await ipc.restoreFromHud();
+      if (result.ok === false) void ipc.hudBarAlertPeek(3500).catch(() => {});
+      runRevision.current++;
+      setRunStatus(prev => normalizeRunStatus({
+        display_revision: result.display_revision,
+        display_target: result.display_target,
+        on_secondary_display: result.on_secondary_display,
+        background_hidden: result.background_hidden,
+      }, prev));
+      if (result.ok !== false && !sendToBackground && runStatus.phase === 'idle' && !schedule?.armed) {
         await ipc.setHudBarVisible(false);
       }
     } catch {
@@ -425,7 +453,7 @@ export function HudBarApp({
       } else {
         setRunStatus((prev) => ({
           ...prev,
-          stats: { ...prev.stats, review: 0, review_unread: 0, takeover: 0, pending_takeover: 0 },
+          stats: { ...prev.stats, review: 0, review_unread: 0, takeover: 0, pending_takeover_unread: 0 },
         }));
       }
     } catch {
@@ -436,7 +464,7 @@ export function HudBarApp({
   };
 
   const reviewUnreadCount = runStatus.stats.review_unread ?? runStatus.stats.review ?? runStatus.stats.takeover;
-  const totalManualReminders = reviewUnreadCount + (runStatus.stats.pending_takeover ?? 0);
+  const totalManualReminders = reviewUnreadCount + (runStatus.stats.pending_takeover_unread ?? runStatus.stats.pending_takeover ?? 0);
   const rawTickerText = resolved.ticker;
   const normalizedStatusLabel = statusText.trim();
   const normalizedTicker = rawTickerText.trim();
@@ -494,6 +522,7 @@ export function HudBarApp({
           </span>
         )}
         <span>简历均耗 <b>{health?.average == null ? '—' : health.average + ' 秒'}</b></span>
+        <span title="本轮相邻两次成功招呼的平均间隔，包含回复、筛选和暂停时间。成功招呼两人后显示。">招呼均耗 <b>{health?.greeting_average == null ? '—' : health.greeting_average + ' 秒'}</b></span>
         <span>回复成功率 <b>{health?.rate == null ? '—' : health.rate + '%'}</b></span>
         <span>待回复 <b>{health?.pending ?? '—'}</b></span>
         <span>异常 <b>{health?.errors ?? '—'}</b></span>
@@ -579,10 +608,10 @@ export function HudBarApp({
           className={`hud-btn ${isCriticalAlert ? 'hud-btn--alert' : 'hud-btn--primary'}`}
           disabled={busy !== null}
           onClick={() => void handleRestorePrimary()}
-          title={isCriticalAlert ? '将 BOSS 召回主屏处理异常' : runStatus.on_secondary_display ? '切回主屏并恢复侧栏' : '显示 BOSS 窗口、任务栏图标和托管侧栏'}
+          title={isCriticalAlert ? '将 BOSS 召回主屏处理异常' : sendToBackground ? '将 BOSS 转入后台运行' : '切回主屏并恢复 BOSS 窗口和侧栏'}
         >
           {isCriticalAlert ? <RotateCcw size={11} /> : <Monitor size={11} />}
-          <span>{isCriticalAlert ? '召回主屏处理' : runStatus.on_secondary_display ? '切回主屏' : '前台运行'}</span>
+          <span>{isCriticalAlert ? '召回主屏处理' : sendToBackground ? '后台运行' : '切回前台'}</span>
         </button>
       </div>
     </div>

@@ -204,6 +204,8 @@ class ChatLayoutTests(unittest.TestCase):
                 adapter.ensure_chat_page = lambda: {"ok": True, "previous_module": "chat"}
                 adapter.read_unread_chat_badge = lambda **_kw: 0
                 platform = _FakePlatformForReply()
+                # The desktop adapter only journals submissions for an authenticated owner.
+                platform.candidate_name_scope = lambda: "synthetic-platform-owner"
                 logs = []
                 root = Path(tmp)
                 controller = ear.ElectronAutoReplyController(
@@ -215,7 +217,10 @@ class ChatLayoutTests(unittest.TestCase):
                 controller.boss_job_recruiting_status = lambda title: title == "装配检验员"
                 if preview == "现在还在招聘吗？":
                     controller.boss_job_recruiting_status = lambda _title: None
-                    self.assertEqual(controller.force_reply_current_dialog(preview_only=True)["action"], "manual")
+                    before = state["submit_clicks"]
+                    rejected = controller.force_reply_current_dialog(preview_only=True)
+                    self.assertEqual((rejected["action"], rejected["reason"]), ("skipped", "reply_policy_blocked"))
+                    self.assertEqual(state["submit_clicks"], before)
                     controller.boss_job_recruiting_status = lambda title: title == "装配检验员"
                 self.assertEqual(adapter.scan_chat_conversations()[0]["candidate_name"], "样例甲")
                 logs.clear()
@@ -255,7 +260,10 @@ class ChatLayoutTests(unittest.TestCase):
                     self.assertEqual({q["job_id"] for q in platform.kb_queries}, {223})
                 row._children[3].CurrentName = "装配检验员主管"
                 count = len(platform.kb_queries)
-                self.assertEqual(controller.force_reply_current_dialog(preview_only=True)["action"], "manual")
+                before = state["submit_clicks"]
+                rejected = controller.force_reply_current_dialog(preview_only=True)
+                self.assertEqual((rejected["action"], rejected["reason"]), ("skipped", "job_closed"))
+                self.assertEqual(state["submit_clicks"], before)
                 self.assertEqual(len(platform.kb_queries), count)
 
     def test_selected_row_without_title_hands_off_and_records_parser_reason(self):

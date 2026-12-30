@@ -1,3 +1,5 @@
+import { mergeKnowledgeStatus } from './lib/knowledgeStatus';
+import { StartupSession, type LoginStart, type StartupData } from './lib/startupCheck';
 import { resetTour } from './components/HostingTour';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -21,7 +23,6 @@ import type {
   HealthLevel,
   HostInfo,
   JobSummary,
-  LogEntry,
   PlatformStatusResult,
   ReplyQueueEvent,
   RunStatusResult,
@@ -48,9 +49,10 @@ import { OnboardingBanner } from './components/OnboardingBanner';
 import { PlatformAuthGate } from './components/PlatformAuthGate';
 import { waitForBossWindow } from './components/waitForBossWindow';
 import { HostingTab } from './components/HostingTab';
-import { GreetingTab, type GreetingSubTab } from './components/GreetingTab';
+import { GreetingTab, type GreetingView } from './components/GreetingTab';
 import { ReplyTab } from './components/ReplyTab';
 import { SettingsTab } from './components/SettingsTab';
+import { createLogFeed } from './lib/logFeed';
 import {
   ErrorReportModal,
   buildErrorReportPrefillFromToast,
@@ -150,8 +152,11 @@ const DEFAULT_PLATFORM_STATUS: PlatformStatusResult = {
 };
 
 export function App(): React.JSX.Element {
+  const [mappingRequest, setMappingRequest] = useState<{ account: string; title: string; serial: number } | null>(null);
+  const [issueRevision, setIssueRevision] = useState(0);
+  const refreshIssues = useCallback(() => setIssueRevision(n => n + 1), []);
   const [activeTab, setActiveTab] = useState<TabKey>('hosting');
-  const [greetingSubTab, setGreetingSubTab] = useState<GreetingSubTab>('records');
+  const [greetingView, setGreetingView] = useState<{ account: string; view: GreetingView } | null>(null);
   const [hudVisible, setHudVisible] = useState<boolean>(false);
   const [bossWindow, setBossWindow] = useState<BossWindowEvent>(DEFAULT_BOSS_WINDOW);
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
@@ -176,7 +181,7 @@ export function App(): React.JSX.Element {
   const [selectedJobId, setSelectedJobId] = useState<string>('');
   const [replyQueue, setReplyQueue] = useState<ReplyQueueEvent>(DEFAULT_REPLY_QUEUE);
   const [recordAccess, setRecordAccess] = useState<{ platform: string; account: string; takeoverCount: number }>();
-  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logFeed] = useState(createLogFeed);
   const [activeAlert, setActiveAlert] = useState<ActiveAlert | null>(null);
   const [alertBusyAction, setAlertBusyAction] = useState<AlertBusyAction>(null);
   const [resumeRejectedMessage, setResumeRejectedMessage] = useState<string | null>(null);
@@ -257,6 +262,9 @@ export function App(): React.JSX.Element {
     }, level === 'error' ? 6000 : 4200);
   }, []);
 
+  // Session scope survives a remount when the native BOSS account changes.
+  const startupSelfCheckStarted = useRef(false);
+  const [startupSession] = useState(() => new StartupSession());
   const startupUpdateStarted = useRef(false);
   useEffect(() => {
     if (!isTauriRuntime() || !hostInfo?.sidecar_connected || startupUpdateStarted.current) return;
@@ -367,7 +375,6 @@ export function App(): React.JSX.Element {
       if (!active) return;
       const platPromise = ipc.platformStatus().catch(() => null);
       const otherPromises = Promise.allSettled([
-        ipc.configGet(),
         ipc.jobsList(),
         ipc.runStatus(),
         ipc.getAnomalyStatus(),
@@ -391,35 +398,9 @@ export function App(): React.JSX.Element {
       if (!active || !resolvedPlat) return;
       setPlatformStatus(resolvedPlat);
       setPlatformStatusReady(true);
-      const hydratedGuest = resolvedPlat.is_guest || resolvedPlat.user?.role === 'guest';
-      if (resolvedPlat.authenticated && !hydratedGuest) {
-        void ipc
-          .platformSelectorCatalog()
-          .then((cat) => {
-            if (active) setSelectorCatalog(cat);
-          })
-          .catch(() => {
-            // Keep UI responsive even if catalog fetch fails transiently.
-          });
-        void ipc
-          .platformDailyMappings()
-          .then((dm) => {
-            if (active && dm.items.length > 0) {
-              setPlatformStatus((prev) => ({
-                ...prev,
-                daily_mappings: dm.items,
-                active_mapping: dm.active_mapping ?? prev.active_mapping,
-              }));
-            }
-          })
-          .catch(() => {
-            // Ignore transient mapping sync errors on bootstrap.
-          });
-      }
       setPlatformHydrated(true);
 
       const [
-        cfgRes,
         jobsRes,
         statusRes,
         anomalyRes,
@@ -435,7 +416,6 @@ export function App(): React.JSX.Element {
         const prepared = updStatRes.value.prepared_update ?? updStatRes.value.last_check;
         if (prepared) setUpdateState(prepared);
       }
-      if (cfgRes.status === 'fulfilled') setConfig(cfgRes.value);
       if (jobsRes.status === 'fulfilled') {
         setJobs(jobsRes.value);
         if (jobsRes.value.length > 0) {
@@ -459,7 +439,7 @@ export function App(): React.JSX.Element {
       if (hydratedAlert && (!hydratedAlert.acknowledged || hydratedAlert.requires_manual_resume)) {
         setActiveAlert(hydratedAlert);
       }
-      if (logRes.status === 'fulfilled') setLogs(logRes.value);
+      if (logRes.status === 'fulfilled') logFeed.seed(logRes.value);
     };
 
     void bootstrap();
@@ -516,10 +496,11 @@ export function App(): React.JSX.Element {
         },
         onLog: (entry) => {
           if (active) {
-            setLogs((prev) => [...prev.slice(-119), entry]);
+            logFeed.append(entry);
             if (entry.stage === 'platform' && entry.message.includes('session_invalid')) {
               void ipc.platformStatus().then((status) => {
                 if (!active || status.authenticated) return;
+                startupSession.reset();
                 setSelectorCatalog(null);
                 setPlatformStatus(status);
               }).catch(() => {});
@@ -566,7 +547,8 @@ export function App(): React.JSX.Element {
               if (!['downloading', 'verifying'].includes(progress.stage)) return prev;
               const amount = progress.total_bytes ? progress.percent + '%' : (progress.downloaded_bytes / 1048576).toFixed(1) + ' MB';
               return { ...prev, status: progress.stage, progress, message: progress.stage === 'verifying'
-                ? '正在校验安装包' : (progress.use_alternate ? 'GitHub 备用线路 ' : progress.route === 'github' ? 'GitHub 下载 ' : '平台直连下载 ') + amount };
+                ? '正在校验安装包' : progress.selecting_route ? '正在选择最快线路…'
+                : (progress.switch_count ? '已换线 · ' : '') + (progress.use_alternate ? '镜像下载 ' : progress.route === 'github' ? 'GitHub 下载 ' : '平台直连下载 ') + amount };
             });
           }
           const version = upd.latest_version || upd.version;
@@ -692,6 +674,17 @@ export function App(): React.JSX.Element {
   }, [activeAlert?.code, notify]);
 
   const handleResumeHosting = useCallback(async () => {
+    const reviewMessage = (reason: string) => {
+      const messages: Record<string, string> = {
+        human_verification_required: '页面仍存在人机验证，请完成验证后再试',
+        window_lost: '仍未检测到可见的 BOSS 窗口，请先唤起或打开 BOSS 客户端后再试',
+        login_expired: '请先登录 BOSS，进入工作台后再试',
+        boss_app_error: 'BOSS 客户端仍有异常弹窗，请处理后再试',
+
+        workbench_unconfirmed: '还没读到完整的 BOSS 工作台，请等推荐或聊天页加载完成后再试',
+      };
+      return messages[reason] ?? '尚未确认 BOSS 工作台已恢复，请检查页面后重试';
+    };
     setAlertBusyAction('resume');
     setResumeRejectedMessage(null);
     try {
@@ -712,18 +705,11 @@ export function App(): React.JSX.Element {
         rawMsg.includes('-32021') ||
         rawMsg.includes('human_verification_required')
       ) {
-        const isCaptcha =
-          rawMsg.includes('human_verification_required') ||
-          activeAlert?.code === 'human_verification_required';
-        const isWindowLost =
-          rawMsg.includes('window_lost') || activeAlert?.code === 'window_lost';
-        setResumeRejectedMessage(
-          isCaptcha
-            ? '页面仍存在人机验证，请完成验证后再试'
-            : isWindowLost
-              ? '仍未检测到可见的 BOSS 窗口，请先唤起或打开 BOSS 客户端后再试'
-              : '页面异常仍未解除，请先处理 BOSS 客户端后再试',
-        );
+        // A completed challenge can lead to a login page or another alert.
+        // Describe this inspection, never the banner that preceded the click.
+        const reason = rawMsg.match(/anomaly_still_active:([a-z_]+)/)?.[1] ??
+          (rawMsg.includes('human_verification_required') ? 'human_verification_required' : '');
+        setResumeRejectedMessage(reviewMessage(reason));
       } else if (rawMsg.includes('no_active_run')) {
         try {
           const check = await ipc.getAnomalyStatus({
@@ -732,13 +718,7 @@ export function App(): React.JSX.Element {
           });
           if (check.active_alert) {
             setActiveAlert(normalizeHealthAlert(check.active_alert));
-            setResumeRejectedMessage(
-              check.active_alert.code === 'human_verification_required'
-                ? '页面仍存在人机验证，请完成验证后再试'
-                : check.active_alert.code === 'window_lost'
-                  ? '仍未检测到可见的 BOSS 窗口，请先唤起或打开 BOSS 客户端后再试'
-                  : '页面异常仍未解除，请先处理 BOSS 客户端后再试',
-            );
+            setResumeRejectedMessage(reviewMessage(check.review_code ?? check.active_alert.code));
           } else {
             setActiveAlert(null);
             setResumeRejectedMessage(null);
@@ -755,7 +735,7 @@ export function App(): React.JSX.Element {
     } finally {
       setAlertBusyAction(null);
     }
-  }, [activeAlert, notify]);
+  }, [notify]);
 
   const handleAcknowledgeAlert = useCallback(async () => {
     const code = activeAlert?.code;
@@ -771,9 +751,56 @@ export function App(): React.JSX.Element {
     }
   }, [activeAlert]);
 
+  // Poll only readiness. Never fetch BOSS jobs or replace the user's mapping/configuration drafts.
+  useEffect(() => {
+    if (!selectorCatalog || !platformStatus.authenticated || platformStatus.offline_mode ||
+        platformStatus.is_guest || platformStatus.user?.role === 'guest') return;
+    let stopped = false;
+    let busy = false;
+    let last = 0;
+    const refresh = async () => {
+      if (stopped || busy || document.hidden || Date.now() - last < 5000) return;
+      busy = true;
+      last = Date.now();
+      try {
+        const { items } = await ipc.platformKnowledgeStatus();
+        if (!stopped && Array.isArray(items)) {
+          setSelectorCatalog(current => current === selectorCatalog ? mergeKnowledgeStatus(current, items) : current);
+        }
+      } catch {
+        // Keep the last known state on transient network errors and retry next tick.
+      } finally {
+        busy = false;
+      }
+    };
+    const timer = window.setInterval(refresh, 30000);
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [selectorCatalog, platformStatus.authenticated, platformStatus.offline_mode, platformStatus.is_guest,
+      platformStatus.user?.id, platformStatus.user?.role]);
+
   const refreshSelectorCatalog = useCallback(async () => {
+    const read = startupSession.beginRead(false);
     const cat = await ipc.platformSelectorCatalog();
-    setSelectorCatalog(cat);
+    const accepted = read.accept({ selector_catalog: cat });
+    if (accepted.selector_catalog) setSelectorCatalog(accepted.selector_catalog);
+  }, [startupSession]);
+
+  const applyStartupData = useCallback(({ selector_catalog, daily_mappings }: StartupData) => {
+    if (selector_catalog) setSelectorCatalog(selector_catalog);
+    if (daily_mappings?.items.length) {
+      setPlatformStatus(prev => ({
+        ...prev,
+        daily_mappings: daily_mappings.items,
+        active_mapping: daily_mappings.active_mapping ?? prev.active_mapping,
+      }));
+    }
   }, []);
 
   const refreshConfigSnapshot = useCallback(() => {
@@ -786,48 +813,36 @@ export function App(): React.JSX.Element {
   }, []);
 
   const handlePlatformAuthenticated = useCallback(
-    async (next: PlatformStatusResult, options?: { autoLaunchBoss: boolean }) => {
+    async (next: PlatformStatusResult, options?: { autoLaunchBoss: boolean; login?: LoginStart }) => {
+      const authenticated = performance.now();
       const guestFlag = Boolean(next.is_guest || next.user?.role === 'guest');
       if (next.authenticated && !guestFlag) {
         const shouldLaunchBoss =
           options?.autoLaunchBoss ?? next.login_prefs?.auto_launch_boss ?? true;
-        const dock = await waitForBossWindow(ipc, shouldLaunchBoss);
+        const dock = await waitForBossWindow(ipc, shouldLaunchBoss ? 'startup' : false);
+        startupSelfCheckStarted.current = false;
+        startupSession.reset({ login: options?.login, authenticated, dockReady: performance.now() });
+        setSelectorCatalog(null);
+        setPublishedJobs([]);
+        setPublishedJobsMeta(null);
         applyBossWindowEvent(dock);
+      } else {
+        startupSession.reset();
       }
       setPlatformStatus(next);
       setShowAuthGateOverride(false);
-      refreshConfigSnapshot();
-      if (!guestFlag) {
-        void ipc
-          .platformSelectorCatalog()
-          .then((cat) => setSelectorCatalog(cat))
-          .catch(() => {
-            // User can retry from selector card.
-          });
-        void ipc
-          .platformDailyMappings()
-          .then((dm) => {
-            if (dm.items.length > 0) {
-              setPlatformStatus((prev) => ({
-                ...prev,
-                daily_mappings: dm.items,
-                active_mapping: dm.active_mapping ?? prev.active_mapping,
-              }));
-            }
-          })
-          .catch(() => {});
-      }
     },
-    [refreshConfigSnapshot],
+    [startupSession, applyBossWindowEvent],
   );
 
   const handlePlatformOffline = useCallback(
     (next: PlatformStatusResult) => {
+      startupSession.reset();
+      setSelectorCatalog(null);
       setPlatformStatus(next);
       setShowAuthGateOverride(false);
-      refreshConfigSnapshot();
     },
-    [refreshConfigSnapshot],
+    [startupSession],
   );
 
   const handlePlatformStatusUpdated = useCallback(
@@ -841,6 +856,7 @@ export function App(): React.JSX.Element {
   const handlePlatformLogout = useCallback(async () => {
     try {
       const next = await ipc.platformLogout();
+      startupSession.reset();
       setPlatformStatus(next);
       setSelectorCatalog(null);
       setShowAuthGateOverride(false);
@@ -849,9 +865,10 @@ export function App(): React.JSX.Element {
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
     }
-  }, [notify, refreshConfigSnapshot]);
+  }, [notify, refreshConfigSnapshot, startupSession]);
 
   const handleMappingConfirmed = useCallback((mapping: DailyMappingResult) => {
+    startupSession.mappingChanged();
     setPlatformStatus((prev) => {
       const nextDaily = Array.isArray(mapping.daily_mappings)
         ? mapping.daily_mappings
@@ -868,7 +885,7 @@ export function App(): React.JSX.Element {
         active_wordbook: mapping.effective_wordbook ?? prev.active_wordbook ?? null,
       };
     });
-  }, []);
+  }, [startupSession]);
 
   const handleRefreshEffectiveWordbook = useCallback(async () => {
     const wb = await ipc.platformEffectiveWordbook();
@@ -901,20 +918,20 @@ export function App(): React.JSX.Element {
               nextStats.takeover = 0;
             }
             if (scope === 'all' || scope === 'reply') {
-              nextStats.pending_takeover = 0;
+              nextStats.pending_takeover_unread = 0;
             }
             return { ...prev, stats: nextStats };
           });
         }
         if (scope === 'all' || scope === 'reply') {
-          setRecordAccess((prev) => (prev ? { ...prev, takeoverCount: 0 } : prev));
+          setRecordAccess((prev) => (prev ? { ...prev, takeoverCount: res.remaining_reply_takeovers ?? 0 } : prev));
         }
         const label =
           scope === 'greeting'
             ? '已清空招呼转人工提醒'
             : scope === 'reply'
-              ? '已清空回复待接管提醒'
-              : '已清空全部转人工提醒';
+              ? '已清空提醒，未解决的岗位和回执仍在待人工'
+              : '已清空提醒，未解决的岗位和回执仍可在待接管查看';
         notify(label, 'info');
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), 'error');
@@ -986,7 +1003,7 @@ export function App(): React.JSX.Element {
   );
 
   const handleOpenGreetingRecords = useCallback(() => {
-    setGreetingSubTab('records');
+    setGreetingView(prev => prev && { ...prev, view: { ...prev.view, subTab: 'records' } });
     setActiveTab('greeting');
   }, []);
 
@@ -1027,7 +1044,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '1.6.80';
+  const appVersion = hostInfo?.app_version ?? '1.6.112';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1039,6 +1056,9 @@ export function App(): React.JSX.Element {
   const recordsNative = recordAccess?.platform === recordsPlatform ? recordAccess.account : '';
   const takeoverCount = recordAccess?.platform === recordsPlatform ? recordAccess.takeoverCount : 0;
   const recordsAccount = JSON.stringify([recordsPlatform, recordsNative]);
+  const rememberGreetingView = useCallback((view: GreetingView) => {
+    setGreetingView({ account: recordsAccount, view });
+  }, [recordsAccount]);
   const [hostingAccountEpoch, setHostingAccountEpoch] = useState(0);
   useEffect(() => {
     let stopped = false;
@@ -1056,17 +1076,18 @@ export function App(): React.JSX.Element {
       const changed = account !== previous;
       if (changed) {
         previous = account;
-        setRecordAccess({ platform: recordsPlatform, account, takeoverCount: 0 });
+        setRecordAccess(prev => prev?.account === account && prev.platform === recordsPlatform
+          ? prev : { platform: recordsPlatform, account, takeoverCount: 0 });
       }
       if (account && (changed || Date.now() >= nextCountRefresh)) {
         const [status, rows] = await Promise.all([
           changed ? ipc.runStatus().catch(() => null) : null,
-          ipc.replyTakeoversList(account).catch(() => []),
+          ipc.replyTakeoversList(account).catch(() => null),
         ]);
         const confirmed = await ipc.recordsAccount().catch(() => '');
         if (stopped) return;
         if (confirmed === account) {
-          setRecordAccess({ platform: recordsPlatform, account, takeoverCount: rows.length });
+          if (rows) setRecordAccess({ platform: recordsPlatform, account, takeoverCount: rows.length });
           nextCountRefresh = Date.now() + 5000;
           if (status?.records_account === account) {
             setRunStatus((current) => normalizeRunStatus({ ...status }, current));
@@ -1080,7 +1101,7 @@ export function App(): React.JSX.Element {
     }
     void refreshRecordAccess();
     return () => { stopped = true; clearTimeout(timer); };
-  }, [recordsPlatform]);
+  }, [recordsPlatform, issueRevision]);
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -1277,7 +1298,7 @@ export function App(): React.JSX.Element {
       </nav>
 
       {/* Main Scrollable Content */}
-      <main className="drawer-body">
+      <main className="drawer-body" data-active-tab={activeTab}>
         {!effectiveConfigured && activeTab !== 'settings' && (
           <OnboardingBanner onGoToSettings={() => setActiveTab('settings')} />
         )}
@@ -1285,6 +1306,10 @@ export function App(): React.JSX.Element {
         {/* Keep the self-check result and subscription alive while viewing other tabs. */}
         <div style={{ display: activeTab === 'hosting' ? 'contents' : 'none' }}>
           <HostingTab
+            startupSelfCheckStarted={startupSelfCheckStarted}
+            startupSession={startupSession}
+            onStartupData={applyStartupData}
+            onConfigLoaded={setConfig}
             key={recordsPlatform + ':' + hostingAccountEpoch}
             enableTour={!isStrip && activeTab === 'hosting' && isTauriRuntime() && !activeAlert}
             recordsAccount={recordsNative}
@@ -1298,6 +1323,8 @@ export function App(): React.JSX.Element {
             publishedJobsMeta={publishedJobsMeta}
             hudVisible={hudVisible}
             takeoverCount={takeoverCount}
+            mappingRequest={mappingRequest?.account === recordsAccount ? mappingRequest : undefined}
+            onIssueChange={refreshIssues}
             onClearManualReminders={handleClearManualReminders}
             onToggleHudBar={handleToggleHudBar}
             onOpenGreetingRecords={handleOpenGreetingRecords}
@@ -1318,7 +1345,8 @@ export function App(): React.JSX.Element {
           <GreetingTab
             key={recordsAccount}
             recordsAccount={recordsNative}
-            initialSubTab={greetingSubTab}
+            savedView={greetingView?.account === recordsAccount ? greetingView.view : undefined}
+            onViewChange={rememberGreetingView}
             runStatus={runStatus}
             jobs={jobs}
             selectedJobId={selectedJobId}
@@ -1340,6 +1368,11 @@ export function App(): React.JSX.Element {
         {activeTab === 'reply' && (
           <ReplyTab
             key={recordsAccount}
+            onConfigureMapping={title => {
+              setMappingRequest({ account: recordsAccount, title, serial: Date.now() });
+              setActiveTab('hosting');
+            }}
+            onIssueChange={refreshIssues}
             recordsAccount={recordsNative}
             replyQueue={replyQueue}
             isGuestOnline={Boolean(
@@ -1366,7 +1399,7 @@ export function App(): React.JSX.Element {
               }
             } : undefined}
             config={config}
-            logs={logs}
+            logFeed={logFeed}
             platformStatus={platformStatus}
             hostInfo={hostInfo}
             updateState={updateState}

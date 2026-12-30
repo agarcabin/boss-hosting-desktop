@@ -80,6 +80,12 @@ def validate_followup_date_range(value: Any) -> str:
     raise ValueError("invalid_followup_date_range")
 
 
+def validate_followup_interval_hours(value: Any) -> int:
+    if type(value) is not int or not 1 <= value <= 168:
+        raise ValueError("invalid_followup_interval_hours")
+    return value
+
+
 def validate_followup_at_time(value: Any) -> str:
     norm = str(value or "").strip()
     if not _FOLLOWUP_AT_TIME_RE.fullmatch(norm):
@@ -99,7 +105,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "boss_window_lost_check_enabled": True,
     "exit_with_boss": True,
     "keep_awake": True,
-    "prevent_lock": False,
+    "prevent_lock": True,
     "background_hosting": False,
     "secondary_hosting": False,
     "smart_background": True,
@@ -118,6 +124,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "followup_after_greeting": True,
     "followup_at_time_enabled": False,
     "followup_at_time": "18:00",
+    "followup_interval_enabled": False,
+    "followup_interval_hours": 2,
 }
 
 SENSITIVE_KEYS = frozenset(secrets_dpapi.SECRET_FIELDS)
@@ -501,6 +509,8 @@ class LocalDesktopConfigProvider(ConfigProvider):
                 current[key] = normalize_llm_model(value)
             elif key == "followup_date_range":
                 current[key] = validate_followup_date_range(value)
+            elif key == "followup_interval_hours":
+                current[key] = validate_followup_interval_hours(value)
             elif key == "followup_at_time":
                 current[key] = validate_followup_at_time(value)
             elif key in (
@@ -516,6 +526,7 @@ class LocalDesktopConfigProvider(ConfigProvider):
                 "followup_before_greeting",
                 "followup_after_greeting",
                 "followup_at_time_enabled",
+                "followup_interval_enabled",
             ):
                 current[key] = bool(value)
             else:

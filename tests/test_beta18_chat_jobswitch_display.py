@@ -287,6 +287,25 @@ class Beta18ChatJobSwitchDisplayTests(unittest.TestCase):
                 srv._rpc_reply_conversation_detail({"records_account": "wrong-account"})
             self.assertEqual(ctx.exception.message, "records_identity_changed")
 
+    def test_dashboard_chat_never_joins_same_name_and_job(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            srv = _make_b18_server(Path(td), boss=_DummyBossForRecords("acct-synth-02"))
+            self.addCleanup(srv.shutdown)
+            _, _, owner = srv._business_record_access(strict=True, require_native=True)
+            for suffix in ("a", "b"):
+                srv.auto_reply_controller.record_conversation_messages(
+                    messages=[{"client_message_id": "id-" + suffix, "direction": "candidate",
+                               "content": "模拟内容-" + suffix, "sent_at": "2026-12-20T01:00:00+08:00"}],
+                    conv_id="composite:" + suffix, candidate_name="样例同名", job_title="样例岗位",
+                    record_owner=owner)
+            params = {"candidate_name": "样例同名", "job_title": "样例岗位", "record_id": "record-a",
+                      "records_account": owner, "conversation_id": "composite:a"}
+            detail = srv._rpc_reply_conversation_detail(params)
+            self.assertEqual([row["content"] for row in detail["messages"]], ["模拟内容-a"])
+            params.pop("conversation_id")
+            self.assertFalse(srv._rpc_reply_conversation_detail(params)["messages"])
+            self.assertEqual(srv._cloud_fetch_calls, 0)
+
     def test_reply_conversation_detail_degrades_gracefully_when_cloud_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -545,8 +564,8 @@ class Beta18ChatJobSwitchDisplayTests(unittest.TestCase):
         self.assertEqual(calls[-1], ("ShowWindow", (3,)))
 
     def test_beta_version_alignment(self) -> None:
-        expected = "1.6.80"
-        expected_manifest = "1.6.80.0"
+        expected = "1.6.112"
+        expected_manifest = "1.6.112.0"
         pkg = json.loads((REPO_ROOT / "apps/desktop/package.json").read_text(encoding="utf-8"))
         tauri_conf = json.loads((REPO_ROOT / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
         eng_ver = json.loads((REPO_ROOT / "engine/version.json").read_text(encoding="utf-8"))

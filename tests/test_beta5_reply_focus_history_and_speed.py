@@ -479,7 +479,7 @@ class Beta5SpeedOptimizationTests(unittest.TestCase):
         rec_doc.raw_children.append(_Node(be.CT_TEXT, name="选择原因，推荐更合适牛人"))
         self.assertTrue(adapter.has_resume_rejection_prompt())
 
-    def test_close_resume_overlay_uses_fast_fallback_on_uia_dispatch_error(self):
+    def test_close_resume_overlay_rechecks_without_reclick_on_uncertain_dispatch(self):
         tick = [0.0]
         close_btn = _Node(be.CT_GROUP, name="关闭")
         ov = be.ResumeOverlay(
@@ -498,28 +498,40 @@ class Beta5SpeedOptimizationTests(unittest.TestCase):
             coworker_tab=None,
             candidate_name="样例甲",
         )
-        closed_flag = [False]
+        class ProbeBoss(SimpleNamespace):
+            def probe_resume_dialog(self):
+                return self.probe()
 
-        def fallback(_ov):
-            closed_flag[0] = True
-            return True
-
-        boss = SimpleNamespace(
-            extract_resume_overlay=lambda: None if closed_flag[0] else ov,
-            dispatch_action_once=Mock(side_effect=be.BossElectronError("uia3_action_dispatch_failed:-2147220992")),
-            dismiss_resume_overlay_fallback=Mock(side_effect=fallback),
-        )
-        loop = egl.ElectronGreetingLoop.__new__(egl.ElectronGreetingLoop)
-        loop.boss = boss
-        loop.config = SimpleNamespace(close_overlay_timeout_s=4.0, poll_interval_s=0.1)
-        loop._pre_action_gate = lambda **_kw: None
-        loop._monotonic = lambda: tick[0]
-        loop._sleep = lambda dt: tick.__setitem__(0, tick[0] + dt)
-
-        self.assertTrue(loop._close_resume_overlay(ov))
-        boss.dismiss_resume_overlay_fallback.assert_called_once()
-        # Fast fallback triggers in <= 0.45s instead of waiting 1.5s!
-        self.assertLessEqual(tick[0], 0.45)
+        # A COM error can arrive after the click was delivered. Verify the
+        # original surface twice, and hold the next round if the modal persists.
+        for cleared in (True, False):
+            with self.subTest(cleared=cleared):
+                tick[0] = 0.0
+                boss = ProbeBoss(
+                    bound_window=SimpleNamespace(hwnd=41),
+                    bound_layers=SimpleNamespace(recommend_frame=_Node(be.CT_DOCUMENT), resume_frame=None),
+                    probe=Mock(side_effect=[ov.dialog_element] + (
+                        [None, None] if cleared else [ov.dialog_element] * 4)),
+                    resume_control_current=Mock(return_value=True),
+                    detect_state=Mock(return_value={"state": "workbench_ready", "active_module": "recommend"}),
+                    dispatch_action_once=Mock(side_effect=be.BossElectronError("uia3_action_dispatch_failed:-2147220992")),
+                    dismiss_resume_overlay_fallback=Mock(),
+                )
+                loop = egl.ElectronGreetingLoop.__new__(egl.ElectronGreetingLoop)
+                loop.boss = boss
+                loop.config = SimpleNamespace(close_overlay_timeout_s=4.0, poll_interval_s=0.1)
+                loop._pre_action_gate = lambda **_kw: None
+                loop._pre_read_gate = lambda: None
+                loop._monotonic = lambda: tick[0]
+                loop._interruptible_sleep = lambda dt: tick.__setitem__(0, tick[0] + dt)
+                self.assertEqual(loop._close_resume_overlay(ov), cleared)
+                boss.dispatch_action_once.assert_called_once_with(close_btn)
+                boss.dismiss_resume_overlay_fallback.assert_not_called()
+                self.assertEqual(boss.detect_state.call_count, 2 if cleared else 4)
+                self.assertEqual(boss.probe.call_count, 3 if cleared else 5)
+                self.assertIs(loop._pending_close, None if cleared else ov)
+                self.assertEqual(loop._pending_close_hold, "" if cleared else "read_only")
+                self.assertLessEqual(tick[0], 0.45)
 
 
 if __name__ == "__main__":

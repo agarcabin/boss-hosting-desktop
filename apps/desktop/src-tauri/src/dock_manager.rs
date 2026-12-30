@@ -92,7 +92,54 @@ impl HoverLeave {
     }
 }
 
+// A short renewable lease keeps a lost WebView from overriding normal docking.
+// The state machine, pin choice and Windows extended styles remain untouched.
+#[derive(Default)]
+struct RestartWait {
+    id: String,
+    detached: bool,
+    until: Option<std::time::Instant>,
+    shown_for: Option<isize>,
+}
+
+impl RestartWait {
+    fn active(&self, now: std::time::Instant) -> bool {
+        self.until.is_some_and(|end| now < end)
+    }
+
+    fn set(&mut self, id: String, visible: bool, now: std::time::Instant) {
+        if visible {
+            if self.id != id || !self.active(now) {
+                self.shown_for = None;
+            }
+            self.id = id;
+            self.until = Some(now + std::time::Duration::from_secs(12));
+        } else if self.id == id {
+            *self = Self::default();
+        }
+    }
+
+    // Show once per replacement HWND. Never raise over unrelated applications on a timer.
+    fn needs_show(&mut self, boss: isize) -> bool {
+        self.shown_for.replace(boss) != Some(boss)
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum ReopenAction {
+    Panel,
+    AlreadyRequested,
+    Restore,
+    Wake(u32),
+    Background,
+}
+
 struct DockInner {
+    // An explicit second launch takes precedence over passive tray/minimize following.
+    // Keep the independent drawer accessible even if Electron cannot be awakened.
+    reopen_requested: Option<std::time::Instant>,
+    restart_wait: RestartWait,
     hover_leave: Option<HoverLeave>,
     sm: DockStateMachine,
     first_launch: BossFirstLaunchGuard,
@@ -151,6 +198,58 @@ impl DockInner {
         }
     }
 
+    #[cfg(windows)]
+    fn plan_reopen(
+        &mut self,
+        live: Option<&BossWindowSnapshot>,
+        masked: bool,
+        now: std::time::Instant,
+    ) -> ReopenAction {
+        if self.standalone_auth || self.bootstrap_hold || self.restart_wait.active(now) {
+            return ReopenAction::Panel;
+        }
+        if masked {
+            return ReopenAction::Background;
+        }
+        if let Some(snap) = live.filter(|s| s.is_visible && !s.is_iconic) {
+            self.last_snapshot = Some(snap.clone());
+            self.reopen_requested = None;
+            return ReopenAction::Panel;
+        }
+        self.user_hidden = false;
+        self.hover_leave = None;
+        if self.reopen_requested.is_some_and(|at| now.saturating_duration_since(at)
+            < std::time::Duration::from_secs(3))
+        {
+            return ReopenAction::AlreadyRequested;
+        }
+        self.reopen_requested = Some(now);
+        if live.is_some_and(|s| s.is_visible && s.is_iconic) {
+            return ReopenAction::Restore;
+        }
+        // A tray close may destroy the HWND. Never start a different BOSS client.
+        self.last_snapshot.as_ref().map_or(ReopenAction::Panel, |s| ReopenAction::Wake(s.pid))
+    }
+
+    #[cfg(windows)]
+    fn keep_reopened_panel(&mut self, live: Option<&BossWindowSnapshot>) -> bool {
+        if self.reopen_requested.is_none() {
+            return false;
+        }
+        if self.user_hidden || self.standalone_auth || self.bootstrap_hold {
+            self.reopen_requested = None;
+            return false;
+        }
+        let Some(snap) = live.filter(|s| s.is_visible && !s.is_iconic) else {
+            return true;
+        };
+        self.reopen_requested = None;
+        if self.sm.mode() == DockMode::DockedStrip || self.sm.mode() == DockMode::DetachedHidden {
+            self.sm.expand_drawer(Some(snap));
+        }
+        false
+    }
+
     // Separate tray linkage from the user's hide flag and from taskbar minimization.
     // A brief absence is normal when Electron swaps its login and workbench HWNDs.
     #[cfg(windows)]
@@ -174,6 +273,8 @@ impl DockInner {
 
     fn new() -> Self {
         Self {
+            reopen_requested: None,
+            restart_wait: RestartWait::default(),
             sm: DockStateMachine::new(),
             first_launch: BossFirstLaunchGuard::new(),
             hover_leave: None,
@@ -374,7 +475,7 @@ impl DockManager {
         let boss_snap = g
             .last_snapshot
             .clone()
-            .filter(|s| s.is_visible && !s.is_iconic);
+            .filter(|s| g.reopen_requested.is_none() && s.is_visible && !s.is_iconic);
         if let Some(ref snap) = boss_snap {
             g.floating_visible = false;
             let (placement, restore_opt) = g.sm.expand_drawer(Some(snap));
@@ -432,6 +533,7 @@ impl DockManager {
             .map_err(|_| "dock manager lock poisoned".to_string())?;
         g.bootstrap_hold = false;
         g.bootstrap_shown = false;
+        g.reopen_requested = None;
         g.user_hidden = false;
         let sidebar_hwnd = g.sidebar_hwnd;
         let boss_snap = g.last_snapshot.clone();
@@ -583,6 +685,16 @@ impl DockManager {
         Ok(())
     }
 
+    pub fn set_restart_wait_visible(&self, id: String, visible: bool, detached: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.restart_wait.set(id, visible, std::time::Instant::now());
+            if visible {
+                g.restart_wait.detached = detached;
+            }
+        }
+        self.signal_reconcile();
+    }
+
     pub fn startup_workbench_ready(&self, pid: u32, hwnd: isize) {
         if let Ok(mut g) = self.inner.lock() {
             if g.standalone_auth || g.bootstrap_hold || g.user_hidden {
@@ -640,7 +752,7 @@ impl DockManager {
             .inner
             .lock()
             .map_err(|_| "dock manager lock poisoned".to_string())?;
-        if g.standalone_auth {
+        if g.standalone_auth || g.restart_wait.active(std::time::Instant::now()) {
             return Ok(g.last_event.clone());
         }
         let boss_snap = g.last_snapshot.clone();
@@ -695,6 +807,7 @@ impl DockManager {
             g.first_launch.mark_user_override();
         } else if mode == DockMode::DetachedHidden {
             g.user_hidden = true;
+            g.reopen_requested = None;
             g.floating_visible = false;
             g.first_launch.mark_user_override();
         }
@@ -796,7 +909,7 @@ impl DockManager {
             .inner
             .lock()
             .map_err(|_| "dock manager lock poisoned".to_string())?;
-        if g.standalone_auth {
+        if g.standalone_auth || g.restart_wait.active(std::time::Instant::now()) {
             return Ok(None);
         }
         let boss_snap = g.last_snapshot.clone();
@@ -831,7 +944,7 @@ impl DockManager {
             .inner
             .lock()
             .map_err(|_| "dock manager lock poisoned".to_string())?;
-        if g.standalone_auth || g.focus_input_mode {
+        if g.standalone_auth || g.focus_input_mode || g.restart_wait.active(std::time::Instant::now()) {
             return Ok(None);
         }
         let boss_snap = g.last_snapshot.clone();
@@ -896,6 +1009,40 @@ impl DockManager {
         Ok(())
     }
 
+    // Called on the existing single-instance listener, never on the WebView thread.
+    #[cfg(windows)]
+    pub fn prepare_second_launch(&self) -> &'static str {
+        let (_, live) = win_imp::find_boss_main_window();
+        let action = {
+            let Ok(mut g) = self.inner.lock() else { return "unavailable" };
+            let masked = live.as_ref().or(g.last_snapshot.as_ref())
+                .is_some_and(win_imp::background_masked);
+            g.plan_reopen(live.as_ref(), masked, std::time::Instant::now())
+        };
+        // activate_existing_client requests focus through this manager. Release the
+        // mutex before doing process checks, dispatching Electron or sending messages.
+        match action {
+            ReopenAction::Background => "background",
+            ReopenAction::Panel => "panel",
+            ReopenAction::AlreadyRequested => "pending",
+            ReopenAction::Restore => {
+                if live.as_ref().is_some_and(win_imp::restore_minimized_boss) {
+                    self.request_boss_launch_focus();
+                    "restore"
+                } else {
+                    "panel_only"
+                }
+            }
+            ReopenAction::Wake(pid) => {
+                if win_imp::activate_existing_client(self, Some(pid), None).is_ok() {
+                    "tray_wake"
+                } else {
+                    "panel_only"
+                }
+            }
+        }
+    }
+
     pub fn request_boss_launch_focus(&self) {
         #[cfg(windows)]
         if let Ok(mut g) = self.inner.lock() {
@@ -904,12 +1051,23 @@ impl DockManager {
         self.signal_reconcile();
     }
 
+    #[cfg(windows)]
+    pub fn launch_verified_boss(&self, path: &Path, startup: bool) -> Result<String, String> {
+        // The user or the client daemon may have reopened it while the event was in transit.
+        win_imp::launch_or_wake_boss_client(self, Some(path), startup)
+    }
+
+    #[cfg(windows)]
+    pub fn wake_verified_tray(&self, pid: u32, birth: u64, path: &Path) -> Result<(), String> {
+        win_imp::activate_existing_client(self, Some(pid), Some((birth, path)))
+    }
+
     /// Wake or launch the BOSS official desktop client using Electron single-instance protocol.
     /// Reuses an existing visible/iconic BOSS window when present to avoid duplicate-instance dialogs.
-    pub fn wake_boss_client(&self, smart: bool) -> Result<String, String> {
+    pub fn wake_boss_client(&self, startup: bool) -> Result<String, String> {
         #[cfg(windows)]
         {
-            win_imp::launch_or_wake_boss_client(self, smart)
+            win_imp::launch_or_wake_boss_client(self, None, startup)
         }
         #[cfg(not(windows))]
         {
@@ -1132,10 +1290,10 @@ mod win_imp {
         GetGUIThreadInfo, GetMessageW, GetParent, GetWindow, GetWindowLongW, GetWindowPlacement,
         GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
         IsWindowVisible, IsZoomed, PostThreadMessageW, SetForegroundWindow, SetWindowLongW,
-        SetWindowPos, ShowWindow, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_DESTROY,
+        SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_DESTROY,
         EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
         EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-        EVENT_SYSTEM_MOVESIZESTART, GUITHREADINFO, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP,
+        EVENT_SYSTEM_MOVESIZESTART, GUITHREADINFO, GWL_EXSTYLE, GW_HWNDPREV, GW_OWNER, HWND_TOP,
         HWND_TOPMOST, MSG, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
         SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
@@ -1369,13 +1527,7 @@ mod win_imp {
         // The sidecar keeps the BOSS HWND rendered for UIA and PrintWindow.
         // Suppress the dock without unpinning or resizing the capture surface.
         if let Some(snap) = &snapshot {
-            let boss = HWND(snap.hwnd as *mut c_void);
-            let masked = unsafe {
-                !windows::Win32::UI::WindowsAndMessaging::GetPropW(
-                    boss, w!("BossHostingDesktop.Background.v1"),
-                ).is_invalid()
-            };
-            if masked {
+            if background_masked(snap) {
                 let Ok(g) = inner.lock() else { return 150 };
                 let sidebar = HWND(g.sidebar_hwnd as *mut c_void);
                 let hide = !g.standalone_auth && !g.bootstrap_hold;
@@ -1399,12 +1551,45 @@ mod win_imp {
             snapshot.as_ref().map(|window| (window.hwnd, window.pid)),
         );
 
+        // The independent restart window owns interaction until the login or
+        // workbench arrives. Preserve the dock mode and user's pin preference.
+        {
+            let Ok(mut g) = inner.lock() else { return 150 };
+            if !g.standalone_auth && !g.bootstrap_hold && !g.user_hidden
+                && g.restart_wait.active(std::time::Instant::now())
+            {
+                let sidebar = g.sidebar_hwnd;
+                if g.restart_wait.detached {
+                    drop(g);
+                    let hwnd = HWND(sidebar as *mut c_void);
+                    unsafe {
+                        if IsWindowVisible(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
+                    }
+                    return 150;
+                }
+                let boss = snapshot.as_ref().map_or(0, |snap| snap.hwnd);
+                let show = g.restart_wait.needs_show(boss);
+                drop(g);
+                if show && !tauri::Manager::state::<crate::AppState>(app).exit_cleanup_started.load(Ordering::SeqCst) {
+                    show_restart_wait_sidebar(sidebar);
+                }
+                return 250;
+            }
+        }
+
         // Run before first-launch maximization and floating fallback. Keep the
         // dock geometry intact while iconic, including the user's pin choice.
         let (sidebar, sync, changed) = {
             let Ok(mut g) = inner.lock() else { return 1000 };
             let now = std::time::Instant::now();
             let sidebar = HWND(g.sidebar_hwnd as *mut c_void);
+            if g.keep_reopened_panel(snapshot.as_ref()) {
+                // Do not consume the old dock geometry or re-hide the floating drawer.
+                // A delayed BOSS window will rejoin the ordinary placement path.
+                return 500;
+            }
             let waiting = g.hold_missing_window(snapshot.is_none(), now);
             let was_hidden = g.tray_hidden;
             // A tray-only Electron process may have destroyed its last top-level window.
@@ -2132,6 +2317,26 @@ mod win_imp {
         }
     }
 
+    fn show_restart_wait_sidebar(raw: isize) {
+        let hwnd = HWND(raw as *mut c_void);
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                return;
+            }
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            // WebView creation failed. Keep the same controls available in a
+            // centered host instead of squeezing them into a docked strip.
+            let monitor = sync_monitor_dpi_with_window(read_primary_monitor_work_area(), hwnd);
+            let rect = compute_standalone_auth_rect_for_height(monitor, 420);
+            let _ = SetWindowPos(
+                hwnd, HWND_TOP, rect.left, rect.top, rect.width(), rect.height(),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
     pub fn apply_floating_sidebar_window(sidebar_hwnd_raw: isize, force_show_and_focus: bool) {
         if sidebar_hwnd_raw == 0 {
             return;
@@ -2758,6 +2963,7 @@ mod win_imp {
     }
 
     struct EnumContext {
+        for_wake: bool,
         pid_cache: HashMap<u32, bool>,
         boss_running: bool,
         foreground_hwnd: HWND,
@@ -2948,7 +3154,7 @@ mod win_imp {
         ctx.boss_running = true;
 
         let visible = IsWindowVisible(hwnd).as_bool();
-        if !visible {
+        if !visible && !ctx.for_wake {
             return TRUE;
         }
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
@@ -2976,7 +3182,7 @@ mod win_imp {
             };
             pair
         };
-        if !is_eligible_boss_window(&class_name, visible, frame_rect) {
+        if !is_eligible_boss_window(&class_name, visible || ctx.for_wake, frame_rect) {
             return TRUE;
         }
 
@@ -2988,6 +3194,10 @@ mod win_imp {
             String::new()
         };
 
+        // Hidden Chromium helpers must never become docking or wake targets.
+        if !visible && (!title.contains("BOSS直聘") || GetWindow(hwnd, GW_OWNER).is_ok()) {
+            return TRUE;
+        }
         let monitor = read_monitor_work_area(hwnd);
         ctx.candidates.push(BossWindowSnapshot {
             hwnd: hwnd.0 as isize,
@@ -3008,7 +3218,12 @@ mod win_imp {
     }
 
     pub fn find_boss_main_window() -> (bool, Option<BossWindowSnapshot>) {
+        find_boss_window(false)
+    }
+
+    pub(super) fn find_boss_window(for_wake: bool) -> (bool, Option<BossWindowSnapshot>) {
         let mut ctx = EnumContext {
+            for_wake,
             pid_cache: HashMap::new(),
             boss_running: false,
             foreground_hwnd: unsafe { GetForegroundWindow() },
@@ -3039,12 +3254,181 @@ mod win_imp {
                 .then_with(|| b.frame_rect.area().cmp(&a.frame_rect.area()))
         });
 
-        (ctx.boss_running, ctx.candidates.into_iter().next())
+        (ctx.boss_running, choose_wake_target(ctx.candidates))
     }
 
-    pub fn launch_or_wake_boss_client(dock: &super::DockManager, smart: bool) -> Result<String, String> {
-        let (_, existing) = find_boss_main_window();
+    pub(super) fn choose_wake_target(windows: Vec<BossWindowSnapshot>) -> Option<BossWindowSnapshot> {
+        if windows.len() == 1 {
+            return windows.into_iter().next();
+        }
+        windows.into_iter().find(|w| w.is_visible)
+    }
+
+    pub(super) fn background_masked(snap: &BossWindowSnapshot) -> bool {
+        unsafe {
+            !windows::Win32::UI::WindowsAndMessaging::GetPropW(
+                HWND(snap.hwnd as *mut c_void), w!("BossHostingDesktop.Background.v1"),
+            ).is_invalid()
+        }
+    }
+
+    pub(super) fn restore_minimized_boss(snap: &BossWindowSnapshot) -> bool {
+        let hwnd = HWND(snap.hwnd as *mut c_void);
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid == snap.pid && IsWindowVisible(hwnd).as_bool() && IsIconic(hwnd).as_bool()
+                && is_boss_process(pid, &mut HashMap::new()) && !background_masked(snap)
+                && ShowWindowAsync(hwnd, SW_RESTORE).as_bool()
+        }
+    }
+
+    pub(super) fn show_boss_async(snap: &BossWindowSnapshot) -> bool {
+        let hwnd = HWND(snap.hwnd as *mut c_void);
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != snap.pid || !is_boss_process(pid, &mut HashMap::new())
+                || IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+            {
+                return false;
+            }
+            let cmd = if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
+            ShowWindowAsync(hwnd, cmd).as_bool()
+        }
+    }
+
+    pub(super) fn is_session_boss(session: u32, candidate: u32, name: &str) -> bool {
+        candidate == session && name.eq_ignore_ascii_case("boss-zhipin.exe")
+    }
+
+    // EnumWindows can see no HWND at all after a tray close. Only inspect processes
+    // on an explicit launch request, never on the recurring dock reconciliation path.
+    fn session_boss_pids() -> Result<Vec<u32>, String> {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::RemoteDesktop::{
+            WTSEnumerateProcessesW, WTSFreeMemory, WTS_PROCESS_INFOW,
+        };
+
+        let mut entries: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+        let mut count = 0;
+        let unavailable = || "无法核对当前会话的 BOSS 进程，请手动打开 BOSS 后重试。".to_owned();
+        unsafe {
+            WTSEnumerateProcessesW(HANDLE::default(), 0, 1, &mut entries, &mut count)
+                .map_err(|_| unavailable())?;
+            if entries.is_null() {
+                return Err(unavailable());
+            }
+            let rows = std::slice::from_raw_parts(entries, count as usize);
+            let result = rows.iter().find(|p| p.ProcessId == std::process::id()).map(|own| {
+                rows.iter().filter(|p| {
+                    p.SessionId == own.SessionId && !p.pProcessName.is_null()
+                        && p.pProcessName.to_string().is_ok_and(|name| {
+                            is_session_boss(own.SessionId, p.SessionId, &name)
+                        })
+                }).map(|p| p.ProcessId).collect()
+            });
+            WTSFreeMemory(entries.cast());
+            result.ok_or_else(unavailable)
+        }
+    }
+
+    // A tray activation must target the running image itself, even if the
+    // default installation directory now contains a different version.
+    pub(super) fn matches_tray_image(path: &Path, birth: u64, expected: Option<(u64, &Path)>) -> bool {
+        path.is_absolute()
+            && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("boss-zhipin.exe"))
+            && birth != 0
+            && expected.is_none_or(|(born, image)| {
+                born == birth && image.is_absolute()
+                    && path.as_os_str().eq_ignore_ascii_case(image.as_os_str())
+            })
+    }
+
+    fn live_image(pid: u32) -> Option<(PathBuf, u64)> {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetExitCodeProcess, GetProcessTimes};
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = vec![0u16; 32768];
+            let mut len = buf.len() as u32;
+            let mut created = FILETIME::default();
+            let mut exited = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            let mut code = 0;
+            let live = QueryFullProcessImageNameW(
+                handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len,
+            ).is_ok() && GetProcessTimes(
+                handle, &mut created, &mut exited, &mut kernel, &mut user,
+            ).is_ok() && GetExitCodeProcess(handle, &mut code).is_ok() && code == 259; // STILL_ACTIVE
+            let _ = CloseHandle(handle);
+            if !live {
+                return None;
+            }
+            let path = PathBuf::from(String::from_utf16(&buf[..len as usize]).ok()?);
+            let birth = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+            Some((path, birth))
+        }
+    }
+
+    pub(super) fn activate_existing_client(
+        dock: &super::DockManager, pid: Option<u32>, expected: Option<(u64, &Path)>,
+    ) -> Result<(), String> {
+        let invalid = || "无法核对当前 BOSS 实例，请手动打开客户端。".to_owned();
+        let pids = session_boss_pids()?;
+        let pid = match pid {
+            Some(id) if pids.contains(&id) => id,
+            Some(_) => return Err(invalid()),
+            None => {
+                // Manual wake with no HWND: only proceed if every Electron process
+                // in this session resolves to the same live image.
+                let first = *pids.first().ok_or_else(invalid)?;
+                let (path, _) = live_image(first).ok_or_else(invalid)?;
+                if !pids.iter().all(|&id| live_image(id).is_some_and(|(p, _)| p == path)) {
+                    return Err(invalid());
+                }
+                first
+            }
+        };
+        let (path, birth) = live_image(pid).ok_or_else(invalid)?;
+        if !matches_tray_image(&path, birth, expected) || !path.is_file() {
+            return Err(invalid());
+        }
+        // A simultaneous menu action and a self-check should send only one
+        // second-instance notification. No render switches or updater arguments.
+        static LAST: std::sync::Mutex<Option<(PathBuf, std::time::Instant)>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().map_err(|_| invalid())?;
+        if last.as_ref().is_some_and(|(p, at)| p == &path && at.elapsed() < Duration::from_millis(900)) {
+            return Ok(());
+        }
+        let mut command = std::process::Command::new(&path);
+        command.current_dir(path.parent().ok_or_else(invalid)?);
+        if live_image(pid).as_ref() != Some(&(path.clone(), birth)) {
+            return Err(invalid());
+        }
+        command.spawn().map_err(|_| "无法唤醒 BOSS，请手动打开客户端。".to_owned())?;
+        *last = Some((path, std::time::Instant::now()));
+        dock.request_boss_launch_focus();
+        Ok(())
+    }
+
+    pub fn launch_or_wake_boss_client(
+        dock: &super::DockManager,
+        verified_path: Option<&Path>,
+        startup: bool,
+    ) -> Result<String, String> {
+        let (running, existing) = find_boss_window(true);
         if let Some(snap) = existing {
+            if !snap.is_visible {
+                if startup {
+                    // Do not SW_SHOW here. The sidecar must see the original tray
+                    // state to check the same process and business surface.
+                    return Ok("waiting_for_boss_window".into());
+                }
+                activate_existing_client(dock, Some(snap.pid), None)?;
+                return Ok(format!("restoring_boss_hwnd:{}", snap.hwnd));
+            }
             if snap.is_iconic {
                 let _ = maximize_boss_window_on_current_monitor(snap.hwnd, true);
             }
@@ -3057,12 +3441,21 @@ mod win_imp {
             signal_reconcile_now();
             return Ok(format!("reused_existing_boss_hwnd:{}", snap.hwnd));
         }
-        let path = launch_boss_client(smart)?;
+        if running || !session_boss_pids()?.is_empty() {
+            if !startup {
+                activate_existing_client(dock, None, None)?;
+            }
+            return Ok("waiting_for_boss_window".into());
+        }
+        let path = match verified_path {
+            Some(path) => spawn_boss(path)?,
+            None => launch_boss_client()?,
+        };
         dock.request_boss_launch_focus();
         Ok(path)
     }
 
-    pub fn launch_boss_client(smart: bool) -> Result<String, String> {
+    pub fn launch_boss_client() -> Result<String, String> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(custom) = std::env::var("BOSS_ZHIPIN_EXE") {
             if !custom.trim().is_empty() {
@@ -3120,23 +3513,45 @@ mod win_imp {
             );
         };
 
-        let mut cmd = std::process::Command::new(&path);
-        if smart {
-            cmd.args(crate::SMART_BOSS_ARGS);
-        }
+        spawn_boss(&path)
+    }
+
+    // Rendering flags belong to the process, independent of display and fallback settings.
+    pub(super) fn boss_command(path: &Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new(path);
+        cmd.args([
+            "--disable-features=CalculateNativeWinOcclusion",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+        ]);
         if let Some(parent) = path.parent() {
             cmd.current_dir(parent);
         }
-        cmd.spawn()
-            .map_err(|e| format!("failed to launch {}: {e}", path.display()))?;
+        cmd
+    }
+
+    pub(super) fn spawn_boss(path: &Path) -> Result<String, String> {
+        let mut cmd = boss_command(path);
+        let mut child = cmd.spawn().map_err(|e| format!("BOSS 启动失败，{e}"))?;
 
         // Wake the dock reconciler immediately and during Electron warm-up so docking attaches
         // and enforces first-launch maximize+pin promptly as soon as BOSS creates its main window.
         signal_reconcile_now();
-        std::thread::spawn(|| {
-            for delay_ms in [200u64, 250, 300, 400, 500, 600, 800, 1000, 1000] {
-                std::thread::sleep(Duration::from_millis(delay_ms));
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(400));
                 signal_reconcile_now();
+                if !matches!(child.try_wait(), Ok(None)) { break; }
+                let Some(snap) = find_boss_window(true).1 else { continue };
+                if snap.pid != child.id() { break; }
+                // Once shown, let the user minimize or close it without interference.
+                if snap.is_visible && !snap.is_iconic && !snap.title.trim().is_empty() { break; }
+                if started.elapsed() >= Duration::from_secs(2) && snap.title.contains("BOSS直聘") {
+                    show_boss_async(&snap);
+                    signal_reconcile_now();
+                    break;
+                }
             }
         });
 
@@ -3148,6 +3563,98 @@ mod win_imp {
 mod tests {
     use super::*;
     use crate::dock_geometry::{FrameInsets, MonitorWorkArea, Rect};
+
+    #[cfg(windows)]
+    #[test]
+    fn boss_process_always_receives_all_render_switches() {
+        let path = Path::new(r"C:\Program Files\BOSS\boss-zhipin.exe");
+        let cmd = win_imp::boss_command(path);
+        assert_eq!(cmd.get_program(), path.as_os_str());
+        assert_eq!(cmd.get_current_dir(), path.parent());
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(args, [
+            "--disable-features=CalculateNativeWinOcclusion",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+        ]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_only_launch_guard_checks_session_and_exact_executable() {
+        assert!(win_imp::is_session_boss(4, 4, "BOSS-Zhipin.exe"));
+        assert!(!win_imp::is_session_boss(4, 3, "boss-zhipin.exe"));
+        assert!(!win_imp::is_session_boss(4, 4, "boss-zhipin-daemon.exe"));
+        assert!(!win_imp::is_session_boss(4, 4, "other-boss-zhipin.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_activation_requires_same_image_and_creation_time() {
+        let image = Path::new(r"C:\app\BOSS-ZHIPIN.exe");
+        let expected = Path::new(r"c:\app\boss-zhipin.exe");
+        assert!(win_imp::matches_tray_image(image, 11, Some((11, expected))));
+        assert!(!win_imp::matches_tray_image(image, 12, Some((11, expected))));
+        assert!(!win_imp::matches_tray_image(image, 11, Some((11, Path::new(r"D:\app\boss-zhipin.exe")))));
+        assert!(!win_imp::matches_tray_image(Path::new(r"C:\app\other.exe"), 11, None));
+        assert!(!win_imp::matches_tray_image(Path::new("boss-zhipin.exe"), 11, None));
+        assert!(!win_imp::matches_tray_image(image, 0, None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wake_prefers_visible_and_rejects_ambiguous_hidden_windows() {
+        let mut hidden = sample_boss_snapshot();
+        hidden.is_visible = false;
+        let visible = sample_boss_snapshot();
+        assert!(!win_imp::choose_wake_target(vec![hidden.clone()]).unwrap().is_visible);
+        assert!(win_imp::choose_wake_target(vec![hidden.clone(), hidden.clone()]).is_none());
+        assert!(win_imp::choose_wake_target(vec![hidden, visible]).unwrap().is_visible);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "manual: show one already hidden BOSS window, never launch or terminate"]
+    fn restore_existing_boss_window_only() {
+        let pid: u32 = std::env::var("TEST_HIDDEN_BOSS_PID").unwrap().parse().unwrap();
+        let snap = win_imp::find_boss_window(true).1.unwrap();
+        assert_eq!(snap.pid, pid);
+        assert!(!snap.is_visible);
+        assert!(win_imp::find_boss_main_window().1.is_none());
+        assert!(win_imp::show_boss_async(&snap));
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let Some(shown) = win_imp::find_boss_main_window().1 {
+                assert_eq!((shown.pid, shown.hwnd), (pid, snap.hwnd));
+                assert!(shown.is_visible && !shown.is_iconic);
+                return;
+            }
+        }
+        panic!("BOSS window did not become visible");
+    }
+
+    #[test]
+    fn restart_wait_restores_docking_on_close_or_missing_webview() {
+        let mut wait = RestartWait::default();
+        let now = std::time::Instant::now();
+        let later = now + std::time::Duration::from_secs(8);
+        assert!(!wait.active(now));
+        wait.set("first".into(), true, now);
+        assert!(wait.active(now));
+        assert!(wait.needs_show(0));
+        wait.set("first".into(), true, later);
+        assert!(!wait.needs_show(0));
+        assert!(wait.needs_show(137));
+        assert!(!wait.needs_show(137));
+        assert!(wait.active(now + std::time::Duration::from_secs(16)));
+        assert!(!wait.active(now + std::time::Duration::from_secs(20)));
+        wait.set("next".into(), true, later);
+        wait.set("first".into(), false, later);
+        assert!(wait.active(later));
+        assert!(wait.needs_show(137));
+        wait.set("next".into(), false, later);
+        assert!(!wait.active(later));
+    }
 
     #[cfg(windows)]
     #[test]
@@ -3231,6 +3738,77 @@ mod tests {
             is_foreground: true,
             monitor: MonitorWorkArea::default(),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn second_launch_from_tray_keeps_drawer_until_real_hwnd_and_resumes_following() {
+        use std::time::{Duration, Instant};
+        let mut g = DockInner::new();
+        let old = sample_boss_snapshot();
+        g.last_snapshot = Some(old.clone());
+        let now = Instant::now();
+        // A new launch may precede the first missing-window tick.
+        assert_eq!(g.plan_reopen(None, false, now), ReopenAction::Wake(old.pid));
+        assert!(g.keep_reopened_panel(None));
+        assert_eq!(g.plan_reopen(None, false, now + Duration::from_secs(1)), ReopenAction::AlreadyRequested);
+        assert_eq!(g.plan_reopen(None, false, now + Duration::from_secs(4)), ReopenAction::Wake(old.pid));
+        let mut new = old.clone();
+        new.hwnd += 1;
+        new.is_visible = false;
+        assert!(g.keep_reopened_panel(Some(&new)));
+        new.is_visible = true;
+        assert!(!g.keep_reopened_panel(Some(&new)));
+        assert!(g.reopen_requested.is_none());
+        assert!(!g.keep_reopened_panel(None));
+        g.hold_missing_window(true, now);
+        assert!(g.follow_tray(true, true, now + Duration::from_secs(1)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn second_launch_preserves_login_restart_and_background() {
+        let mut g = DockInner::new();
+        let now = std::time::Instant::now();
+        g.last_snapshot = Some(sample_boss_snapshot());
+        g.bootstrap_hold = true;
+        assert_eq!(g.plan_reopen(None, false, now), ReopenAction::Panel);
+        g.bootstrap_hold = false;
+        g.standalone_auth = true;
+        assert_eq!(g.plan_reopen(None, false, now), ReopenAction::Panel);
+        g.standalone_auth = false;
+        g.restart_wait.set("test".into(), true, now);
+        assert_eq!(g.plan_reopen(None, false, now), ReopenAction::Panel);
+        g.restart_wait.set("test".into(), false, now);
+        assert_eq!(g.plan_reopen(None, true, now), ReopenAction::Background);
+        assert!(g.reopen_requested.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn second_launch_restores_minimized_without_a_tray_launch() {
+        let mut g = DockInner::new();
+        let now = std::time::Instant::now();
+        let mut snap = sample_boss_snapshot();
+        snap.is_iconic = true;
+        assert_eq!(g.plan_reopen(Some(&snap), false, now), ReopenAction::Restore);
+        assert!(g.keep_reopened_panel(Some(&snap)));
+        snap.is_iconic = false;
+        assert!(!g.keep_reopened_panel(Some(&snap)));
+        assert_eq!(g.plan_reopen(Some(&snap), false, now), ReopenAction::Panel);
+        assert_eq!(g.last_snapshot.as_ref().unwrap().hwnd, snap.hwnd);
+        assert!(g.reopen_requested.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn second_launch_without_prior_instance_never_starts_a_new_client() {
+        let mut g = DockInner::new();
+        assert_eq!(g.plan_reopen(None, false, std::time::Instant::now()), ReopenAction::Panel);
+        assert!(g.keep_reopened_panel(None));
+        g.user_hidden = true;
+        assert!(!g.keep_reopened_panel(None));
+        assert!(g.reopen_requested.is_none());
     }
 
     #[test]

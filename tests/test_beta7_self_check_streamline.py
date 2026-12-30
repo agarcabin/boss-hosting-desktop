@@ -405,6 +405,12 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
             # Keep operation identity synthetic, too, so the test never probes a live workbench.
             server.operation_counts.workbench = Mock(return_value=1)
             server.boss.read_current_native_account_id = Mock(return_value="demo-native-id")
+            # This test times updater/flush scheduling. Do not include real process
+            # enumeration or an HTTP timeout against the synthetic platform URL.
+            server._check_render_launch = Mock(return_value="ready")
+            plat.boss_monthly_day = Mock(return_value=None)
+            plat.boss_monthly_missing = Mock(side_effect=lambda first, last, **kw: [[last],[]])
+            plat.ingest_boss_history = Mock(return_value={"ok": True, "saved_count": 1})
             # A failed foreground read must not cancel the rest of self-check.
             server.current_performance.start_snapshot = Mock(return_value=None)
             server.current_performance.awaiting_activation = Mock(return_value=False)
@@ -450,8 +456,8 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
                 self.assertEqual(details["screenshot"], "PrintWindow 已捕获有效帧，1460 × 940")
                 self.assertIn("/selector/catalog 返回 5", details["cloud_jobs"])
                 self.assertTrue(details["boss_published_jobs"].startswith("职位管理页已读取 1 个开放岗位"))
-                if not platform_client._china_today_iso().endswith("-01"):
-                    self.assertIn("月报同步未完成", details["monthly_data"])
+                self.assertIn("下次自检重试", details["monthly_data"])
+                self.assertEqual(report["check_items"][-1]["monthly_outcome"], "incomplete")
                 self.assertNotIn("yesterday_performance", check_ids)
                 self.assertNotIn("desktop_update", check_ids)
 
@@ -466,9 +472,11 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
                 self.assertEqual(len(status["cached_open_jobs"]), 1)
                 self.assertEqual(status["cached_open_jobs"][0]["boss_published_title"], "质量工程师")
 
-                server.boss.collect_daily_performance.assert_called_once()
+                server.boss.collect_daily_performance.assert_not_called()
                 server.boss.collect_monthly_performance.assert_called_once()
-                self.assertEqual(report["performance_sync"]["code"], "RuntimeError")
+                plat.boss_monthly_missing.assert_called_once()
+                self.assertFalse(server._monthly_reading.is_set())
+                self.assertFalse(report["performance_sync"]["uploaded"])
 
                 # Release the slow background update check and verify async push event arrives
                 self.assertTrue(update_started.wait(timeout=2.0))
@@ -484,10 +492,12 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
                     count = server.boss.fetch_published_jobs.call_count
                     cached = server._rpc_system_self_check({"check_updates": False})
                     self.assertTrue(cached["published_jobs_meta"]["daily_cached"])
+                    self.assertEqual(cached["check_items"][-1]["monthly_outcome"], "complete")
                     again = server._rpc_system_self_check({"check_updates": False})
-                    self.assertTrue(again["performance_sync"]["daily_cached"])
+                    self.assertNotIn("daily_cached", again["performance_sync"])
+                    self.assertEqual(again["check_items"][-1]["monthly_outcome"], "complete")
                     self.assertEqual(server.boss.fetch_published_jobs.call_count, count)
-                    server._sync_self_check_history.assert_called_once()
+                    self.assertEqual(server._sync_self_check_history.call_count, 2)
 
             server.stop_retry_flush_worker()
 

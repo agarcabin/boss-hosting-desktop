@@ -19,7 +19,8 @@ export function useCheckVisibility(open: boolean, running: boolean, current: str
     const align = () => {
       // Keep the drawer stable while a job card owns pointer capture.
       if (drawer.querySelector('.boss-mapping-list.is-sorting, .boss-map-drag-handle:active')) return;
-      const row = root.querySelector<HTMLElement>('[data-status="running"]')
+      const row = root.querySelector<HTMLElement>('[data-check-current="true"]')
+        ?? root.querySelector<HTMLElement>('[data-status="running"]')
         ?? root.querySelector<HTMLElement>('[data-status="failed"]')
         ?? root.querySelector<HTMLElement>('.selfcheck-all-passed-banner')
         ?? root.lastElementChild;

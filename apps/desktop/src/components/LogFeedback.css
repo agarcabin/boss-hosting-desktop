@@ -1,0 +1,20 @@
+dialog.log-feedback {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  padding: 0;
+  width: min(376px, calc(100vw - 24px));
+  max-width: none;
+  color: var(--text-primary);
+  font: inherit;
+}
+
+dialog.log-feedback::backdrop { background: rgb(15 23 42 / 46%); }
+
+.log-feedback .modal-card__head,
+.log-feedback .modal-card__body { flex: none; }
+
+.log-feedback .modal-card__actions { display: grid; grid-template-columns: 1fr 1.4fr; }
+.log-feedback .modal-card__error { overflow-wrap: anywhere; }
+.log-feedback .textarea-input { max-height: 40vh; }
+.log-feedback__count { font-variant-numeric: tabular-nums; color: var(--text-muted); font-weight: 400; }

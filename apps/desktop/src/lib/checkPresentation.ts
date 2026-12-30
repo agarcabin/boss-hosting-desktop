@@ -11,7 +11,7 @@ const names: Record<string, string> = {
   config: '智能服务',
   cloud_jobs: '云端岗位',
   boss_published_jobs: '本机岗位',
-  monthly_data: '当月数据',
+  monthly_data: '月报数据',
 };
 
 const busy: Record<string, string> = {
@@ -64,6 +64,9 @@ export function checkPresentation(item: SelfCheckProgressItem): SelfCheckProgres
 
 type ReminderStatus = {
   enabled: boolean;
+  schedule_enabled?: boolean;
+  anomaly_enabled?: boolean;
+  job_switch_enabled?: boolean;
   bound: boolean;
   online: boolean;
   reachable: boolean;
@@ -71,7 +74,8 @@ type ReminderStatus = {
 };
 
 export function reminderCheck(data: ReminderStatus | null): SelfCheckProgressItem | null {
-  if (!data?.enabled || ![data.bound, data.online, data.reachable].every(v => typeof v === 'boolean')) {
+  if (!data || !(data.enabled || data.schedule_enabled || data.anomaly_enabled || data.job_switch_enabled)
+      || ![data.bound, data.online, data.reachable].every(v => typeof v === 'boolean')) {
     return null;
   }
   const connected = data.bound && data.online && data.reachable;
@@ -81,7 +85,25 @@ export function reminderCheck(data: ReminderStatus | null): SelfCheckProgressIte
     : data.last_failed ? '单聊可用，上次提醒未确认送达，请核对企微。'
     : '小八服务在线，企微单聊通道可达';
   return {
-    id: 'xiaoba', key: 'xiaoba', title: '企微提醒', label: '企微提醒',
+    id: 'xiaoba', key: 'xiaoba', title: '小八提醒', label: '小八提醒',
     status: connected ? 'passed' : 'failed', detail,
   };
+}
+
+// The reminder request starts alongside startup and never runs in the serial light queue.
+export function displayChecks(items: SelfCheckProgressItem[], reminder: SelfCheckProgressItem | null,
+                              pending: boolean): SelfCheckProgressItem[] {
+  const result = items.map(checkPresentation);
+  if (!result.length || (!reminder && !pending)) return result;
+  const service = result.findIndex(it => (it.id || it.key) === 'config');
+  const slot = service < 0 ? result.length : service + 1;
+  // A fast parallel response can precede even the BOSS window. Keep it
+  // available, but do not color its light before the workflow reaches it.
+  const reached = result.slice(0, slot).every(it => it.status === 'passed' || it.status === 'failed');
+  const light: SelfCheckProgressItem = !reached || pending
+    ? {id: 'xiaoba', key: 'xiaoba', title: '小八提醒', label: '小八提醒',
+       status: reached ? 'running' : 'pending', detail: reached ? busy.xiaoba : '等待检查'}
+    : reminder!;
+  result.splice(slot, 0, light);
+  return result;
 }

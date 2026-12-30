@@ -204,6 +204,20 @@ describe('0.3.1-beta.15 UI polish, window_lost notifications, minimalist headers
     assert.match(headerSlice, /招呼托管/);
   });
 
+  it('keeps the dock at the bottom through the retained tab wrapper and scopes toast clearance to hosting', () => {
+    const app = readFileSync(resolve(DESKTOP_ROOT, 'src/App.tsx'), 'utf8');
+    const css = readFileSync(resolve(DESKTOP_ROOT, 'src/styles/app.css'), 'utf8');
+    assert.match(app, /<main className="drawer-body" data-active-tab=\{activeTab\}/);
+    // display:contents still creates a DOM parent, so a direct-child selector cannot match.
+    assert.match(css, /\.drawer-body\[data-active-tab="hosting"\]\s+\.hosting-flow-stack\s*\{[^}]*flex:\s*1 0 auto/);
+    const dock = css.match(/\.hosting-actions\s*\{([^}]*)\}/)?.[1] ?? '';
+    assert.match(dock, /position:\s*sticky/);
+    assert.match(dock, /bottom:\s*0;/);
+    assert.match(dock, /margin:\s*auto /);
+    assert.match(css, /\[data-active-tab="hosting"\]\s*~\s*\.toast\s*\{[^}]*--hosting-actions-height/);
+    assert.doesNotMatch(css, /\.drawer-body:has\(\.hosting-actions\)\s*~\s*\.toast/);
+  });
+
   it('Req 4 + Req 5: all CollapsibleCard headers stay minimalist across tabs while dashboard clarifies 列表判断 / 消耗查看次数', async () => {
     const vite = await createServer({
       server: { middlewareMode: true, ws: false, watch: null },

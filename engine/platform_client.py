@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from contextlib import closing
 from itertools import groupby
 import base64
@@ -75,6 +75,10 @@ _CANDIDATES_BATCH_PATH = "/telemetry/candidates/batch"
 _PERFORMANCE_COUNTS = (
     "viewed_by_me", "viewed_me", "greeted_by_me", "candidate_new_greetings",
     "chatted_by_me", "resumes_received", "exchanged_contact", "interview_accepted",
+)
+_BOSS_MONTHLY_METRICS = (
+    "viewed_by_me", "viewed_me", "chatted_by_me", "greeted_by_me",
+    "candidate_new_greetings", "resumes_received", "exchanged_phone", "exchanged_wechat",
 )
 _DISK_IMAGE_PAUSED = "disk_low_watermark_image_paused"
 _TELEMETRY_VALIDATION_STATUSES = (400, 422)
@@ -204,8 +208,51 @@ def _parse_dpapi_bool(raw: Any, default: bool = True) -> bool:
 
 
 def _china_today_iso() -> str:
-    from datetime import timedelta
     return datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+
+
+def _closed_monthly_date(value, today):
+    if isinstance(value, str) and len(value) == 10 and value < today:
+        try:
+            parsed = date.fromisoformat(value)
+            if parsed.isoformat() == value:
+                return parsed
+        except ValueError:
+            pass
+    raise ValueError("invalid_monthly_date")
+
+
+def _monthly_fields(raw, *, account=False):
+    # Do not truncate identifiers. A prefix collision would query a different scope.
+    keys = ("boss_account_label", "boss_account_id") if account else ("boss_job_title", "boss_job_id")
+    if not isinstance(raw, dict) or any(k not in keys for k in raw):
+        raise ValueError("invalid_monthly_identity")
+    out = {}
+    for key in keys:
+        value = raw.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or len(value.strip()) > (128 if key == "boss_account_label" else 180):
+            raise ValueError("invalid_monthly_identity")
+        if value.strip():
+            out[key] = value.strip()
+    if account and "boss_account_label" not in out:
+        raise ValueError("missing_monthly_account")
+    return out
+
+
+def boss_native_job_id(row):
+    """Never substitute the cloud job ID for a BOSS listing ID."""
+    key = str(row.get("boss_job_key") or row.get("key") or "")
+    return str(row.get("boss_job_id") or (key[8:] if key.startswith("boss-id:") else "")).strip()
+
+
+def mapping_account_matches(left, right):
+    a, b = (str(r.get("boss_account_id") or "").strip() for r in (left, right))
+    if a and b:
+        return a == b
+    a, b = (str(r.get("boss_account_label") or "").strip() for r in (left, right))
+    return not a or not b or a == b
 
 
 def gate_job_actions(row):
@@ -214,7 +261,7 @@ def gate_job_actions(row):
     if row.get("wordbook_ready") is False:
         row.update(auto_greet=False, greet_target=0)
     if row.get("rag_ready") is False:
-        row.update(auto_reply=False, reply_enabled=False)
+        row.update(auto_reply=False, reply_enabled=False, auto_followup=False)
     return row
 
 
@@ -874,6 +921,7 @@ class PlatformClient:
         secrets_store: secrets_dpapi.SecretsStore | None = None,
         cipher: secrets_dpapi.SecretCipher | None = None,
         in_memory: bool = False,
+        startup_http=None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         ai_timeout_seconds: float = DEFAULT_AI_TIMEOUT_SECONDS,
         ssl_context: ssl.SSLContext | None = None,
@@ -891,11 +939,16 @@ class PlatformClient:
         self._logging_out = False
         self._renew_after = 0.0
         self.notice_log = None
+        self._region_lock = threading.Lock()
+        self._region_pending = {}
+        self._region_worker_active = False
         self._performance_ingest_lock = threading.Lock()
         self._performance_receipts: dict[str, None] = {}
         self.timeout_seconds = max(1.0, float(timeout_seconds))
         self.ai_timeout_seconds = max(3.0, float(ai_timeout_seconds))
         self._ssl_context = ssl_context
+        self.startup_http = startup_http
+        self.login_metrics = {}
         self._on_event = on_event
 
         if secrets_store is not None:
@@ -1504,9 +1557,18 @@ class PlatformClient:
                 continue
             delay, backoff = 300, 5
 
-    def _open_request(self, req, timeout, token, stamp):
+    def _open_request(self, req, timeout, token, stamp, startup_net=None):
+        def send():
+            if startup_net is None or self.startup_http is None:
+                return urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context)
+            stage, deadline, metrics = startup_net
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("startup deadline")
+            return self.startup_http.open(req, stage=stage, first=min(timeout, remaining),
+                                          budget=remaining, context=self._ssl_context, metrics=metrics)
         try:
-            return urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context)
+            return send()
         except urllib.error.HTTPError as exc:
             error = self._parse_http_error(exc)
             if not token or error.status_code != 401 or error.code != "session_expired":
@@ -1518,7 +1580,7 @@ class PlatformClient:
             if self._logging_out or stamp != self.reply_session_stamp():
                 raise error
             req.add_header("Authorization", f"Bearer {self._access_token}")
-        return urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context)
+        return send()
 
     def _request_json(
         self,
@@ -1536,6 +1598,7 @@ class PlatformClient:
         operation_person: tuple[str, int] | None = None,
         renew_on_expiry: bool = True,
         expected_revision: int | None = None,
+        startup_net=None,
     ) -> dict[str, Any]:
         headers: dict[str, str] = {"Accept": "application/json"}
         with self._lock:
@@ -1572,7 +1635,7 @@ class PlatformClient:
         timeout = float(timeout_seconds or self.timeout_seconds)
         try:
             retry_token = token if renew_on_expiry and api_path != "/auth/logout" and not base_url_override else ""
-            with self._open_request(req, timeout, retry_token, stamp) as resp:
+            with self._open_request(req, timeout, retry_token, stamp, startup_net) as resp:
                 raw = resp.read(5_000_001)
                 if len(raw) > 5_000_000:
                     raise PlatformClientError("平台响应体积超限", code="response_too_large")
@@ -1679,6 +1742,7 @@ class PlatformClient:
         auto_launch_boss: bool | None = None,
         use_saved_password: bool = False,
     ) -> dict[str, Any]:
+        self.login_metrics = {}
         uname = str(username or "").strip()
         pwd = str(password or "")
         with self._lock:
@@ -1703,6 +1767,8 @@ class PlatformClient:
             },
             auth_required=False,
             base_url_override=target_base,
+            **({"startup_net": ("login", time.monotonic() + 12, self.login_metrics),
+                "timeout_seconds": min(8.0, self.timeout_seconds)} if self.startup_http else {}),
         )
         token = str(resp.get("access_token") or resp.get("token") or "").strip()
         if not token:
@@ -1880,6 +1946,8 @@ class PlatformClient:
             return self.status()
 
     def logout(self, *, revoke_remote: bool = True, clear_saved_password: bool = False) -> dict[str, Any]:
+        if self.startup_http is not None:
+            self.startup_http.close()
         with self._lock:
             self._logging_out = True
             self._reply_session_revision += 1
@@ -2004,21 +2072,69 @@ class PlatformClient:
         with self._lock:
             if job_id and self._selector_revision == self._reply_session_revision:
                 selected = self._selector_jobs.get(str(job_id))
-                if selected:
+                # A binding identifies a company/job pair. Never silently
+                # replace its owner when the catalog changes.
+                wrong_company = (selected and row.get("company_id") is not None
+                                 and str(row["company_id"]) != str(selected.get("company_id")))
+                if wrong_company or (not selected and self._selector_complete):
+                    row.update(mapping_invalid=True, wordbook_ready=False, rag_ready=False)
+                elif selected:
+                    row.pop("mapping_invalid", None)
                     row.update(selected)
-                elif self._selector_complete:
-                    row.update(wordbook_ready=False, rag_ready=False)
         return gate_job_actions(row)
 
-    def get_selector_catalog(self, *, active_only: bool = True, include_paused: bool = False) -> dict[str, Any]:
+    def selector_knowledge_status(self) -> dict[str, Any]:
         revision = self.reply_session_stamp()[1]
-        resp = self._request_json(
-            "GET",
-            "/selector/catalog",
+        data = self._request_json("GET", "/selector/knowledge-status", auth_required=True)
+        items = [row for row in data.get("items", []) if isinstance(row, list) and len(row) == 3
+                 and type(row[0]) is int and type(row[1]) is int and row[1] >= 0 and type(row[2]) is bool]
+        with self._lock:
+            if revision != self._reply_session_revision:
+                raise PlatformClientError("登录状态已变化", code="session_changed")
+            if self._selector_revision == revision:
+                for job_id, count, pending in items:
+                    cached = self._selector_jobs.get(str(job_id))
+                    if cached is not None:
+                        cached["rag_ready"] = count > 0
+        return {"items": items}
+
+    def _selector_get(self, route, *, startup_timings, revision, **kwargs):
+        if startup_timings is None:
+            return self._request_json("GET", route, **kwargs)
+        stage = {"/selector/catalog": "catalog", "/wordbooks/effective": "wordbooks",
+                 "/mappings/daily": "mappings"}[route]
+        started = time.monotonic()
+        try:
+            first, budget = (4., 8.) if stage == "wordbooks" else (3., 6.)
+            network = getattr(startup_timings, "network", None)
+            if self.startup_http is not None and network is not None:
+                deadline = startup_timings.started + budget
+                kwargs["startup_net"] = (stage, deadline, network.setdefault(stage, {}))
+            return self._request_json("GET", route, timeout_seconds=min(first, self.timeout_seconds),
+                                      expected_revision=revision, **kwargs)
+        except Exception as exc:
+            startup_timings[stage + "_failed"] = True
+            if network is not None:
+                metric = network.setdefault(stage, {})
+                if not metric.get("error"):
+                    code = getattr(exc, "code", "")
+                    metric["error"] = (code if code in ("session_changed", "invalid_json")
+                                       else "deadline" if isinstance(exc, TimeoutError) else "other")
+            raise
+        finally:
+            startup_timings[stage + "_ms"] = round((time.monotonic() - started) * 1000)
+
+    def get_selector_catalog(self, *, active_only: bool = True, include_paused: bool = False,
+                             startup_timings=None) -> dict[str, Any]:
+        revision = self.reply_session_stamp()[1]
+        resp = self._selector_get(
+            "/selector/catalog", startup_timings=startup_timings, revision=revision,
             query={"active_only": "true" if active_only and not include_paused else "false"},
             auth_required=True,
         )
-        items = resp.get("items") if isinstance(resp.get("items"), list) else []
+        if not isinstance(resp.get("items"), list):
+            raise PlatformClientError("岗位目录数据不完整，请重新刷新", code="invalid_catalog")
+        items = resp["items"]
         if include_paused:
             # The server's all-status endpoint includes filled roles and inactive companies.
             visible = []
@@ -2033,8 +2149,13 @@ class PlatformClient:
         # The selector describes team publications. Resolve the current actor's
         # effective source by exact wordbook ID, independently of catalog order.
         try:
-            effective = self._request_json("GET", "/wordbooks/effective", auth_required=True)
-        except PlatformClientError:
+            wordbooks = getattr(startup_timings, "wordbooks", None)
+            if wordbooks is None:
+                effective = self._selector_get("/wordbooks/effective", startup_timings=startup_timings,
+                                               revision=revision, auth_required=True)
+            else:
+                effective = wordbooks.result(timeout=startup_timings.remaining())
+        except (PlatformClientError, TimeoutError):
             effective = {}
         by_id = {
             row["wordbook_id"]: row for row in (effective.get("items") or [])
@@ -2087,7 +2208,8 @@ class PlatformClient:
                     "rag_ready": rag.get("rag_ready", job.get("rag_ready")) is True,
                 }
         with self._lock:
-            if revision != self._reply_session_revision:
+            if (revision != self._reply_session_revision or
+                    (hasattr(startup_timings, "can_apply") and not startup_timings.can_apply())):
                 raise PlatformClientError("登录状态已变化", code="session_changed")
             if include_paused or self._selector_revision != revision:
                 self._selector_jobs = {}
@@ -2178,8 +2300,10 @@ class PlatformClient:
         with self._lock:
             if stamp != self.reply_session_stamp():
                 raise PlatformClientError("登录状态已变化", code="session_changed")
-            prev = dict(self._daily_mappings.get(title) or {})
-            for keep_key in ("auto_greet", "greet_target", "cloud_job_name", "boss_job_key"):
+            slot = self._mapping_slot(title, record)
+            prev = dict(self._daily_mappings.get(slot) or {})
+            for keep_key in ("auto_greet", "greet_target", "cloud_job_name", "boss_job_key", "boss_job_id",
+                             "boss_account_id", "boss_original_title", "boss_display_title", "boss_title_aliases"):
                 if keep_key in prev and keep_key not in record:
                     record[keep_key] = prev[keep_key]
             record["auto_reply"] = bool(record.get("reply_enabled", True))
@@ -2187,7 +2311,7 @@ class PlatformClient:
             if record.get("job_title") and not record.get("cloud_job_name"):
                 record["cloud_job_name"] = str(record["job_title"])
             self._active_mapping = dict(record)
-            self._daily_mappings[title] = dict(record)
+            self._daily_mappings[slot] = dict(record)
             self._active_wordbook = None
             self._persist_session()
         return record
@@ -2287,12 +2411,15 @@ class PlatformClient:
             for item in resp_items:
                 if isinstance(item, dict) and item.get("boss_published_title") and item.get("job_id") is not None:
                     t_key = str(item["boss_published_title"]).strip()
-                    prev = dict(self._daily_mappings.get(t_key) or {})
+                    slot = self._cloud_mapping_slot(t_key, item)
+                    if slot is None:
+                        continue
+                    prev = dict(self._daily_mappings.get(slot) or {})
                     merged_item = {**prev, **item}
                     merged_item["auto_reply"] = bool(merged_item.get("auto_reply", merged_item.get("reply_enabled", True)))
                     merged_item["reply_enabled"] = bool(merged_item["auto_reply"])
                     merged_item["cloud_job_id"] = merged_item.get("job_id")
-                    self._daily_mappings[t_key] = merged_item
+                    self._daily_mappings[slot] = merged_item
             self._persist_session()
         return {"ok": True, "count": len(resp_items), **resp}
 
@@ -2316,6 +2443,35 @@ class PlatformClient:
             self._job_sort_order = [item for item in self._job_sort_order if item not in tokens]
             self._persist_session()
 
+    def _mapping_slot(self, title, row):
+        """Keep the legacy title key unless another BOSS account already owns it."""
+        previous = self._daily_mappings.get(title)
+        if previous is not None and mapping_account_matches(previous, row):
+            return title
+        for slot, item in self._daily_mappings.items():
+            if item.get("boss_published_title") == title and mapping_account_matches(item, row):
+                return slot
+        if previous is None:
+            return title
+        account = str(row.get("boss_account_id") or row.get("boss_account_label") or "")
+        return "account:" + archive_id("boss-job", account, title)
+
+    def _cloud_mapping_slot(self, title, row):
+        slot = self._mapping_slot(title, row)
+        prev = self._daily_mappings.get(slot) or {}
+        # A cloud row may lack native IDs. It cannot reactivate a locally
+        # detached job or silently transfer its switches to a different binding.
+        if prev.get("boss_original_title"):
+            for key in ("job_id", "company_id", "boss_job_id"):
+                if row.get(key) is not None and str(row[key]) != str(prev.get(key)):
+                    return None
+        if not prev and not boss_native_job_id(row):
+            for saved in self._daily_mappings.values():
+                if (title in (saved.get("boss_title_aliases") or ())
+                        and mapping_account_matches(saved, row)):
+                    return None
+        return slot
+
     def save_local_job_configs(
         self,
         configs: list[dict[str, Any]],
@@ -2332,7 +2488,24 @@ class PlatformClient:
                 title = str(cfg.get("boss_published_title") or "").strip()
                 if not title:
                     continue
-                prev = dict(self._daily_mappings.get(title) or {})
+                slot = self._mapping_slot(title, cfg)
+                prev = dict(self._daily_mappings.get(slot) or {})
+                native = boss_native_job_id(cfg)
+                if native and boss_native_job_id(prev) not in ("", native):
+                    prev = {}
+                key = str(cfg.get("boss_job_key") or "")
+                def same_listing(other):
+                    prior_id = boss_native_job_id(other)
+                    if native and prior_id:
+                        return native == prior_id
+                    return bool(key.startswith("boss:") and key == other.get("boss_job_key"))
+                if (native or key.startswith("boss:")) and cfg.get("boss_original_title"):
+                    # Retire the prior title of this exact listing, never another
+                    # listing mapped to the same cloud knowledge base.
+                    for old_slot, old in list(self._daily_mappings.items()):
+                        if (old_slot != slot and same_listing(old)
+                                and mapping_account_matches(old, cfg)):
+                            del self._daily_mappings[old_slot]
                 merged = {**prev, **cfg}
                 merged["boss_published_title"] = title
                 merged["sort_order"] = sort_idx
@@ -2356,8 +2529,11 @@ class PlatformClient:
                 merged["reply_enabled"] = auto_reply
                 merged["auto_greet"] = bool(merged.get("auto_greet", False))
                 merged["greet_target"] = max(0, int(merged.get("greet_target") or 0))
-                self._daily_mappings[title] = merged
-                if (self._active_mapping or {}).get("boss_published_title") == title:
+                self._daily_mappings[slot] = merged
+                active = self._active_mapping or {}
+                if (mapping_account_matches(active, cfg) and
+                        (active.get("boss_published_title") == title or
+                         same_listing(active))):
                     self._active_mapping = dict(merged) if merged.get("job_id") else None
                 saved.append(dict(merged))
             if new_order_keys:
@@ -2365,22 +2541,26 @@ class PlatformClient:
                     if prev_k not in new_order_keys:
                         new_order_keys.append(prev_k)
                 self._job_sort_order = new_order_keys
-            if active_title and active_title in self._daily_mappings and self._daily_mappings[active_title].get("job_id") is not None:
-                self._active_mapping = dict(self._daily_mappings[active_title])
+            selected = next((m for m in saved if m.get("boss_published_title") == active_title
+                             and m.get("job_id") is not None), None)
+            if selected:
+                self._active_mapping = dict(selected)
                 self._active_wordbook = None
             self._persist_session()
         return saved
 
-    def get_daily_mappings(self, *, mapping_date: str | None = None) -> dict[str, Any]:
+    def get_daily_mappings(self, *, mapping_date: str | None = None, startup_timings=None) -> dict[str, Any]:
         """Fetch today's BOSS-to-cloud job mappings (merges cloud response with local cache)."""
         target_date = str(mapping_date or _china_today_iso()).strip()
         source = "local_cache"
         stamp = self.reply_session_stamp()
         if self.is_authenticated and not self._offline_mode:
+            with self._lock:
+                baseline = ({title: dict(row) for title, row in self._daily_mappings.items()}
+                            if startup_timings is not None else None)
             try:
-                resp = self._request_json(
-                    "GET",
-                    "/mappings/daily",
+                resp = self._selector_get(
+                    "/mappings/daily", startup_timings=startup_timings, revision=stamp[1],
                     query={"mapping_date": target_date},
                     auth_required=True,
                 )
@@ -2390,13 +2570,34 @@ class PlatformClient:
                 with self._lock:
                     if stamp != self.reply_session_stamp():
                         raise PlatformClientError("登录状态已变化", code="session_changed")
+                    if baseline is not None and target_date != _china_today_iso():
+                        raise PlatformClientError("日期已变化", code="date_changed")
+                    if hasattr(startup_timings, "can_apply"):
+                        if not startup_timings.can_apply():
+                            raise PlatformClientError("自检状态已变化", code="session_changed")
+                        if not (isinstance(resp.get("items"), list) or isinstance(resp.get("data"), list)):
+                            raise PlatformClientError("映射数据不完整", code="invalid_mappings")
+                        startup_timings.raw_mappings = {
+                            "source": "cloud", "mapping_date": target_date, "items": raw_items,
+                        }
                     for item in raw_items:
                         if not isinstance(item, dict):
                             continue
                         title = str(item.get("boss_published_title") or "").strip()
                         if title and item.get("job_id") is not None:
-                            prev = dict(self._daily_mappings.get(title) or {})
+                            # A late startup response must not overwrite an intervening edit.
+                            slot = self._cloud_mapping_slot(title, item)
+                            if slot is None or (baseline is not None and baseline.get(slot) != self._daily_mappings.get(slot)):
+                                continue
+                            prev = dict(self._daily_mappings.get(slot) or {})
                             merged_item = {**prev, **item}
+                            # Follow-up permission is local and specific to this binding.
+                            if prev and (str(prev.get("job_id")) != str(item["job_id"]) or
+                                         (prev.get("boss_account_label") and item.get("boss_account_label") and
+                                          prev["boss_account_label"] != item["boss_account_label"])):
+                                merged_item["auto_followup"] = False
+                            elif "auto_followup" in prev:
+                                merged_item["auto_followup"] = prev["auto_followup"]
                             if "auto_reply" not in prev:
                                 merged_item["auto_reply"] = bool(item.get("reply_enabled", True))
                             else:
@@ -2404,12 +2605,12 @@ class PlatformClient:
                             merged_item["cloud_job_id"] = item["job_id"]
                             if item.get("job_title") or item.get("mapped_job_title"):
                                 merged_item["cloud_job_name"] = str(item.get("job_title") or item["mapped_job_title"])
-                            self._daily_mappings[title] = merged_item
+                            self._daily_mappings[slot] = merged_item
                     if self._daily_mappings:
                         self._persist_session()
                 source = "cloud"
             except PlatformClientError as exc:
-                if exc.status_code not in (403, 404, 405):
+                if hasattr(startup_timings, "can_apply") or exc.status_code not in (403, 404, 405):
                     raise
         with self._lock:
             items = self.daily_mappings_list()
@@ -2423,9 +2624,83 @@ class PlatformClient:
         }
 
     def sync_boss_region(self, city, district, areas, *, person):
-        return self._request_json("PUT", "/boss-regions",
-                                  body={"city": city, "district": district, "areas": areas},
-                                  operation_person=person, timeout_seconds=3)
+        """PUT is a complete snapshot. Never truncate or drop an invalid area."""
+        values = [str(v).strip() if isinstance(v, str) else "" for v in (city, district, *areas)]
+        for i, value in enumerate(values):
+            if (not value or value == "不限" or len(value) > (40 if i < 2 else 80)
+                    or not re.fullmatch(r"[\w\u3400-\u9fff·•（）() .&/＋+\-－、]+", value)
+                    or re.search(r"\d{7,}", value)):
+                raise PlatformClientError("区域名称校验未通过", code="invalid_region")
+        names = list(dict.fromkeys(values[2:]))
+        if not 1 <= len(names) <= 300:
+            raise PlatformClientError("商圈数量校验未通过", code="invalid_region")
+        if not person or not person[0] or person != self.operation_person_stamp():
+            raise PlatformClientError("登录状态已变化", code="operation_person_changed")
+        response = self._request_json("PUT", "/boss-regions",
+                                      body={"city": values[0], "district": values[1], "areas": names},
+                                      operation_person=person, timeout_seconds=5)
+        if type(response.get("count")) is not int or response["count"] != len(names):
+            raise PlatformClientError("服务端未确认完整商圈数量", code="region_count_mismatch")
+        return response
+
+    def schedule_boss_region_sync(self, city, district, areas, *, person, log):
+        # Only a verified region reaches here. No network wait inside the UI lock.
+        # Serialize snapshots and keep the latest one for each owner/district.
+        key = (person, city, district)
+        with self._region_lock:
+            self._region_pending[key] = (tuple(areas), log)
+            if self._region_worker_active:
+                return
+            self._region_worker_active = True
+            try:
+                threading.Thread(target=self._drain_boss_regions, name="boss-region-sync", daemon=True).start()
+            except Exception:
+                self._region_worker_active = False
+                self._region_pending.pop(key, None)
+                raise
+
+    def _drain_boss_regions(self):
+        while True:
+            with self._region_lock:
+                if not self._region_pending:
+                    self._region_worker_active = False
+                    return
+                key = next(iter(self._region_pending))
+                names, log = self._region_pending.pop(key)
+            person, city, district = key
+            started = time.monotonic()
+            for attempt in (1, 2):
+                try:
+                    result = self.sync_boss_region(city, district, names, person=person)
+                    message = f"团队商圈同步成功 count={result['count']}"
+                    level = "info"
+                    break
+                except Exception as exc:
+                    status = exc.status_code if isinstance(exc, PlatformClientError) else None
+                    code = exc.code if isinstance(exc, PlatformClientError) else ""
+                    transient = (isinstance(exc, (TimeoutError, OSError)) or code == "network_error"
+                                 or status in (408, 500, 502, 503, 504))
+                    if attempt == 1 and transient:
+                        time.sleep(.6)
+                        with self._region_lock:
+                            if key not in self._region_pending:
+                                continue
+                    # Never include response bodies, tenant/account data or raw exceptions.
+                    why = {401: "登录已失效", 403: "请核对组织和草稿权限", 404: "接口未找到",
+                           405: "接口不支持写入", 422: "商圈数据未通过校验",
+                           429: "接口限流"}.get(status)
+                    if not why:
+                        why = {"invalid_region": "本地商圈数据未通过校验",
+                               "operation_person_changed": "登录状态已变化",
+                               "region_count_mismatch": "服务端确认数量不一致",
+                               "invalid_json": "响应格式异常"}.get(code, "网络或服务暂不可用" if transient else "请求异常")
+                    level = "warning"
+                    message = f"区域已核对，团队商圈同步失败（{why}） http={status or 0} count={len(names)}"
+                    break
+            try:
+                log(level, f"{message} attempts={attempt} elapsed_ms={round(1000*(time.monotonic()-started))}")
+            except Exception:
+                pass  # The loop may already have stopped.
 
     def sync_wordbooks(
         self,
@@ -3636,9 +3911,21 @@ class PlatformClient:
                 owner = archive_id("desktop-operation-person", self._base_url, str(user["id"]))
             return owner, self._reply_session_revision
 
-    def _performance_request(self, method, path, **kwargs):
+    @staticmethod
+    def _performance_timeout(deadline):
+        # Self-check shares one network budget across all job scopes and the
+        # optional daily report. A pending batch will be retried by the owner.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise PlatformClientError("performance_upload_deferred", code="upload_budget", retryable=True)
+        return min(2.0, remaining)
+
+    def _performance_request(self, method, path, *, deadline=None, **kwargs):
         # Keep the original person and telemetry guards on both attempts.
         kwargs["renew_on_expiry"] = False
+        if deadline is not None:
+            kwargs["timeout_seconds"] = self._performance_timeout(deadline)
+            return self._request_json(method, path, **kwargs)
         with self._lock:
             stamp = self.reply_session_stamp()
             token = self._access_token
@@ -3739,6 +4026,14 @@ class PlatformClient:
         self._notice_event(reason if reason in ("unbound", "disabled", "duplicate", "stale", "no_contact")
                            else "rejected")
         return reason == "duplicate"
+
+    def send_log_feedback(self, payload, *, person):
+        """Only an explicit desktop submission can enqueue a feedback message."""
+        if not person or not person[0] or self.operation_person_stamp() != person:
+            raise PlatformClientError("operation_person_changed", code="operation_person_changed")
+        # No background retries. The UI resubmits the same id if needed.
+        return self._request_json("POST", "/xiaoba/feedback", body=payload, operation_person=person,
+                                  expected_revision=person[1], timeout_seconds=12, renew_on_expiry=False)
 
     def notify_xiaoba(self, dialog, details, *, candidate_owner: str) -> None:
         import time
@@ -4144,17 +4439,7 @@ class PlatformClient:
                 out["boss_job_id"] = job_id
             if job_title:
                 out["boss_job_title"] = job_title
-            allowed_item_keys = (
-                "stat_date",
-                "viewed_by_me",
-                "viewed_me",
-                "chatted_by_me",
-                "greeted_by_me",
-                "candidate_new_greetings",
-                "resumes_received",
-                "exchanged_phone",
-                "exchanged_wechat",
-            )
+            allowed_item_keys = ("stat_date", *_BOSS_MONTHLY_METRICS)
             items_out = [
                 {k: raw[k] for k in allowed_item_keys if k in raw}
                 for raw in (body.get("items") or ())
@@ -4163,7 +4448,126 @@ class PlatformClient:
             out["items"] = items_out
         return out
 
-    def ingest_boss_history(self, kind: str, body: dict[str, Any], *, expected_person) -> dict[str, Any]:
+    def _monthly_increment(self, action, payload, expected_person, deadline):
+        """Bind both ends of the request to one live session. Never enqueue legacy ingest."""
+        def budget():
+            if deadline is not None and not (
+                type(deadline) in (int, float) and time.monotonic() < deadline < float("inf")
+            ):
+                raise PlatformClientError("upload_budget", code="upload_budget", retryable=True)
+
+        with self._lock:
+            owner = self._performance_owner()
+            person = self.operation_person_stamp()
+            if not owner or not person[0] or self.offline_mode or self.is_guest:
+                raise PlatformClientError("local_only", code="local_only")
+            if expected_person != person or type(expected_person[1]) is not int:
+                raise PlatformClientError("performance_owner_changed", code="performance_owner_changed")
+        budget()
+        try:
+            result = self._performance_request(
+                "POST", "/performance/boss/monthly/" + action, body=payload,
+                operation_person=person, telemetry_owner=owner, expected_revision=person[1],
+                timeout_seconds=5, deadline=deadline,
+            )
+        except (PlatformClientError, OSError) as exc:
+            status = getattr(exc, "status_code", None)
+            if status in (404, 405):
+                code = "endpoint_unavailable"
+            elif getattr(exc, "code", None) in ("operation_person_changed", "session_changed", "telemetry_owner_changed"):
+                code = "performance_owner_changed"
+            elif getattr(exc, "code", None) == "upload_budget":
+                code = "upload_budget"
+            else:
+                code = "missing_query_failed" if action == "missing" else "upload_failed"
+            raise PlatformClientError(code, code=code, status_code=status if type(status) is int else None,
+                                      retryable=bool(getattr(exc, "retryable", False))) from None
+        with self._lock:
+            if self.operation_person_stamp() != person or self._performance_owner() != owner:
+                raise PlatformClientError("performance_owner_changed", code="performance_owner_changed")
+        budget()
+        return result
+
+    def boss_monthly_missing(self, date_from, date_to, *, account_label, account_id, scopes,
+                             expected_person, deadline=None) -> list[list[str]]:
+        """Return one strictly ordered missing-day list for every requested scope."""
+        today = _china_today_iso()
+        first, last = (_closed_monthly_date(value, today) for value in (date_from, date_to))
+        days = (last - first).days + 1
+        if not 1 <= days <= 366 or not isinstance(scopes, (list, tuple)) or not 1 <= len(scopes) <= 500:
+            raise ValueError("invalid_monthly_range_or_scopes")
+        payload = _monthly_fields({"boss_account_label": account_label, "boss_account_id": account_id}, account=True)
+        payload.update(date_from=date_from, date_to=date_to, scopes=[_monthly_fields(scope) for scope in scopes])
+        count = len(payload["scopes"])
+        result = self._monthly_increment("missing", payload, expected_person, deadline)
+        rows = result.get("scopes") if isinstance(result, dict) else None
+        if (not isinstance(rows, list) or len(rows) != count or result.get("ok", True) is not True
+                or result.get("date_from") != date_from or result.get("date_to") != date_to):
+            raise PlatformClientError("missing_unverified", code="missing_unverified")
+        allowed = {(first + timedelta(days=i)).isoformat() for i in range(days)}
+        missing = []
+        for i, row in enumerate(rows):
+            values = row.get("missing_dates") if isinstance(row, dict) else None
+            if (not isinstance(values, list) or len(values) > days
+                    or type(row.get("index")) is not int or row["index"] != i
+                    or any(not isinstance(value, str) or value not in allowed for value in values)
+                    or any(a >= b for a, b in zip(values, values[1:]))):
+                raise PlatformClientError("missing_unverified", code="missing_unverified")
+            missing.append(list(values))
+        return missing
+
+    def ingest_boss_monthly_missing(self, body, *, expected_person, deadline=None) -> dict[str, Any]:
+        """Insert closed days only. A failed or ambiguous receipt must never schedule an overwrite."""
+        items = body.get("items") if isinstance(body, dict) else None
+        if not isinstance(items, list) or not 1 <= len(items) <= 31:
+            return {"ok": False, "code": "invalid_monthly_batch"}
+        today = _china_today_iso()
+        try:
+            payload = _monthly_fields({k: body.get(k) for k in ("boss_account_label", "boss_account_id")}, account=True)
+            payload.update(_monthly_fields({k: body.get(k) for k in ("boss_job_title", "boss_job_id")}))
+            records, seen = [], set()
+            for row in items:
+                day = _closed_monthly_date(row.get("stat_date") if isinstance(row, dict) else None, today)
+                if day in seen or any(type(row.get(k)) is not int or row[k] < 0 for k in _BOSS_MONTHLY_METRICS):
+                    return {"ok": False, "code": "invalid_monthly_batch"}
+                seen.add(day)
+                records.append({key: row[key] for key in ("stat_date", *_BOSS_MONTHLY_METRICS)})
+            payload["items"] = records
+            result = self._monthly_increment("ingest-missing", payload, expected_person, deadline)
+        except ValueError:
+            return {"ok": False, "code": "invalid_monthly_batch"}
+        except PlatformClientError as exc:
+            failure = {"ok": False, "code": exc.code}
+            if type(exc.status_code) is int and 100 <= exc.status_code <= 599:
+                failure["status_code"] = exc.status_code
+            return failure
+        if isinstance(result, dict) and result.get("ok", True) is True:
+            saved, existing = result.get("saved_count"), result.get("existing_count")
+            if (type(saved) is int and type(existing) is int and min(saved, existing) >= 0
+                    and saved + existing == len(seen)):
+                return {"ok": True, "saved_count": saved, "existing_count": existing}
+        return {"ok": False, "code": "receipt_unverified"}
+
+    def boss_monthly_day(self, day, *, account_label, account_id, expected_person):
+        """Look up only the closed all-jobs day under the same owner as monthly ingest."""
+        query = {"date_from": day, "date_to": day, "boss_account_label": account_label.strip()[:128]}
+        if account_id:
+            query["boss_account_id"] = account_id.strip()[:180]
+        # An unknown response is never proof of a gap.
+        data = self._request_json(
+            "GET", "/performance/boss/monthly", query=query, operation_person=expected_person,
+            expected_revision=expected_person[1], renew_on_expiry=False, timeout_seconds=1.5,
+        )
+        rows = data.get("items") if isinstance(data, dict) else None
+        if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict):
+            if rows[0].get("stat_date") == day:
+                return rows[0]
+        if rows == []:
+            return None
+        raise ValueError("unverified monthly day")
+
+    def ingest_boss_history(self, kind: str, body: dict[str, Any], *, expected_person,
+                            deadline=None) -> dict[str, Any]:
         """Submit a verified BOSS history batch and recognize older platform deployments."""
         if kind not in ("open-jobs", "monthly"):
             raise ValueError("invalid BOSS history kind")
@@ -4177,6 +4581,7 @@ class PlatformClient:
             result = self._performance_request(
                 "POST", f"/performance/boss/{kind}/ingest", body=payload,
                 telemetry_owner=owner, operation_person=expected_person, timeout_seconds=5,
+                **({"deadline": deadline} if deadline is not None else {}),
             )
         except PlatformClientError as exc:
             code = "endpoint_unavailable" if exc.status_code in (404, 405) else "upload_failed"
@@ -4188,7 +4593,7 @@ class PlatformClient:
                 "detail": detail,
             }
         count = result.get("saved_count") if isinstance(result, dict) else None
-        if type(count) is not int or count != len(payload["items"]):
+        if type(count) is not int or count != len(payload["items"]) or result.get("ok") is False:
             return {"ok": False, "code": "receipt_unverified"}
         return {"ok": True, "saved_count": count}
 
@@ -4202,6 +4607,7 @@ class PlatformClient:
         boss_account_id: str | None = None,
         enqueue_on_failure: bool = True,
         expected_person: tuple[str, int] | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         """Idempotently ingest yesterday's BOSS performance KPIs to ``POST /api/v1/performance/daily/ingest``."""
         clean_date = str(stat_date or "").strip()
@@ -4260,7 +4666,9 @@ class PlatformClient:
             body["captured_stat_date"] = captured_stat_date
             if isinstance(boss_account_id, str) and boss_account_id.strip():
                 body["boss_account_id"] = boss_account_id.strip()
-        with self._performance_ingest_lock:
+        if not self._performance_ingest_lock.acquire(blocking=deadline is None):
+            return {"ok": False, "queued": False, "code": "performance_busy"}
+        try:
             with self._lock:
                 if expected_person is not None and expected_person != self.operation_person_stamp():
                     return {"ok": False, "queued": False, "code": "performance_owner_changed"}
@@ -4279,7 +4687,7 @@ class PlatformClient:
             if pending:
                 return {"ok": False, "queued": True, "code": "performance_retry_pending"}
             try:
-                result = self._post_performance(owner, body, expected_person=expected_person)
+                result = self._post_performance(owner, body, expected_person=expected_person, deadline=deadline)
                 if result.get("ok") and not result.get("skipped_duplicate"):
                     with self._lock:
                         self._persist_retry_queue()
@@ -4292,6 +4700,8 @@ class PlatformClient:
                     self._enqueue_retry("performance_daily_ingest", payload, str(exc))
                     return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
                 raise
+        finally:
+            self._performance_ingest_lock.release()
 
     @staticmethod
     def _complete_performance_record(raw: Any) -> bool:
@@ -4314,11 +4724,12 @@ class PlatformClient:
             identity_parts = (self._base_url, str(identity))
         return hashlib.sha256(json.dumps(identity_parts).encode()).hexdigest()
 
-    def _supports_performance_collection_status(self) -> bool:
+    def _supports_performance_collection_status(self, deadline=None) -> bool:
         # The platform has no capability endpoint. Inspect the actual request schema before
         # sending reports that a legacy API could interpret as zero-filled KPI rows.
         try:
-            spec = self._request_json("GET", "/openapi.json", auth_required=False)
+            spec = self._request_json("GET", "/openapi.json", auth_required=False,
+                                      **({"timeout_seconds": self._performance_timeout(deadline)} if deadline is not None else {}))
         except PlatformClientError as exc:
             if exc.retryable:
                 raise
@@ -4345,18 +4756,20 @@ class PlatformClient:
         return ("post" in route and {"boss_account_id", "captured_stat_date"} <= request.keys()
                 and {"boss_job_id", "collection_status", "metric_status"} <= record.keys())
 
-    def _post_performance(self, owner: str, body: dict[str, Any], *, expected_person=None) -> dict[str, Any]:
+    def _post_performance(self, owner: str, body: dict[str, Any], *, expected_person=None,
+                          deadline=None) -> dict[str, Any]:
         if owner != self._performance_owner():
             return {"ok": False, "queued": False, "code": "performance_owner_changed"}
         records = body.get("records")
         if not isinstance(records, list) or not records:
             return {"ok": False, "queued": False, "code": "performance_metrics_incomplete"}
         extended = "captured_stat_date" in body
-        if extended and self._supports_performance_collection_status():
+        opts = {"deadline": deadline} if deadline is not None else {}
+        if extended and self._supports_performance_collection_status(**opts):
             if owner != self._performance_owner():
                 return {"ok": False, "queued": False, "code": "performance_owner_changed"}
             response = self._performance_request("POST", "/performance/daily/ingest", body=body, telemetry_owner=owner,
-                                          operation_person=expected_person)
+                                          operation_person=expected_person, **opts)
             results = response.get("results")
             if (response.get("ok") is False or not isinstance(results, list) or len(results) != len(records)
                     or any(not isinstance(item, dict) or item.get("result") not in ("written", "already_exists")
@@ -4392,10 +4805,13 @@ class PlatformClient:
                     "legacy_skipped_records": legacy_skipped}
         response = self._performance_request(
             "POST", "/performance/daily/ingest", body={**body, "records": list(unsent.values())},
-            telemetry_owner=owner, operation_person=expected_person,
+            telemetry_owner=owner, operation_person=expected_person, **opts,
         )
         if response.get("ok") is False:
             return {**response, "queued": False}
+        if deadline is not None and (response.get("ok") is not True or (
+                "ingested" in response and (type(response["ingested"]) is not int or response["ingested"] != len(unsent)))):
+            return {"ok": False, "queued": False, "code": "performance_receipt_unverified"}
         with self._lock:
             self._performance_receipts.update(dict.fromkeys(unsent))
             self._performance_receipts = dict(list(self._performance_receipts.items())[-2048:])

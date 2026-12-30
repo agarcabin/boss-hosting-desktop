@@ -250,13 +250,13 @@ export function JobsTab({
                             </span>
                             <span
                               className={`cloud-pill ${
-                                job.rag_sync.rag_ready ? 'cloud-pill--ok' : 'cloud-pill--warn'
+                                !job.rag_sync.rag_pending && job.rag_sync.rag_ready ? 'cloud-pill--ok' : 'cloud-pill--warn'
                               }`}
                             >
                               <Layers size={10} />
-                              {job.rag_sync.rag_ready
+                              {!job.rag_sync.rag_pending && job.rag_sync.rag_ready
                                 ? '知识库就绪'
-                                : '知识库待同步'}
+                                : job.rag_sync.rag_pending ? '知识库待同步' : '知识库未就绪'}
                             </span>
                             {job.salary_structure && (
                               <span

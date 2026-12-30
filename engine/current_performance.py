@@ -131,6 +131,15 @@ class CurrentPerformancePublisher:
                 )
                 self._set_lease(None)
 
+    def can_skip_presence_probe(self, person, generation):
+        """Skip one non-transactional observation, never renew from stale identity."""
+        with self.lock:
+            lease = self.lease
+            now = self.clock()
+            return bool(lease and generation is not None and person[0]
+                        and lease.source == OperationSession(person, generation)
+                        and now < self.next_heartbeat and now + 5 < self.expires_at)
+
     def maintain(self, expected=None) -> Lease | None:
         with self.lock:
             source = self.observe()

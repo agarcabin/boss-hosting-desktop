@@ -62,6 +62,19 @@ class OperationCounts:
             # The action already has its receipt. A counter failure must never retry the action.
             logging.getLogger(__name__).warning("operation_count_write_failed")
 
+    def confirm_recovered(self, person: str, event_id: str) -> bool:
+        """Only replay the original event under the original logged-in owner."""
+        stamp = self.person()
+        if not person or stamp[0] != person or not event_id:
+            return False
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self.person() != stamp:
+                return False
+            db.execute("INSERT INTO confirmed_operations VALUES (?, ?, 'replied') ON CONFLICT(event) DO NOTHING",
+                       (event_id, person))
+            return True
+
     def current(self) -> dict | None:
         person = self.person()
         if not person[0]:

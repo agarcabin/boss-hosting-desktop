@@ -462,6 +462,36 @@ class Beta6Stage1BackendTests(unittest.TestCase):
             self.assertEqual(cached_res["jobs"][0]["boss_published_title"], "电子工程师")
             self.assertEqual(cached_res["jobs"][0]["boss_job_key"], "boss-id:bj-100")
 
+    def test_restart_with_five_new_greetings_after_three(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ", {"BOSS_HOSTING_DESKTOP_STATE_DIR": tmp, "BOSS_HOSTING_REPLY_STATE_DIR": tmp}
+        ):
+            srv = SidecarServer(bearer_token="a" * 64, auto_start_monitor=False)
+            self.addCleanup(srv.shutdown)
+            client = srv.platform_client
+            client._user = {"id": 101, "username": "hr_demo", "role": "recruiter"}
+            client._access_token = "tok_synthetic"
+            client._base_url = "https://platform.example.invalid/platform"
+            client.sync_daily_mappings_batch = Mock(return_value={"ok": True})
+            srv.boss.read_bound_native_account_id = lambda: "synthetic-account"
+            srv.boss.read_current_native_account_id = lambda: "synthetic-account"
+            srv._published_jobs = [dict(boss_job_id="mock-1", title="样例岗位", status="active")]
+            srv._published_jobs_meta = {"account_label": "测试招聘账号"}
+            row = dict(boss_published_title="样例岗位", company_id=1, cloud_job_id=501,
+                       auto_reply=True, auto_greet=True, greet_target=3)
+            srv._rpc_platform_job_configs_save({"items": [row]})
+            account = srv._quota_account()
+            key = srv._quota_job(account, "cloud:501", "样例岗位")
+            for i in range(3):
+                token, _ = srv.greeting_quotas.reserve(account, key, f"synthetic-{i}")
+                srv.greeting_quotas.resolve(account, token, "sent")
+            row["greet_target"] = 5
+            srv._rpc_platform_job_configs_save({"items": [row]})
+            saved = srv._save_job_configs_internal(srv._selected_hosting_jobs([row]))
+            self.assertEqual(saved["total_greet_target"], 5)
+            snap = srv.greeting_quotas.snapshot(account, key)
+            self.assertEqual((snap["completed"], snap["target"], snap["remaining"]), (3, 8, 5))
+
     def test_metrics_by_scope_multi_job_configs_reply_only_hosting_and_no_legacy_fallback(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
             "os.environ", {"BOSS_HOSTING_DESKTOP_STATE_DIR": tmp, "BOSS_HOSTING_REPLY_STATE_DIR": tmp}

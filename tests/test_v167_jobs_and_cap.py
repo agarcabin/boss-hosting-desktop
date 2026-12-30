@@ -68,7 +68,7 @@ class JobTests(unittest.TestCase):
 
     @patch("job_paging.time.sleep")
     def test_incomplete_or_wrong_account(self, _):
-        for bad in (dict(result("岗位"), paging={"complete": False}), result("岗位…"),
+        for bad in (dict(result("岗位"), paging={"complete": False}), result("..."),
                     dict(result("岗位"), source="recommend_header")):
             self.assertFalse(job_paging.fetch_with_retries(lambda: bad, confirm=True)["ok"])
         fetch = Mock(side_effect=[result("岗位"), result("岗位", account="b")])
@@ -232,8 +232,9 @@ class CapTests(unittest.TestCase):
 
     def test_handoff_respects_reply_and_stop(self):
         ctrl = Mock()
-        ctrl.start_standalone.return_value = {"standalone_state": "running"}
+        ctrl.start_standalone.return_value = {"standalone_state": "running", "latest_run_id": "demo"}
         srv = SimpleNamespace(anomaly_monitor=am.AnomalyMonitor(collector=Mock()), _lock=threading.RLock(),
+                              _greeting_average=SidecarServer._greeting_average,
                               _stopping_run_ids=set(), _active_run_id=None, _terminating=threading.Event(),
                               auto_reply_controller=ctrl,
                               _idle_run_status=lambda: {}, log=Mock(), emit_event=Mock())
@@ -241,9 +242,11 @@ class CapTests(unittest.TestCase):
                                _stop_event=threading.Event(), _pause_event=threading.Event())
         self.assertFalse(SidecarServer._start_reply_after_greeting(srv, "r", loop, "greeting_cap_reached"))
         loop.config.auto_reply_enabled = True
+        loop.greeting_average = lambda: 43.5
         loop._stop_event.set()
         self.assertFalse(SidecarServer._start_reply_after_greeting(srv, "r", loop, "greeting_cap_reached"))
         loop._stop_event.clear()
         self.assertTrue(SidecarServer._start_reply_after_greeting(srv, "r", loop, "greeting_cap_reached"))
         self.assertTrue(srv._reply_only_hosting_active)
+        self.assertEqual(srv._reply_greet_average, ("demo", 43.5))
         ctrl.start_standalone.assert_called_once()

@@ -6,13 +6,16 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 
-import { checkPresentation, reminderCheck } from '../src/lib/checkPresentation.ts';
+import { checkPresentation, displayChecks, reminderCheck } from '../src/lib/checkPresentation.ts';
 import { formatFriendlyError } from '../src/lib/friendlyError.ts';
 import {
   advanceVisualQueue,
+  acceptsCheckProgress,
   createActiveVisualQueue,
+  createSettledVisualQueue,
   createDefaultSelfCheckSteps,
   deriveVisualSelfCheckItems,
+  interruptedCheck,
   SELF_CHECK_BOOTSTRAP_STEP_ID,
   SELF_CHECK_BOOTSTRAP_STEP_MS,
   SELF_CHECK_STEP_ANIMATION_MS,
@@ -293,4 +296,56 @@ it('shows measured diagnostics and preserves live status in the compact self-che
   assert.match(detail('uia3', '正在检查页面内容读取...', 'running'), /UIA3/);
   assert.equal(detail('boss_proc', '等待 BOSS 登录，登录后将自动继续…', 'running'), '等待 BOSS 登录，登录后将自动继续…');
   assert.equal(detail('boss_published_jobs', '正在同步昨日及历史业绩…', 'running'), '正在同步昨日及历史业绩…');
+});
+
+it('keeps an early reminder gray until smart services have been checked and never serializes the RPCs', () => {
+  const steps = createDefaultSelfCheckSteps();
+  const before = steps.map(x => x.id);
+  const status = reminderCheck({enabled:false,job_switch_enabled:true,bound:true,online:true,reachable:true});
+  for (const pending of [true,false]) {
+    const items = displayChecks(steps,status,pending);
+    const index = items.findIndex(item => item.title === '智能服务');
+    assert.ok(index > 0);
+    assert.equal(items[index + 1].id,'xiaoba');
+    assert.equal(items[index + 1].title, '小八提醒');
+    assert.equal(items[index + 1].status,'pending');
+    assert.equal(items[index + 1].detail, '等待检查');
+    const running = steps.map((step, i) => i <= index ?
+      {...step, status: i === index ? 'running' as const : 'passed' as const} : step);
+    assert.equal(displayChecks(running,status,pending)[index + 1].status, 'pending');
+    const checked = steps.map((step, i) => i <= index ? {...step, status: 'passed' as const} : step);
+    const shown = displayChecks(checked,status,pending);
+    assert.equal(shown[index + 1].status,pending ? 'running' : 'passed');
+    assert.equal(shown[index + 2].status,'pending');
+    const failed = reminderCheck({enabled:true,bound:true,online:false,reachable:false});
+    assert.equal(displayChecks(checked, failed, false)[index + 1].status, 'failed');
+    assert.equal(displayChecks(steps, failed, false)[index + 1].status, 'pending');
+    assert.equal(items[index + 2].id,'cloud_jobs');
+    assert.deepEqual(items.filter(it => it.id !== 'xiaoba').map(x => x.id),before);
+  }
+  assert.deepEqual(displayChecks(steps,null,false).map(x => x.id),before);
+});
+
+it('applies the newest snapshot instantly, holds a slow monthly read, rejects late polls and prior runs', () => {
+  const items = createDefaultSelfCheckSteps().map(x => ({...x,
+    status: x.id === 'monthly_data' ? 'running' as const : 'passed' as const}));
+  const slow = {check_id:'this', sequence:12, running:true, checked_at:'', ok:null, items};
+  const end = {...slow, sequence:15, running:false, ok:true,
+    items: items.map(x => ({...x,status:'passed' as const}))};
+  assert.equal(acceptsCheckProgress('this', slow, {...slow,sequence:11}),false);
+  assert.equal(acceptsCheckProgress('this', slow, {...end,check_id:'old'}),false);
+  assert.equal(acceptsCheckProgress('this', slow, end),true);
+  assert.equal(acceptsCheckProgress('this', end, {...slow,sequence:16}),false);
+  assert.equal(acceptsCheckProgress(null, end, slow),false);
+  assert.equal(deriveVisualSelfCheckItems(createSettledVisualQueue(slow.items)).at(-1)?.status,'running');
+  assert.equal(createSettledVisualQueue(end.items).visualAllPassed,true);
+  const monthly = end.items.find(item => item.id === 'monthly_data')!;
+  assert.equal(createSettledVisualQueue([{...monthly,monthly_outcome:'cached'}]).visualAllPassed,true);
+  assert.equal(createSettledVisualQueue([{...monthly,monthly_outcome:'partial'}]).visualAllPassed,false);
+  assert.equal(createSettledVisualQueue([{...monthly,scope_unverified:true}]).visualAllPassed,false);
+  const stopped = interruptedCheck(slow);
+  assert.equal(stopped.running,false);
+  assert.equal(stopped.restart_wait,null);
+  assert.equal(stopped.items.at(-1)?.status,'failed');
+  assert.equal(createSettledVisualQueue(stopped.items).visualAllPassed,false);
 });

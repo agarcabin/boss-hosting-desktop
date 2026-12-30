@@ -314,7 +314,7 @@ class TestPagedJobReadingEngine(unittest.TestCase):
                 Mock(element=object()), first, [j for j, _n in first], walker=None,
             )
         self.assertEqual([j["title"] for j in out], [_job(i)["title"] for i in range(12)])
-        # Four options never trigger any wheel traffic.
+        # 无可核验的可见行坐标，不能盲目滚动。
         adapter.backend = Mock(scroll_render_point_wheel=Mock())
         few = visible()[:4]
         again = adapter._page_data_recruit_dropdown(Mock(element=object()), few, [j for j, _n in few])
@@ -397,7 +397,7 @@ class TestPagingTimeoutBudgets(unittest.TestCase):
         server = (ENGINE / "hosting_sidecar/server.py").read_text(encoding="utf-8-sig")
         self.assertEqual(server.count("options = dict(allow_navigation=allow_nav, include_closed=include_closed)"), 1)
         self.assertEqual(server.count("return fetch_fn(**options)"), 1)
-        self.assertEqual(server.count("return isolated_fetch(**options, on_trace="), 1)
+        self.assertEqual(server.count("snapshot = isolated_fetch(**options, on_trace="), 1)
         self.assertIn("result = fetch_with_retries(\n                        fetch_once,", server)
         self.assertIn("self._rpc_boss_fetch_published_jobs(", server)
 

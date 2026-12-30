@@ -1197,7 +1197,10 @@ class BossElectronAdapterTests(unittest.TestCase):
         adapter.bound_layers = be.DocumentLayers(recommend_frame=recommend_doc)
         adapter.backend.get_raw_view_walker = lambda: walker
         with patch.object(be, "resolve_card_open_target", wraps=be.resolve_card_open_target) as resolve:
-            light = ElectronGreetingLoop._scan_greeting_cards(SimpleNamespace(boss=adapter))
+            scan_costs = []
+            loop = SimpleNamespace(boss=adapter, _observe_list_cost=lambda *args: scan_costs.append(args))
+            light = ElectronGreetingLoop._scan_greeting_cards(loop)
+            self.assertEqual(len(scan_costs), 1)
             self.assertEqual([c.texts for c in light], [c.texts for c in cards])
             self.assertEqual([c.native_geek_id for c in light], [c.native_geek_id for c in cards])
             resolve.assert_not_called()

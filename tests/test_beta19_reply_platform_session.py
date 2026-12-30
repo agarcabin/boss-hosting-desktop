@@ -37,7 +37,13 @@ class ReplyPlatformSessionTests(unittest.TestCase):
                     expected = [101, 101] if timing == "unchanged" else [101]
                     self._check_reply(monitor, timing, expected, expected, clock_refresh=True)
 
-    def _check_reply(self, monitor, timing, expected_writes, expected_submits, *, clock_refresh=False):
+    def test_platform_switch_while_waiting_for_ready_button(self):
+        for timing in ("before_submit", "before_submit_back"):
+            with self.subTest(timing=timing):
+                self._check_reply(True, timing, [101], [], delayed_button=True)
+
+    def _check_reply(self, monitor, timing, expected_writes, expected_submits, *, clock_refresh=False,
+                     delayed_button=False):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             client = PlatformClient(
@@ -77,6 +83,9 @@ class ReplyPlatformSessionTests(unittest.TestCase):
             switched = False
             answer_read = False
             draft_reads = 0
+            # Automatic replies use the first ready readback. A forced reply
+            # retains its second check, and a disabled button delays readiness.
+            submit_read = 1 if monitor and not delayed_button else 2
 
             def change_session():
                 nonlocal switched
@@ -116,9 +125,11 @@ class ReplyPlatformSessionTests(unittest.TestCase):
                 dialog = boss.read_current_chat_dialog()
                 if writes and not submits:
                     draft_reads += 1
+                    if delayed_button and draft_reads == 1:
+                        dialog["send_button"] = Node(be.CT_BUTTON, class_name="disabled")
                 if not switched and answer_read and (
                     (timing.startswith("before_write") and not writes)
-                    or (timing.startswith("before_submit") and draft_reads == 2)
+                    or (timing.startswith("before_submit") and draft_reads == submit_read)
                     or (timing.startswith("first_receipt") and len(submits) == 1)
                 ):
                     change_session()
@@ -161,6 +172,8 @@ class ReplyPlatformSessionTests(unittest.TestCase):
                     result = ctrl.force_reply_current_dialog()
 
             self.assertEqual(requests, ["Bearer fixture-101"])
+            if timing == "unchanged" or timing.startswith("before_submit"):
+                self.assertEqual(draft_reads, submit_read)
             self.assertEqual((writes, submits), (expected_writes, expected_submits), result["action"])
             if timing == "unchanged":
                 self.assertEqual(result["action"], "replied")

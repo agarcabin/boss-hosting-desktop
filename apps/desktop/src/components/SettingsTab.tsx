@@ -25,7 +25,6 @@ import {
 import type {
   AppConfigResult,
   HostInfo,
-  LogEntry,
   PlatformStatusResult,
   UpdateCheckResult,
 } from '../types/ipc';
@@ -35,10 +34,13 @@ import { buildPlatformHomeUrl } from '../lib/authLinks';
 import { CollapsibleCard } from './CollapsibleCard';
 import { PlatformStatusBar } from './PlatformAuthGate';
 import { FocusSafeInput } from './FocusSafeField';
+import type { LogFeed } from '../lib/logFeed';
+import { RunningLogs } from './RunningLogs';
+import { LogFeedback } from './LogFeedback';
 
 interface SettingsTabProps {
   config: AppConfigResult;
-  logs: LogEntry[];
+  logFeed: LogFeed;
   platformStatus: PlatformStatusResult;
   hostInfo: HostInfo | null;
   updateState: UpdateCheckResult | null;
@@ -60,7 +62,7 @@ const DEEPSEEK_MODEL = 'deepseek-flash';
 
 export function SettingsTab({
   config,
-  logs,
+  logFeed,
   platformStatus,
   hostInfo,
   updateState,
@@ -112,7 +114,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '1.6.80';
+  const appVersion = hostInfo?.app_version ?? '1.6.112';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -378,6 +380,7 @@ export function SettingsTab({
     }
   };
 
+  const [logsOpen, setLogsOpen] = useState(false);
   const [logsCopied, setLogsCopied] = useState<boolean>(false);
   const [lastLogExportPath, setLastLogExportPath] = useState<string>('');
 
@@ -385,10 +388,10 @@ export function SettingsTab({
     setBusy('copy_logs');
     try {
       const result = await ipc.logsCopyText(500).catch((error) => {
-        if (logs.length === 0) throw error;
+        if (logFeed.recent().length === 0) throw error;
         return null;
       });
-      const fallbackLogs = logs.slice(-500);
+      const fallbackLogs = logFeed.recent();
       const text = result?.text || formatLogEntriesForCopy(fallbackLogs);
       if (!text) {
         onNotify('当前暂无可复制的运行日志', 'warn');
@@ -412,27 +415,13 @@ export function SettingsTab({
   const handleExportLogs = async () => {
     setBusy('export_logs');
     try {
-      const res = await ipc.logsExport({ limit: 500, prefer_desktop: true });
+      const res = await ipc.logsExport({ limit: 5000, prefer_desktop: true });
+      if (!res.ok || !(res.output_path || res.path)) throw new Error('无法保存到桌面');
       const savedPath = res.output_path || res.path;
       setLastLogExportPath(savedPath);
       onNotify(`已导出 ${res.line_count} 条运行日志：${savedPath}`, 'info');
     } catch (err) {
       onNotify(`导出日志失败：${err instanceof Error ? err.message : String(err)}`, 'error');
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const handleExportDiagnostics = async () => {
-    setBusy('diag');
-    try {
-      const res = await ipc.diagnosticsExport();
-      onNotify(
-        `已导出脱敏诊断包（已脱敏 ${res.redacted_items} 项）：${res.output_path}`,
-        'info',
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setBusy(null);
     }
@@ -1206,43 +1195,30 @@ export function SettingsTab({
         )}
       </CollapsibleCard>
 
-      <details className="card settings-diagnostics">
+      <details className="card settings-diagnostics" onToggle={(event) => setLogsOpen(event.currentTarget.open)}>
         <summary className="settings-diagnostics__summary">
           <span className="collapsible-card__title-group">
             <FileText size={15} className="text-brand" aria-hidden="true" />
-            <span className="collapsible-card__title">运行日志与诊断导出</span>
+            <span className="collapsible-card__title">运行日志</span>
           </span>
           <ChevronDown size={16} className="settings-diagnostics__chevron" aria-hidden="true" />
         </summary>
         <div className="settings-diagnostics__body">
-          <div className="log-stream" aria-label="实时阶段日志">
-            {logs.length === 0 ? (
-              <div className="empty-hint">暂无运行日志</div>
-            ) : (
-              logs.slice(-40).map((entry) => (
-                <div key={entry.id} className={'log-line log-line--' + entry.level}>
-                  <span className="log-time">{entry.timestamp}</span>
-                  <span className="log-stage">[{entry.stage}]</span>
-                  <span className="log-msg">{entry.message}</span>
-                </div>
-              ))
-            )}
-          </div>
-          <button
-            type="button"
-            className="btn btn-secondary"
+          <RunningLogs active={logsOpen} feed={logFeed} />
+          <LogFeedback
+            key={JSON.stringify([platformStatus.base_url, platformStatus.user?.id, platformStatus.user?.username])}
+            username={platformStatus.user?.username ?? ''}
+            online={isPlatformOnline}
             disabled={busy !== null}
-            onClick={onOpenErrorReport}
-          >
-            <MessageSquareWarning size={13} />
-            问题反馈
-          </button>
+            onNotify={onNotify}
+          />
 
           <div className="btn-split">
             <button
               type="button"
               className={`btn btn-secondary ${logsCopied ? 'btn-copied' : ''}`}
               disabled={busy !== null}
+              title="复制最近 500 条运行日志，不受搜索条件影响"
               onClick={() => void handleCopyLogs()}
             >
               {logsCopied ? <Check size={13} /> : <Copy size={13} />}
@@ -1252,6 +1228,7 @@ export function SettingsTab({
               type="button"
               className="btn btn-secondary"
               disabled={busy !== null}
+              title="导出最近 5,000 条运行日志到桌面，不受搜索条件影响"
               onClick={() => void handleExportLogs()}
             >
               <Download size={13} />
@@ -1264,29 +1241,6 @@ export function SettingsTab({
               <span>最近导出：{lastLogExportPath}</span>
             </div>
           )}
-
-          <div className="btn-split">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={busy !== null}
-              onClick={() => void handleExportDiagnostics()}
-            >
-              <Download size={13} />
-              导出脱敏诊断包
-            </button>
-            {errorReportsPending > 0 && (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={busy !== null}
-                onClick={() => void handleFlushErrorQueue()}
-              >
-                <Send size={13} />
-                补传待发送反馈 ({errorReportsPending})
-              </button>
-            )}
-          </div>
 
           <div className="version-meta">
             v{appVersion} ({releaseChannel === 'beta' ? '测试版' : '正式版'}) · 本机安全隔离 · 安装包完整性校验

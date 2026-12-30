@@ -73,7 +73,7 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
       path.join(DESKTOP_ROOT, 'src', 'components', 'ResumeScreenshotModal.tsx'),
       'utf-8',
     );
-    assert.match(greetingSrc, /useState<RecordScope>\('recent'\)/);
+    assert.match(greetingSrc, /useState<RecordScope>\(savedView\?\.scope \?\? 'recent'\)/);
     assert.match(replySrc, /useState<RecordScope>\('recent'\)/);
     assert.match(
       resumeModalSrc,
@@ -495,6 +495,7 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
         }),
       );
       assert.match(panelHtml, /待映射岗位优先显示/);
+      assert.deepEqual([...panelHtml.matchAll(/data-tint="(\d)"/g)].map(m => m[1]), ['0', '1', '2', '3']);
       assert.doesNotMatch(panelHtml, /本机企业|示例公司|示例市|5-6K/);
       assert.match(panelHtml, /看过我 34，沟通过 29，感兴趣 0/);
       assert.match(panelHtml, /刷新本地岗位.*刷新云端岗位.*手动添加岗位/s);

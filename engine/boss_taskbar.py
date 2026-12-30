@@ -72,13 +72,16 @@ class WindowsTabs:
     # A process-independent marker lets the dock follow the actual window,
     # and lets the next session unwind an interrupted transition.
     _marker = "BossHostingDesktop.Background.v1"
+    _button_marker = "BossHostingDesktop.Taskbar.v1"
     _layered = 0x80000
     _mask = _layered | 0x20 | 0x08000000  # transparent to input, no activation
     _style = -20
 
     def recover_interrupted(self, target):
-        if self.user.GetPropW(target[0], self._marker):
-            self.reveal(target)
+        masked = self.user.GetPropW(target[0], self._marker)
+        if masked or self.user.GetPropW(target[0], self._button_marker):
+            if masked:
+                self.reveal(target)
             self.change(target[0], visible=True)
 
     def is_concealed(self, target):
@@ -145,7 +148,12 @@ class WindowsTabs:
             init = c.WINFUNCTYPE(c.HRESULT, c.c_void_p)(table[3])
             change = c.WINFUNCTYPE(c.HRESULT, c.c_void_p, w.HWND)(table[4 if visible else 5])
             init(obj)
+            # Track secondary-screen buttons too. They do not get the alpha marker.
+            if not visible and not self.user.SetPropW(hwnd, self._button_marker, 1):
+                raise RuntimeError("taskbar_marker_failed")
             change(obj, hwnd)
+            if visible:
+                self.user.RemovePropW(hwnd, self._button_marker)
         finally:
             c.WINFUNCTYPE(w.ULONG, c.c_void_p)(table[2])(obj)
 

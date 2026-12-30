@@ -672,6 +672,9 @@ class TestReq8AgreeWeChatCardNoOfCourseAgree(unittest.TestCase):
                     {"id": "m2", "role": "recruiter", "text": "在招的", "kind": "text"},
                     {
                         "id": "card-res",
+                        "sent_at": ctrl._clock().isoformat(),
+                        "sent_time_state": "source_message",
+                        "sent_at_precision": "second",
                         "role": "system",
                         "kind": "contact_exchange",
                         "card_type": "wechat_exchange",
@@ -680,6 +683,7 @@ class TestReq8AgreeWeChatCardNoOfCourseAgree(unittest.TestCase):
                     },
                     {
                         "id": "card-req",
+                        "native_id": "request-8",
                         "role": "candidate",
                         "kind": "contact_exchange",
                         "card_type": "wechat_exchange",
@@ -689,6 +693,7 @@ class TestReq8AgreeWeChatCardNoOfCourseAgree(unittest.TestCase):
                 ],
             }
 
+            dialog["all_messages"].insert(2, dict(dialog["all_messages"][-1]))
             res = ctrl._execute_dialog_reply(
                 dialog,
                 plat.active_mapping,

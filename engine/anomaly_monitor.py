@@ -29,6 +29,7 @@ from adapters import boss_electron as be
 import ledger
 import llm_client
 import run_safety
+import uia_metrics
 
 
 DEFAULT_POLL_INTERVAL_SECONDS = 1.5
@@ -219,6 +220,7 @@ class BossSignalSnapshot:
     selector_mismatch_detail: str = ""
     login_document_urls: list[str] | None = None
     cap_controls: list[Any] = field(default_factory=list, repr=False)
+    verification_review_ready: bool | None = None
 
     def login_route_match(self) -> re.Match[str] | None:
         urls = self.document_urls if self.login_document_urls is None else self.login_document_urls
@@ -276,6 +278,7 @@ class InspectionResult:
     frozen: bool = False
     screen_clear: bool = False
     cap_close: Any = field(default=None, repr=False)
+    review_code: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -543,17 +546,61 @@ class SignalCollector(Protocol):
     ) -> BossSignalSnapshot: ...
 
 
+def _business_route(url: str) -> bool:
+    return any(pattern.match(url) for _, pattern in be.CLIENT_MODULE_PATTERNS) or bool(
+        be.BOSS_RECOMMEND_FRAME_URL_RE.match(url) or be.BOSS_JOB_LIST_URL_RE.match(url)
+        or be.BOSS_DATA_RECRUIT_URL_RE.match(url)
+    )
+
+
+def _collapsed_verification_document(doc: be.DocumentInfo, walker: Any, read: Any) -> bool:
+    """Only a positively collapsed, entirely hidden UIA tree can be historical."""
+    if not doc.is_offscreen or not HUMAN_VERIFICATION_URL_RE.search(doc.url or ""):
+        return False
+    if not be._element_is_offscreen(doc.element):
+        return False
+    rect = be._element_prop(doc.element, "CurrentBoundingRectangle")
+    if isinstance(rect, dict):
+        empty = rect.get("width") == 0 and rect.get("height") == 0
+    else:
+        empty = (getattr(rect, "left", None) is not None and getattr(rect, "top", None) is not None
+                 and rect.left == getattr(rect, "right", None) and rect.top == getattr(rect, "bottom", None))
+    if not empty:
+        return False
+    if hasattr(doc.element, "BuildUpdatedCache") and (read is None or read.bind(doc.element) is doc.element):
+        # A provider read failure must not look like a tree with zero children.
+        return False
+    children = be.iter_raw_descendants(doc.element, walker=walker, max_nodes=MAX_WEBVIEW_NODES_PER_DOC + 1)
+    return len(children) <= MAX_WEBVIEW_NODES_PER_DOC and all(be._element_is_offscreen(n) for n in children)
+
+
 class BossElectronSignalCollector:
     """Default lightweight read-only signal collector backed by ``BossElectronAdapter``."""
 
     def __init__(self, boss_adapter: be.BossElectronAdapter) -> None:
         self.boss = boss_adapter
 
-    def _sample_element_texts(self, root: Any, walker: Any) -> list[str]:
+    @staticmethod
+    def _tune_signal_reads(local, read, elapsed):
+        # Compare like-for-like recommendation safety scans only. Keep no UI
+        # data across samples and periodically remeasure the unsplit baseline.
+        now = time.monotonic()
+        if read.signal_branch:
+            if read.branch_fallbacks or elapsed >= local.signal_baseline:
+                local.split_until = 0
+                local.retry_split = now + 90
+        elif elapsed >= .45 and now >= getattr(local, "retry_split", 0):
+            local.signal_baseline = elapsed
+            local.split_until = now + 45
+
+    def _sample_element_texts(self, root: Any, walker: Any, *, skip_subtree=None) -> list[str]:
         if not be._is_live_element(root):
             return []
         samples: list[str] = []
-        for node in be.iter_raw_descendants(root, walker=walker, max_nodes=MAX_WEBVIEW_NODES_PER_DOC):
+        # Stop asking the provider for children once the text sample is full.
+        # Notice classification below has an independent traversal and budget.
+        skip = (lambda _parent, child: skip_subtree(child)) if skip_subtree else None
+        for node in be._walk_raw_descendants(root, walker, MAX_WEBVIEW_NODES_PER_DOC, skip):
             name = be._element_name(node).strip()
             if name and len(name) <= MAX_TEXT_ITEM_CHARS:
                 samples.append(name)
@@ -565,7 +612,7 @@ class BossElectronSignalCollector:
         """Use visible alert/toast/dialog containers outside candidate content."""
         pending = deque([(root, False)])
         samples: list[str] = []
-        for _ in range(MAX_WEBVIEW_NODES_PER_DOC):
+        for index in range(MAX_WEBVIEW_NODES_PER_DOC):
             if not pending:
                 break
             node, in_notice = pending.popleft()
@@ -589,10 +636,13 @@ class BossElectronSignalCollector:
             if aid.startswith(be.RESUME_DIALOG_AUTOMATION_ID_PREFIX):
                 continue
             in_notice = in_notice or bool(classes & _NOTICE_CLASSES) or role in ("alert", "alertdialog", "dialog")
-            name = be._element_name(node).strip()
-            if in_notice and name and len(name) <= MAX_TEXT_ITEM_CHARS:
-                samples.append(name)
-            pending.extend((child, in_notice) for child in be.iter_raw_children(node, walker))
+            if in_notice:
+                name = be._element_name(node).strip()
+                if name and len(name) <= MAX_TEXT_ITEM_CHARS:
+                    samples.append(name)
+            # The FIFO already contains all nodes reachable in this pass.
+            if index + 1 + len(pending) < MAX_WEBVIEW_NODES_PER_DOC:
+                pending.extend((child, in_notice) for child in be.iter_raw_children(node, walker))
         return samples
 
     def collect(
@@ -600,8 +650,22 @@ class BossElectronSignalCollector:
         *,
         check_screenshot: bool = False,
         check_selectors: bool = False,
+        verification_review: bool = False,
+        startup_timings: dict[str, int] | None = None,
     ) -> BossSignalSnapshot:
+        import startup_uia
+        reader = startup_uia.current()
+        if reader:
+            data = reader.read("anomaly", screenshot=check_screenshot, selectors=check_selectors,
+                               review=verification_review, compact=startup_timings is not None)
+            if startup_timings is not None:
+                startup_timings.update(data["timings"])
+            return BossSignalSnapshot(**data["snapshot"])
+        started = time.monotonic()
         state_info = self.boss.detect_state(ax_timeout_s=0.15)
+        detected = time.monotonic()
+        if startup_timings is not None:
+            startup_timings["detect"] = round((detected - started) * 1000)
         boss_state = str(state_info.get("state") or "not_running")
         win_dict = state_info.get("window")
         secondary = False
@@ -619,9 +683,7 @@ class BossElectronSignalCollector:
         platform_notice_texts: list[str] = []
         caps = []
         popup_windows: list[dict[str, Any]] = []
-        # State detection returns the documents discovered for the selected window,
-        # including its render children. Cached documents and popup routes still
-        # feed other anomaly checks, but cannot establish a login transition.
+        # A previous binding or another thread's walk cannot certify a clear screen.
         current_documents = state_info.get("documents") or []
         document_ids = {
             (d.get("source_hwnd"), tuple(d.get("runtime_id") or ()))
@@ -631,38 +693,115 @@ class BossElectronSignalCollector:
             str(d["url"]) for d in current_documents if d.get("url") and not d.get("is_offscreen")
         ]
 
-        for d in current_documents:
-            if d.get("url"):
-                doc_urls.append(str(d["url"]))
-            if d.get("name"):
-                doc_titles.append(str(d["name"]))
-
         walker = None
         if hasattr(self.boss, "_resolve_walker"):
             walker = self.boss._resolve_walker()
 
         bound_docs = list(getattr(self.boss, "bound_documents", None) or [])
+        bound_win = getattr(self.boss, "bound_window", None)
+        hidden_route = any(getattr(d, "is_offscreen", False) and HUMAN_VERIFICATION_URL_RE.search(d.url or "")
+                           for d in bound_docs)
+        same_frame = bool(
+            (verification_review or hidden_route)
+            and boss_state == "workbench_ready" and win_dict and bound_win
+            and (bound_win.hwnd, bound_win.pid) == (win_dict.get("hwnd"), win_dict.get("pid"))
+            and win_dict.get("is_visible") and not win_dict.get("is_iconic")
+            and bound_docs and all(isinstance(d, be.DocumentInfo) and d.runtime_id for d in bound_docs)
+            and len({tuple(d.runtime_id) for d in bound_docs}) == len(bound_docs)
+            and current_documents == [d.to_dict() for d in bound_docs]
+        )
+        collapsed = set()
+        business_page_read = False
+
+        def collapsed_child(node):
+            if be._element_control_type(node) != be.CT_DOCUMENT or not be._element_is_offscreen(node):
+                return False
+            try:
+                return tuple(node.GetRuntimeId()) in collapsed
+            except Exception:
+                return False
+
         # Text and notice classification must use the same frame. A new observation
         # is built on every inspection, including the pre-resume safety check.
-        with be.uia_observation(self.boss, reuse_current=True) as read:
+        signal_start = time.monotonic()
+        if startup_timings is not None:
+            startup_timings["prepare"] = round((signal_start - detected) * 1000)
+        # Startup needs a *fresh* read of the entire tree. Cache only fields
+        # needed for alerts, except when proof of visibility/geometry is needed.
+        compact = startup_timings is not None and not (hidden_route or verification_review)
+        snapshot_s = text_s = notice_s = 0.0
+        with be.uia_observation(self.boss, signals_only=compact,
+                                reuse_current=not (compact or hidden_route or verification_review)) as read:
+            backend = getattr(self.boss, "backend", None)
+            tune = (read is not None and hasattr(read, "full_snapshot")
+                    and not (verification_review or hidden_route)
+                    and type(backend) is be.Win32BossBackend
+                    and state_info.get("active_module") == "recommend")
+            if tune and getattr(backend._tls, "split_until", 0) > signal_start:
+                read.signal_branch = backend.snapshot_signal_branch
             if read is not None and len(bound_docs) > 1:
                 read.track_documents(bound_docs)
+            if same_frame and hidden_route:
+                collapsed = {tuple(d.runtime_id) for d in bound_docs if _collapsed_verification_document(d, walker, read)}
             for doc in bound_docs:
-                if doc.url and doc.url not in doc_urls:
-                    doc_urls.append(doc.url)
-                if doc.name and doc.name not in doc_titles:
-                    doc_titles.append(doc.name)
+                if collapsed and tuple(doc.runtime_id) in collapsed:
+                    continue
                 if doc.element is not None:
-                    webview_texts.extend(self._sample_element_texts(doc.element, walker))
+                    root = doc.element
+                    if compact and read is not None and hasattr(root, "BuildUpdatedCache"):
+                        # Bind once, including the root's own properties. An
+                        # embedded document can already belong to the shell copy.
+                        t = time.monotonic()
+                        root = read.bind(root)
+                        snapshot_s += time.monotonic() - t
+                    if startup_timings is not None:
+                        t = time.monotonic()
+                    texts = self._sample_element_texts(
+                        root, walker, skip_subtree=collapsed_child if collapsed else None,
+                    )
+                    webview_texts.extend(texts)
+                    if (same_frame and texts and not doc.is_offscreen and _business_route(doc.url or "")
+                            and not business_page_read):
+                        business_page_read = (
+                            be._element_prop(doc.element, "CurrentIsOffscreen") == 0
+                            and be._bounds_available(be._element_bounds(doc.element))
+                            and any(
+                                be._element_prop(node, "CurrentIsOffscreen") == 0
+                                and be._element_control_type(node) != be.CT_DOCUMENT
+                                and be._element_name(node).strip()
+                                for node in be.iter_raw_descendants(
+                                    doc.element, walker=walker, max_nodes=MAX_WEBVIEW_NODES_PER_DOC,
+                                    skip_subtree=collapsed_child if collapsed else None,
+                                )
+                            )
+                        )
+                    if startup_timings is not None:
+                        text_s += time.monotonic() - t
+                        t = time.monotonic()
                     if (doc.source_hwnd, tuple(doc.runtime_id)) in document_ids and not doc.is_offscreen:
-                        platform_notice_texts.extend(self._sample_platform_notices(doc.element, walker, caps))
+                        platform_notice_texts.extend(self._sample_platform_notices(root, walker, caps))
+                    if startup_timings is not None:
+                        notice_s += time.monotonic() - t
 
+        if tune:
+            elapsed = time.monotonic() - signal_start
+            self._tune_signal_reads(backend._tls, read, elapsed)
+            uia_metrics.record("signals", branches=read.branch_count, fallbacks=read.branch_fallbacks,
+                               elapsed_ms=round(elapsed * 1000))
         # Inspect same-PID visible popup windows (e.g. verification/security modal windows)
+        if startup_timings is not None:
+            startup_timings.update(snapshot=round(snapshot_s * 1000), text=round(text_s * 1000),
+                                   notices=round(notice_s * 1000))
+            popup_start = time.monotonic()
         backend = getattr(self.boss, "backend", None)
-        bound_win = getattr(self.boss, "bound_window", None)
+        windows_checked = False
         if backend is not None and bound_win is not None and win_dict and bound_win.hwnd == win_dict.get("hwnd"):
             try:
                 same_pid_windows = backend.list_top_windows({bound_win.pid})
+                windows_checked = any(
+                    w.hwnd == bound_win.hwnd and w.pid == bound_win.pid and w.is_visible and not w.is_iconic
+                    for w in same_pid_windows
+                )
             except Exception:
                 same_pid_windows = []
             for w in same_pid_windows:
@@ -673,17 +812,26 @@ class BossElectronSignalCollector:
                 popup_texts: list[str] = []
                 try:
                     p_docs = backend.find_documents_for_hwnd(w.hwnd)
-                    for pd in p_docs:
-                        if pd.url:
-                            doc_urls.append(pd.url)
-                        if pd.name:
-                            popup_texts.append(pd.name)
-                        if pd.element is not None:
-                            popup_texts.extend(self._sample_element_texts(pd.element, walker))
-                            if not pd.is_offscreen:
-                                platform_notice_texts.extend(self._sample_platform_notices(pd.element, walker, caps))
+                    if not p_docs and w.class_name in be.ALLOWED_WINDOW_CLASSES:
+                        windows_checked = False
+                    # Popup webviews also expose large trees. Keep their
+                    # snapshots separate from the main window and from each other.
+                    observation = (be.uia_observation(self.boss, signals_only=True)
+                                   if compact else contextlib.nullcontext())
+                    with observation as popup_read:
+                        if popup_read is not None and len(p_docs) > 1:
+                            popup_read.track_documents(p_docs)
+                        for pd in p_docs:
+                            if pd.url:
+                                doc_urls.append(pd.url)
+                            if pd.name:
+                                popup_texts.append(pd.name)
+                            if pd.element is not None:
+                                popup_texts.extend(self._sample_element_texts(pd.element, walker))
+                                if not pd.is_offscreen:
+                                    platform_notice_texts.extend(self._sample_platform_notices(pd.element, walker, caps))
                 except Exception:
-                    pass
+                    windows_checked = False
                 # Native Win32 dialogs (#32770) expose their message via child
                 # Static controls, not UIA Documents. Read them read-only so BOSS's
                 # own "A JavaScript error occurred in the main process" dialog is
@@ -700,7 +848,7 @@ class BossElectronSignalCollector:
                             if clean_txt and clean_txt not in popup_texts:
                                 popup_texts.append(clean_txt)
                     except Exception:
-                        pass
+                        windows_checked = False
                 popup_windows.append(
                     {
                         "hwnd": w.hwnd,
@@ -713,6 +861,27 @@ class BossElectronSignalCollector:
                         "is_rate_notice": w.class_name == "#32770" or bool(RATE_LIMITED_TEXT_RE.match(w.title.strip())),
                     }
                 )
+
+        if startup_timings is not None:
+            review_start = time.monotonic()
+            startup_timings["popups"] = round((review_start - popup_start) * 1000)
+        review_ready = business_page_read and windows_checked
+        # Only suppress a stale route in both representations of the *same*
+        # collapsed document. All visible URLs, independent text and popups win.
+        for d in current_documents:
+            if review_ready and tuple(d.get("runtime_id") or ()) in collapsed:
+                continue
+            if d.get("url"):
+                doc_urls.append(str(d["url"]))
+            if d.get("name"):
+                doc_titles.append(str(d["name"]))
+        for doc in bound_docs:
+            if collapsed and review_ready and tuple(doc.runtime_id) in collapsed:
+                continue
+            if doc.url and doc.url not in doc_urls:
+                doc_urls.append(doc.url)
+            if doc.name and doc.name not in doc_titles:
+                doc_titles.append(doc.name)
 
         app_error = None
         if not win_dict:
@@ -743,6 +912,8 @@ class BossElectronSignalCollector:
                 else:
                     selector_check_ok = True
 
+        if startup_timings is not None:
+            startup_timings["review"] = round((time.monotonic() - review_start) * 1000)
         return BossSignalSnapshot(
             boss_state=boss_state,
             main_window=win_dict,
@@ -758,6 +929,7 @@ class BossElectronSignalCollector:
             selector_check_ok=selector_check_ok,
             selector_mismatch_detail=selector_mismatch_detail,
             login_document_urls=login_document_urls,
+            verification_review_ready=review_ready,
         )
 
 
@@ -872,6 +1044,7 @@ class AnomalyMonitor:
         self._last_interactive_sample = -float("inf")
         self._rate_lock = threading.RLock()
         self._rate_epoch = 0
+        self._verification_epoch = 0
         self._active_alert: AnomalyAlert | None = None
         self.foreground_check = None
         self._alert_history: list[dict[str, Any]] = []
@@ -981,6 +1154,8 @@ class AnomalyMonitor:
 
         with self._lock:
             existing = self._active_alert
+            if alert.code == AnomalyCode.HUMAN_VERIFICATION_REQUIRED:
+                self._verification_epoch += 1
             if existing is not None and (
                 existing.code == AnomalyCode.HUMAN_VERIFICATION_REQUIRED
                 or (alert.code == AnomalyCode.RATE_LIMITED and existing.code == AnomalyCode.LOGIN_EXPIRED)
@@ -1026,6 +1201,8 @@ class AnomalyMonitor:
         check_selectors: bool = False,
         run_id: str | None = None,
         preflight: bool = False,
+        _background: bool = False,
+        startup_timings: dict[str, int] | None = None,
     ) -> InspectionResult:
         """Perform one synchronous read-only inspection pass (safe for tests and runner checkpoints)."""
         now_iso = _utc_iso(self._clock())
@@ -1038,15 +1215,51 @@ class AnomalyMonitor:
         latched = self.active_alert if preflight else None
         need_frame = latched is not None and latched.code == AnomalyCode.CAPTURE_BLACK_FRAME
         need_selectors = latched is not None and latched.code == AnomalyCode.SELECTOR_MISMATCH
-        # The foreground and background checks use the same live adapter.
-        # Never overlap two UIA tree walks, or share a previous sample with a click.
-        with self._sample_lock:
-            snapshot = self.collector.collect(
+        need_verification = latched is not None and latched.code == AnomalyCode.HUMAN_VERIFICATION_REQUIRED
+        # The watchdog must not queue behind an active inspection. Keep its
+        # acquisition atomic with the check; release before any callbacks.
+        waiting = time.perf_counter()
+        import startup_uia
+        reader = startup_uia.current()
+        if reader and not _background:
+            # A previous watchdog sample may itself be blocked in the provider.
+            # Never bypass its lock or treat an unavailable review as a pass.
+            if not self._sample_lock.acquire(timeout=2):
+                reader.metrics["uia_failed_stage"] = "anomaly_lock"
+                reader.metrics["uia_ms"]["anomaly_lock"] = round((time.perf_counter()-waiting)*1000)
+                raise startup_uia.Unverified()
+        elif not self._sample_lock.acquire(blocking=not _background):
+            return InspectionResult(False, None, screen_clear=False)
+        acquired = time.perf_counter()
+        if startup_timings is not None:
+            startup_timings["lock"] = round((acquired - waiting) * 1000)
+        sampled = False
+        try:
+            if (_background and not self.active_alert
+                    and time.monotonic() - self._last_interactive_sample < min(1.5, self.interval_seconds)):
+                return InspectionResult(False, None, screen_clear=False)
+            collector = self.collector
+            if (_background and type(collector) is BossElectronSignalCollector
+                    and type(collector.boss) is be.BossElectronAdapter):
+                collector = BossElectronSignalCollector(collector.boss.monitor_view())
+            review = ({"verification_review": True}
+                      if need_verification and isinstance(collector, BossElectronSignalCollector) else {})
+            if startup_timings is not None and type(collector) is BossElectronSignalCollector:
+                review["startup_timings"] = startup_timings
+            sampled = True
+            snapshot = collector.collect(
                 check_screenshot=check_screenshot or need_frame,
                 check_selectors=check_selectors or need_selectors,
+                **review,
             )
-            if threading.current_thread() is not self._thread:
+            if not _background:
                 self._last_interactive_sample = time.monotonic()
+        finally:
+            self._sample_lock.release()
+            if sampled:
+                uia_metrics.record("monitor", lock_ms=round((acquired - waiting) * 1000),
+                                   elapsed_ms=round((time.perf_counter() - acquired) * 1000),
+                                   background=int(_background))
         with self._lock:
             expect_authenticated = self._seen_workbench or active_at_start or preflight
         check_window_lost = self.window_lost_check_enabled()
@@ -1056,6 +1269,20 @@ class AnomalyMonitor:
             expect_authenticated=expect_authenticated,
             check_window_lost=check_window_lost,
         )
+        if alert is None and need_verification:
+            # Missing window checks may be disabled. Never interpret a failed
+            # observation (or just the Electron shell) as manual verification.
+            ready = snapshot.verification_review_ready
+            if ready is None:
+                ready = bool(snapshot.webview_texts and any(_business_route(u) for u in snapshot.document_urls))
+            if not ready or snapshot.boss_state != "workbench_ready":
+                return InspectionResult(True, latched, deduplicated=True, screen_clear=False,
+                                        review_code="workbench_unconfirmed")
+        if need_verification and alert and alert.code != AnomalyCode.HUMAN_VERIFICATION_REQUIRED:
+            # Preserve the human-verification latch. The user needs the reason
+            # for *this* failed review, not the previous incident's label.
+            return InspectionResult(True, latched, deduplicated=True, screen_clear=False,
+                                    review_code=alert.code.value)
         if alert is None and ((need_frame and (snapshot.screenshot_result or {}).get("ok") is not True)
                               or (need_selectors and snapshot.selector_check_ok is not True)):
             return InspectionResult(True, latched, deduplicated=True, screen_clear=False)
@@ -1228,6 +1455,7 @@ class AnomalyMonitor:
         resolved_run_id = self._resolve_run_id(run_id)
         with self._lock:
             prev_code = self._active_alert.code.value if self._active_alert is not None else None
+            verification_epoch = self._verification_epoch
         res = self.inspect_once(
             check_screenshot=check_screenshot,
             check_selectors=check_selectors,
@@ -1246,11 +1474,15 @@ class AnomalyMonitor:
                 "cleared": False,
                 "reason": "anomaly_still_active",
                 "alert": reminder_payload,
+                **({"review_code": res.review_code} if res.review_code else {}),
             }
 
         cleared_here: str | None = None
         with self._lock:
             if self._active_alert is not None:
+                if verification_epoch != self._verification_epoch:
+                    return {"can_resume": False, "cleared": False, "reason": "anomaly_still_active",
+                            "alert": self._active_alert.to_dict()}
                 cleared_here = self._active_alert.code.value
                 self._active_alert = None
         cleared_code = cleared_here or prev_code
@@ -1284,25 +1516,31 @@ class AnomalyMonitor:
         run_id: str | None = None,
         check_screenshot: bool = False,
         check_selectors: bool = False,
+        startup_timings: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """Re-check screen (e.g. during self_check) and clear active alert if the anomaly is gone."""
         resolved_run_id = self._resolve_run_id(run_id)
         with self._lock:
             prev_code = self._active_alert.code.value if self._active_alert is not None else None
+            verification_epoch = self._verification_epoch
         res = self.inspect_once(
             check_screenshot=check_screenshot,
             check_selectors=check_selectors,
             run_id=resolved_run_id,
             preflight=True,
+            **({"startup_timings": startup_timings} if startup_timings is not None else {}),
         )
         if res.anomaly_detected and res.alert is not None:
             return {
                 "resolved": False,
                 "active_alert": res.alert.to_dict(),
+                **({"review_code": res.review_code} if res.review_code else {}),
             }
         cleared_here: str | None = None
         with self._lock:
             if self._active_alert is not None:
+                if verification_epoch != self._verification_epoch:
+                    return {"resolved": False, "active_alert": self._active_alert.to_dict()}
                 cleared_here = self._active_alert.code.value
                 self._active_alert = None
         cleared_code = cleared_here or prev_code
@@ -1329,21 +1567,13 @@ class AnomalyMonitor:
         }
 
     def _poll_unless_busy(self) -> None:
-        if not self._sample_lock.acquire(blocking=False):
-            return
-        try:
-            # Coalesce only a redundant background poll. A pre-action check
-            # always takes its own fresh sample. Never delay an active alert.
-            if (not self.active_alert and time.monotonic() - self._last_interactive_sample
-                    < min(.75, self.interval_seconds / 2)):
-                return
-        finally:
-            self._sample_lock.release()
+        # Do not wait for a long-running greeting, OCR or network call. Only
+        # simultaneous safety scans share a lock; alert and stop handling stays live.
         if isinstance(self.collector, BossElectronSignalCollector):
             with be.uia_observation(self.collector.boss, signals_only=True):
-                self.inspect_once()
+                self.inspect_once(_background=True)
         else:
-            self.inspect_once()
+            self.inspect_once(_background=True)
 
     def _poll_loop(self) -> None:
         while not self._stop_event.is_set():

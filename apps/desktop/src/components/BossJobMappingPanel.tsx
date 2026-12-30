@@ -5,6 +5,7 @@ import {
   ChevronDown,
   BookOpen,
   Briefcase,
+  Building2,
   CheckCircle2,
   Check,
   Edit3,
@@ -52,6 +53,7 @@ export interface BossJobMappingPanelProps {
   onFollowupTriggersChange?: (next: FollowupTriggerSettings) => void;
   publishedJobsLoading?: boolean;
   publishedJobsDisabled?: boolean;
+  cloudBlocked?: boolean;
   isHostingRunning?: boolean;
   startingHosting?: boolean;
   scheduleSaving?: boolean;
@@ -64,7 +66,9 @@ export interface BossJobMappingPanelProps {
   onFetchPublishedJobs: () => Promise<void>;
   onWakeBoss: () => Promise<void>;
   onRefreshCatalog: () => Promise<void>;
-  onStartHosting: (configs: JobConfigItem[], accountLabel: string) => Promise<void>;
+  onStartHosting: (configs: JobConfigItem[], accountLabel: string) => Promise<void | boolean>;
+  onSaveMappingConfigs?: (configs: JobConfigItem[], accountLabel: string) => Promise<void>;
+  mappingRequest?: { title: string; serial: number };
   deletionLocked?: boolean;
   onDeleteCard?: (job: BossPublishedJob) => Promise<void>;
   onSaveJobOrder?: (
@@ -81,6 +85,7 @@ export interface RowConfigDraft {
   companyId: number | null;
   jobId: number | null;
   autoReply: boolean;
+  autoFollowup: boolean;
   autoGreet: boolean;
   greetTarget: number;
   greetCompleted: number;
@@ -137,9 +142,11 @@ function findBestSuggestion(
 function availability(job: SelectorJobItem | undefined) {
   const hasBook = Boolean(job?.wordbook?.id && job.wordbook_ready !== false);
   const hasKnowledge = (job?.rag_sync?.rag_ready ?? job?.rag_ready) === true;
-  const label = hasBook && hasKnowledge ? '知识库&词库 已就绪' :
+  const pending = job?.rag_sync?.rag_pending === true;
+  const label = pending ? (hasBook ? '知识库待同步' : '词库未就绪 · 知识库待同步') :
+    hasBook && hasKnowledge ? '知识库&词库 已就绪' :
     hasKnowledge ? '词库未就绪' : hasBook ? '知识库未就绪' : '词库&知识库未就绪';
-  return { hasBook, hasKnowledge, label };
+  return { hasBook, hasKnowledge, pending, label };
 }
 
 function includeSavedOption(options: SearchableSelectOption[], id: number | null, name: string | undefined, kind: string) {
@@ -163,10 +170,11 @@ function findCompanyIdForJob(
 export function validateJobConfigsBeforeStart(
   configs: JobConfigItem[],
   ambiguousTitles: Set<string>,
+  saveOnly = false,
 ): { ok: true } | { ok: false; message: string; invalidKeys: string[] } {
   const invalidKeys: string[] = [];
   for (const cfg of configs) {
-    if ((cfg.auto_reply || cfg.auto_greet) && ambiguousTitles.has(cfg.boss_published_title)) {
+    if ((cfg.auto_reply || cfg.auto_greet || cfg.auto_followup) && ambiguousTitles.has(cfg.boss_published_title)) {
       invalidKeys.push(cfg.boss_job_key);
       return {
         ok: false,
@@ -174,14 +182,14 @@ export function validateJobConfigsBeforeStart(
         invalidKeys,
       };
     }
-    if ((cfg.auto_reply || cfg.auto_greet) && cfg.cloud_job_id == null) {
+    if ((cfg.auto_reply || cfg.auto_greet || cfg.auto_followup) && cfg.cloud_job_id == null) {
       invalidKeys.push(cfg.boss_job_key);
     }
   }
   if (invalidKeys.length > 0) {
     return {
       ok: false,
-      message: '已勾选「自动回复」或「自动招呼」的岗位必须先绑定云端岗位',
+      message: '已勾选回复、招呼或跟进的岗位必须先绑定云端岗位',
       invalidKeys,
     };
   }
@@ -189,7 +197,7 @@ export function validateJobConfigsBeforeStart(
   const hasAutoGreet = configs.some(
     (cfg) => cfg.auto_greet && cfg.cloud_job_id != null && cfg.greet_target > 0,
   );
-  if (!hasAutoReply && !hasAutoGreet) {
+  if (!saveOnly && !hasAutoReply && !hasAutoGreet) {
     return {
       ok: false,
       message: '请至少为一个已上架岗位勾选「自动回复」，或勾选「自动招呼」并设置大于 0 的招呼目标数量',
@@ -284,15 +292,18 @@ export function BossJobMappingPanel(props: BossJobMappingPanelProps) {
   return <MappingEditor key={scope} {...props} storageKey={account ? 'mapping-v2:' + scope : ''} />;
 }
 
+const EMPTY_CONFIGS: JobConfigItem[] = [];
+
 function MappingEditor({
   storageKey,
   platformStatus,
   catalog,
   publishedJobs,
   publishedJobsMeta,
-  jobConfigs = [],
+  jobConfigs = EMPTY_CONFIGS,
   publishedJobsLoading = false,
   publishedJobsDisabled = false,
+  cloudBlocked = false,
   isHostingRunning = false,
   startingHosting = false,
   scheduleSaving = false,
@@ -305,6 +316,8 @@ function MappingEditor({
   onWakeBoss,
   onRefreshCatalog,
   onStartHosting,
+  onSaveMappingConfigs,
+  mappingRequest,
   onSaveJobOrder,
   deletionLocked = false,
   onDeleteCard,
@@ -326,7 +339,6 @@ function MappingEditor({
   const [picker, setPicker] = useState<{
     key: string; companyId: number | null; jobId: number | null;
   } | null>(null);
-  const [drafts, setDrafts] = useState<Record<string, RowConfigDraft>>({});
   const [initial] = useState(() => {
     try {
       const data = storageKey && JSON.parse(localStorage.getItem(storageKey) || 'null');
@@ -350,14 +362,30 @@ function MappingEditor({
   }, [manualJobs, titleOverrides, storageKey]);
 
   const openJobs = useMemo<BossPublishedJob[]>(() => {
-    const fetched = publishedJobs.map(job => {
-      const title = titleOverrides[job.key];
-      return title ? { ...job, title, boss_published_title: title, title_aliases: [] } : job;
-    });
-    const names = new Set(fetched.map(job => job.title.trim()));
-    const manual = manualJobs.filter(job => !names.has(job.title));
-    return mergeOrderedOpenJobs([...fetched, ...manual], jobConfigs, localOrderKeys);
-  }, [publishedJobs, jobConfigs, localOrderKeys, manualJobs, titleOverrides]);
+    // A display edit never changes BOSS identity, aliases or sort keys.
+    const names = new Set(publishedJobs.map(job => job.title.trim()));
+    const manual: BossPublishedJob[] = [];
+    // An account may lack a durable WebView storage key. The sidecar only
+    // returns saved manual cards after validating the current mapping owner.
+    for (const saved of jobConfigs) {
+      const key = saved.boss_job_key;
+      const title = saved.boss_published_title?.trim();
+      if (!key?.startsWith('manual:') || !title || names.has(title) || saved.boss_job_id) continue;
+      if (saved.boss_account_id && saved.boss_account_id !== publishedJobsMeta?.boss_account_id) continue;
+      if (saved.boss_account_label && publishedJobsMeta?.account_label &&
+          saved.boss_account_label !== publishedJobsMeta.account_label) continue;
+      manual.push({ key, boss_job_key: key, title, boss_published_title: title,
+        status: 'active', status_label: '手动添加', source: 'manual_mapping' });
+      names.add(title);
+    }
+    for (const job of manualJobs) {
+      if (names.has(job.title) || manual.some(saved => saved.key === job.key)) continue;
+      manual.push(job);
+      names.add(job.title);
+    }
+    return mergeOrderedOpenJobs([...publishedJobs, ...manual], jobConfigs, localOrderKeys);
+  }, [publishedJobs, jobConfigs, localOrderKeys, manualJobs, publishedJobsMeta?.boss_account_id,
+      publishedJobsMeta?.account_label]);
 
   const titleCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -380,16 +408,31 @@ function MappingEditor({
   const configByJobKey = useMemo(() => {
     const map = new Map<string, JobConfigItem>();
     for (const cfg of jobConfigs) {
+      if (cfg.boss_account_id && String(cfg.boss_account_id) !== String(publishedJobsMeta?.boss_account_id)) continue;
       if (cfg.boss_job_key) map.set(cfg.boss_job_key, cfg);
       if (cfg.boss_published_title) map.set(`title:${cfg.boss_published_title}`, cfg);
     }
     return map;
-  }, [jobConfigs]);
+  }, [jobConfigs, publishedJobsMeta?.boss_account_id]);
+
+  const configFor = (job: BossPublishedJob) => {
+    const config = configByJobKey.get(job.boss_job_key || job.key) ?? configByJobKey.get('title:' + job.title);
+    if (config?.boss_job_id && job.boss_job_id && String(config.boss_job_id) !== String(job.boss_job_id)) return;
+    return config;
+  };
+
+  const displayFor = (job: BossPublishedJob) =>
+    (titleOverrides[job.key] ?? configFor(job)?.boss_display_title) || job.title;
 
   const savedMappingByTitle = useMemo(() => {
-    const map = new Map<string, { companyId: number; jobId: number; companyName: string; jobName: string; replyEnabled: boolean }>();
+    const map = new Map<string, { companyId: number; jobId: number; companyName: string; jobName: string; replyEnabled: boolean; followupEnabled: boolean }>();
     const all = [...(activeMapping ? [activeMapping] : []), ...dailyMappings];
     for (const m of all) {
+      if (m.boss_account_id && String(m.boss_account_id) !== String(publishedJobsMeta?.boss_account_id)) continue;
+      if (!m.boss_account_id && m.boss_account_label && publishedJobsMeta?.account_label &&
+          m.boss_account_label !== publishedJobsMeta.account_label) continue;
+      const published = openJobs.find(j => j.title === m.boss_published_title || j.title_aliases?.includes(m.boss_published_title));
+      if (published?.boss_job_id && m.boss_job_id && String(published.boss_job_id) !== String(m.boss_job_id)) continue;
       if (m.boss_published_title && m.job_id) {
         map.set(m.boss_published_title, {
           companyId: Number(m.company_id) || 0,
@@ -397,11 +440,12 @@ function MappingEditor({
           companyName: m.company_name || m.mapped_company_name || '',
           jobName: m.cloud_job_name || m.job_title || m.mapped_job_title || '',
           replyEnabled: m.reply_enabled !== false,
+          followupEnabled: m.auto_followup ?? m.reply_enabled !== false,
         });
       }
     }
     return map;
-  }, [dailyMappings, activeMapping]);
+  }, [dailyMappings, activeMapping, openJobs, publishedJobsMeta]);
 
   const companyOptions: SearchableSelectOption[] = useMemo(
     () =>
@@ -427,7 +471,7 @@ function MappingEditor({
           ].filter(Boolean).join(' · ') || undefined,
           badge: job.status === 'paused' ? '临时停招' :
             job.wordbook ? resolveWordbookVersionText(job.wordbook, '') || undefined : undefined,
-          badgeTone: job.status === 'paused' ? 'warn' : availability(job).hasKnowledge ? 'ok' : 'brand',
+          badgeTone: job.status === 'paused' ? 'warn' : !job.rag_sync?.rag_pending && availability(job).hasKnowledge ? 'ok' : 'brand',
           keywords: [job.job_code, job.work_location, job.wordbook?.title || ''].filter(Boolean),
         })),
       );
@@ -437,15 +481,12 @@ function MappingEditor({
 
   // Hydrate row drafts from backend jobConfigs / saved mappings / smart suggestions
   // Also sync live decremented greet_target when backend updates jobConfigs (e.g. during/after run pause)
-  useEffect(() => {
-    if (openJobs.length === 0) return;
-    setDrafts((prev) => {
+  const hydrateDrafts = React.useCallback(
+    (prev: Record<string, RowConfigDraft>) => {
+      if (!openJobs.length) return prev;
       const next: Record<string, RowConfigDraft> = { ...prev };
       for (const bJob of openJobs) {
-        const key = bJob.boss_job_key || bJob.key;
-        const backendCfg =
-          configByJobKey.get(key) ??
-          configByJobKey.get(`title:${bJob.title}`);
+        const backendCfg = configFor(bJob);
         const savedMapping =
           titleCounts.get(bJob.title) === 1
             ? savedMappingByTitle.get(bJob.title) ??
@@ -458,8 +499,9 @@ function MappingEditor({
         if (backendCfg) {
           const resolvedJobId = Number(backendCfg.cloud_job_id ?? backendCfg.job_id) || null;
           const saved = resolvedJobId === savedMapping?.jobId ? savedMapping : undefined;
-          const resolvedCompId = findCompanyIdForJob(companies, resolvedJobId) ??
-            (Number(backendCfg.company_id) || saved?.companyId || null);
+          // A saved pair must still exist together. Infer the company only for legacy job-only mappings.
+          const resolvedCompId = Number(backendCfg.company_id) || saved?.companyId ||
+            findCompanyIdForJob(companies, resolvedJobId);
           const names = {
             companyName: backendCfg.company_name || saved?.companyName,
             jobName: backendCfg.cloud_job_name || backendCfg.job_title || saved?.jobName,
@@ -470,6 +512,7 @@ function MappingEditor({
               companyId: resolvedCompId,
               jobId: resolvedJobId,
               autoReply: Boolean(backendCfg.auto_reply ?? backendCfg.reply_enabled),
+              autoFollowup: Boolean(backendCfg.auto_followup ?? backendCfg.auto_reply ?? backendCfg.reply_enabled),
               autoGreet: Boolean(backendCfg.auto_greet),
               greetTarget: clampGreetTarget(backendCfg.greet_target ?? 0),
               greetCompleted: Math.max(0, backendCfg.greet_completed ?? 0),
@@ -485,6 +528,7 @@ function MappingEditor({
               companyId: existing.dirty ? existing.companyId : resolvedCompId,
               jobId: existing.dirty ? existing.jobId : resolvedJobId,
               autoReply: existing.dirty ? existing.autoReply : Boolean(backendCfg.auto_reply ?? backendCfg.reply_enabled),
+              autoFollowup: existing.dirty ? existing.autoFollowup : Boolean(backendCfg.auto_followup ?? backendCfg.auto_reply ?? backendCfg.reply_enabled),
               autoGreet: existing.dirty ? existing.autoGreet : Boolean(backendCfg.auto_greet),
               greetTarget: clampGreetTarget(backendCfg.greet_target ?? existing.greetTarget),
               greetCompleted: Math.max(0, backendCfg.greet_completed ?? existing.greetCompleted),
@@ -494,9 +538,10 @@ function MappingEditor({
           next[bJob.key] = {
             companyName: savedMapping.companyName,
             jobName: savedMapping.jobName,
-            companyId: findCompanyIdForJob(companies, savedMapping.jobId) ?? (savedMapping.companyId || null),
+            companyId: savedMapping.companyId || findCompanyIdForJob(companies, savedMapping.jobId),
             jobId: savedMapping.jobId,
             autoReply: savedMapping.replyEnabled,
+            autoFollowup: savedMapping.followupEnabled,
             autoGreet: false,
             greetTarget: 0,
             greetCompleted: 0,
@@ -510,6 +555,7 @@ function MappingEditor({
             companyId: suggestion?.companyId ?? null,
             jobId: suggestion?.jobId ?? null,
             autoReply: false,
+            autoFollowup: false,
             autoGreet: false,
             greetTarget: 0,
             greetCompleted: 0,
@@ -520,8 +566,10 @@ function MappingEditor({
         }
       }
       return next;
-    });
-  }, [openJobs, configByJobKey, savedMappingByTitle, titleCounts, companies, isHostingRunning]);
+    }, [openJobs, configByJobKey, savedMappingByTitle, titleCounts, companies, isHostingRunning],
+  );
+  const [drafts, setDrafts] = useState(() => hydrateDrafts({}));
+  useEffect(() => { setDrafts(hydrateDrafts); }, [hydrateDrafts]);
 
   const updateDraft = (jobKey: string, updater: (cur: RowConfigDraft) => RowConfigDraft) => {
     setDrafts((prev) => {
@@ -529,6 +577,7 @@ function MappingEditor({
         companyId: null,
         jobId: null,
         autoReply: false,
+        autoFollowup: false,
         autoGreet: false,
         greetTarget: 0,
         greetCompleted: 0,
@@ -558,6 +607,7 @@ function MappingEditor({
         companyName: company?.company_name || (same ? cur.companyName : ''),
         jobName: job?.title || (same ? cur.jobName : ''),
         autoReply: same && hasKnowledge && cur.autoReply,
+        autoFollowup: same && hasKnowledge && cur.autoFollowup,
         autoGreet: same && hasBook && cur.autoGreet,
         error: null, suggested: false,
       };
@@ -606,7 +656,8 @@ function MappingEditor({
   const buildPayloadItems = (jobsList: readonly BossPublishedJob[] = openJobs): JobConfigItem[] => {
     const accLabel = publishedJobsMeta?.account_label || '当前BOSS账号';
     return jobsList.map((bJob, sortIdx) => {
-      const draft = drafts[bJob.key];
+      // A recommendation is never a confirmed binding, even during a bulk save.
+      const draft = drafts[bJob.key]?.suggested ? undefined : drafts[bJob.key];
       const { company, job: cloudJob, hasBook, hasKnowledge } = mappedJob(draft);
       const autoGreet = Boolean(hasBook && draft?.autoGreet);
       const autoReply = Boolean(hasKnowledge && draft?.autoReply);
@@ -614,6 +665,9 @@ function MappingEditor({
         boss_job_key: bJob.boss_job_key || bJob.key,
         boss_job_id: bJob.boss_job_id ?? null,
         boss_published_title: bJob.boss_published_title || bJob.title,
+        boss_original_title: bJob.boss_published_title || bJob.title,
+        boss_account_id: publishedJobsMeta?.boss_account_id,
+        boss_display_title: displayFor(bJob) === bJob.title ? '' : displayFor(bJob),
         boss_account_label: accLabel,
         boss_city: bJob.city || '',
         boss_salary: bJob.salary || '',
@@ -628,6 +682,7 @@ function MappingEditor({
         rag_ready: hasKnowledge,
         wordbook_id: cloudJob?.wordbook?.id ?? null,
         auto_reply: autoReply,
+        auto_followup: Boolean(hasKnowledge && draft?.autoFollowup),
         reply_enabled: autoReply,
         auto_greet: autoGreet,
         greet_target: autoGreet ? clampGreetTarget(draft?.greetTarget ?? 0) : 0,
@@ -637,12 +692,14 @@ function MappingEditor({
     });
   };
 
-  const configuredRows = openJobs.filter((j) => {
-    const d = drafts[j.key];
-    return d && !d.suggested && !ambiguousTitles.has(j.title) && d.jobId != null && d.companyId != null;
-  });
-  const configured = new Set(configuredRows.map(job => job.key));
-  const pending = openJobs.filter(job => !configured.has(job.key));
+  const mappingStates = new Map(openJobs.map(({ key, title }) => {
+    const draft = drafts[key];
+    const saved = draft?.jobId != null && !draft.suggested && !ambiguousTitles.has(title);
+    const state = !saved ? 'pending' : !catalog ? 'unverified' : mappedJob(draft).job ? 'mapped' : 'invalid';
+    return [key, state] as const;
+  }));
+  const configuredRows = openJobs.filter(job => mappingStates.get(job.key) === 'mapped');
+  const pending = openJobs.filter(job => mappingStates.get(job.key) !== 'mapped');
   // Freeze visual slots when editing begins, independently of the live mapped counts.
   const [slots, setSlots] = useState<{ keys: string[]; split: number } | null>(null);
   const byKey = new Map(openJobs.map(job => [job.key, job]));
@@ -704,12 +761,40 @@ function MappingEditor({
     }
   };
 
-  const locked = isHostingRunning || startingHosting;
+  const [savingMapping, setSavingMapping] = useState(false);
+  const locked = cloudBlocked || isHostingRunning || startingHosting || savingMapping;
+  const handledRequest = React.useRef<number | null>(null);
+  useEffect(() => {
+    if (!mappingRequest || mappingRequest.serial === handledRequest.current || publishedJobsLoading) return;
+    handledRequest.current = mappingRequest.serial;
+    if (locked) {
+      onNotify('请先停止托管或等待当前操作完成，再配置岗位。', 'warn');
+      return;
+    }
+    revealMapping();
+    const title = mappingRequest.title.trim().replace(/\s+/g, ' ');
+    const matches = openJobs.filter(job => {
+      const names = [job.title, job.boss_published_title, ...(job.title_aliases ?? []), ...(configFor(job)?.boss_title_aliases ?? [])];
+      return title && names.some(name => name?.trim().replace(/\s+/g, ' ') === title);
+    });
+    if (matches.length !== 1 || /(?:…|\.\.\.)$/.test(title)) {
+      onNotify(matches.length > 1 ? '多个岗位使用该名称，请核对 BOSS 原名和企业。'
+        : '未找到唯一对应的岗位，请刷新本地岗位或手动添加 BOSS 原标题。', 'warn');
+      return;
+    }
+    const target = idPrefix + '-job-' + encodeURIComponent(matches[0].key);
+    requestAnimationFrame(() => {
+      const card = document.getElementById(target);
+      card?.focus({ preventScroll: true });
+      card?.scrollIntoView({ block: 'center' });
+    });
+  }, [mappingRequest, publishedJobsLoading, openJobs, locked, idPrefix, onNotify]);
+
   const sortDisabled = locked || publishedJobsLoading || editingTitleKey !== null ||
     !mappingOpen || picker !== null || openJobs.length < 2 || open === false || !isPlatformOnline;
   const sort = useJobCardSort(JSON.stringify([split, ...displayJobs.map(job => job.key)]), sortDisabled, commitJobReorder);
 
-  const handleStartClick = async () => {
+  const handleStartClick = async (saveOnly = false) => {
     if (locked || scheduleSaving || publishedJobsLoading) return;
     if (!openJobs.length) {
       revealMapping();
@@ -728,7 +813,7 @@ function MappingEditor({
       return;
     }
     const payload = buildPayloadItems();
-    const validation = validateJobConfigsBeforeStart(payload, ambiguousTitles);
+    const validation = validateJobConfigsBeforeStart(payload, ambiguousTitles, saveOnly);
     if (!validation.ok) {
       revealMapping();
       if (validation.invalidKeys.length > 0) {
@@ -747,7 +832,18 @@ function MappingEditor({
       return;
     }
     const accLabel = publishedJobsMeta?.account_label || '当前BOSS账号';
-    await onStartHosting(payload, accLabel);
+    if (saveOnly) {
+      if (!onSaveMappingConfigs || deletionLocked) return;
+      setSavingMapping(true);
+      try {
+        await onSaveMappingConfigs(payload, accLabel);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : '岗位配置保存失败', 'error');
+        return;
+      } finally {
+        setSavingMapping(false);
+      }
+    } else if (await onStartHosting(payload, accLabel) === false) return;
     setDrafts((prev) => {
       const next: Record<string, RowConfigDraft> = {};
       for (const [k, v] of Object.entries(prev)) {
@@ -776,7 +872,8 @@ function MappingEditor({
 
   const saveTitleOverride = (job?: BossPublishedJob) => {
     const title = editingTitleValue.trim();
-    if (!title || openJobs.some(j => j.key !== job?.key && (j.title === title || j.title_aliases?.includes(title)))) {
+    if (!title || openJobs.some(j => j.key !== job?.key &&
+      (j.title === title || displayFor(j) === title || j.title_aliases?.includes(title)))) {
       onNotify('请输入非空且不重复的 BOSS 岗位名称', 'warn');
       return;
     }
@@ -784,8 +881,6 @@ function MappingEditor({
       const key = 'manual:' + crypto.randomUUID();
       setManualJobs(prev => [...prev, { key, boss_job_key: key, title, boss_published_title: title,
         status: 'active', status_label: '手动添加', source: 'manual_mapping' }]);
-    } else if (job.source === 'manual_mapping') {
-      setManualJobs(prev => prev.map(j => j.key === job.key ? { ...j, title, boss_published_title: title } : j));
     } else {
       setTitleOverrides(prev => ({ ...prev, [job.key]: title }));
     }
@@ -826,7 +921,7 @@ function MappingEditor({
   ) : (
     <div className="boss-map-row__title-line" style={{ flex: 1 }}>
       <FocusSafeInput className="boss-map-row__title-edit" value={editingTitleValue}
-        autoFocus maxLength={120} placeholder="输入 BOSS 上的完整岗位名称" aria-label="编辑本地岗位名称"
+        autoFocus maxLength={120} placeholder={job ? '仅修改本地显示名称' : '输入 BOSS 上的完整岗位名称'} aria-label="编辑本地岗位名称"
         onChange={e => setEditingTitleValue(e.target.value)}
         onKeyDown={e => {
           if (e.nativeEvent.isComposing) return;
@@ -847,6 +942,7 @@ function MappingEditor({
     setBusyTop('catalog');
     try {
       await onRefreshCatalog();
+      setSlots(null);
       onNotify('已刷新云端企业与岗位目录', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
@@ -864,7 +960,8 @@ function MappingEditor({
     }
   };
 
-  if (!isPlatformOnline) {
+  // Keep the editor mounted so unsaved drafts survive a temporary loss of connectivity.
+  if (!isPlatformOnline || cloudBlocked) {
     return <></>;
   }
 
@@ -944,12 +1041,25 @@ function MappingEditor({
           </span>
         </div>
 
+        {onSaveMappingConfigs && openJobs.length > 0 && (
+          <button type="button" className="btn btn-secondary btn-xs"
+            disabled={locked || deletionLocked || scheduleSaving || publishedJobsLoading || busyTop !== null}
+            title="仅保存岗位映射、开关和目标次数，不启动托管"
+            onClick={() => void handleStartClick(true)}>
+            <Check size={13} />{savingMapping ? '保存中…' : '保存配置'}
+          </button>
+        )}
         <WordbookVersionNotice
           platformBaseUrl={platformStatus.base_url}
           activeWordbook={platformStatus.active_wordbook}
           onNotify={onNotify}
         />
 
+        {publishedJobsMeta?.partial && !publishedJobsLoading && openJobs.length > 0 && (
+          <div className="boss-mapping-sub" role="status">
+            <span>{publishedJobsMeta.message}</span>
+          </div>
+        )}
         {openJobs.length === 0 ? (
           <div className="boss-mapping-empty">
             <div className="boss-mapping-empty__text" role="status">
@@ -986,12 +1096,13 @@ function MappingEditor({
         ) : (
             <div className="boss-mapping-list">
               {displayJobs.map((bJob, idx) => {
-                const rowTitle = bJob.title;
-                const ambiguous = titleCounts.get(rowTitle) !== 1;
+                const rowTitle = displayFor(bJob);
+                const ambiguous = titleCounts.get(bJob.title) !== 1;
                 const draft: RowConfigDraft = drafts[bJob.key] ?? {
                   companyId: null,
                   jobId: null,
                   autoReply: false,
+                  autoFollowup: false,
                   autoGreet: false,
                   greetTarget: 0,
                   greetCompleted: 0,
@@ -1000,7 +1111,7 @@ function MappingEditor({
                   dirty: false,
                 };
                 const editing = picker?.key === bJob.key ? picker : null;
-                const { company: selectedCloudComp, job: selectedCloudJob, hasBook, hasKnowledge, label } = mappedJob(draft);
+                const { company: selectedCloudComp, job: selectedCloudJob, hasBook, hasKnowledge, pending, label } = mappedJob(draft);
                 const pendingJob = editing && mappedJob(editing);
                 const jobOpts = editing?.companyId != null ? jobOptionsByCompany.get(editing.companyId) ?? [] : [];
                 const subtitleParts = ambiguous ? [bJob.city, bJob.salary].filter(Boolean) : [];
@@ -1009,18 +1120,26 @@ function MappingEditor({
                   typeof bJob.viewed_me_count === 'number' ||
                   typeof bJob.chatted_count === 'number' ||
                   typeof bJob.interested_count === 'number';
-                const mapped = configured.has(bJob.key);
+                const state = mappingStates.get(bJob.key);
+                const mapped = state === 'mapped';
+                const saved = mapped || state === 'unverified' || state === 'invalid';
+                const mappedCompany = selectedCloudComp?.company_name || draft.companyName ||
+                  (draft.companyId == null ? '企业待核对' : `企业 #${draft.companyId}`);
+                const mappedPosition = selectedCloudJob?.title || draft.jobName || `岗位 #${draft.jobId}`;
+                const mappingHint = state === 'unverified' ? '云端目录未加载，请刷新' :
+                  state === 'invalid' ? `当前目录未找到该${selectedCloudComp ? '岗位' : '企业'}，请重新配置` : '';
                 const controlsDisabled = locked || ambiguous || !mapped;
                 const targetInputId = `${idPrefix}-target-${encodeURIComponent(bJob.key)}`;
                 return (
-                  <div key={bJob.key} data-job-key={bJob.boss_job_key || bJob.key}
+                  <div key={bJob.key} id={idPrefix + '-job-' + encodeURIComponent(bJob.key)} tabIndex={-1}
+                      data-job-key={bJob.boss_job_key || bJob.key} data-tint={idx % 6}
                     className={`boss-map-row${mapped ? '' : ' is-pending'}${editing ? ' is-editing' : ''}`}>
                     <div className={editingTitleKey === bJob.key ? "boss-map-row__head editing-name" : "boss-map-row__head"}>
                       <div className="boss-map-row__title-line">
                         {editingTitleKey === bJob.key ? titleEditor(bJob) : <>
                           <span className="boss-map-row__title" title={rowTitle}>{rowTitle}</span>
                           <button type="button" className="boss-map-row__edit-title"
-                            aria-label={'编辑 ' + rowTitle + ' 名称'} title="修改本地匹配名称"
+                            aria-label={'编辑 ' + rowTitle + ' 名称'} title="只修改显示名称，保留 BOSS 原名、岗位映射和开关"
                             disabled={isHostingRunning || startingHosting}
                             onClick={() => { setConfirmKey(null); setPicker(null); setEditingTitleKey(bJob.key); setEditingTitleValue(rowTitle); }}>
                             <Edit3 size={12} />
@@ -1028,7 +1147,7 @@ function MappingEditor({
                         </>}
                       </div>
                       <button type="button" className="mapping-toggle" aria-expanded={!!editing}
-                        title={mapped ? [selectedCloudComp?.company_name || draft.companyName, selectedCloudJob?.title || draft.jobName, selectedCloudJob?.status === 'paused' && '临时停招', '点击修改映射'].filter(Boolean).join(' · ') : '配置映射'}
+                        title={mappingHint || (mapped ? [mappedCompany, mappedPosition, selectedCloudJob?.status === 'paused' && '临时停招', '点击修改映射'].filter(Boolean).join(' · ') : '配置映射')}
                         disabled={locked || ambiguous || editingTitleKey !== null}
                         onClick={() => {
                           setMappingOverride(true);
@@ -1036,6 +1155,8 @@ function MappingEditor({
                           setPicker(editing ? null : { key: bJob.key, companyId: draft.companyId, jobId: draft.jobId });
                         }}>
                         {ambiguous ? '同名岗位需人工核对' : mapped ? <><CheckCircle2 size={13} />已映射</> :
+                          state === 'invalid' ? <>映射失效<b>配置</b></> :
+                          state === 'unverified' ? '待核验' :
                           <>{draft.suggested ? <><Sparkles size={12} />AI匹配</> : '待映射'}<b>配置</b></>}
                         {!ambiguous && <ChevronDown size={13} />}
                       </button>
@@ -1051,11 +1172,19 @@ function MappingEditor({
                         <span className="boss-map-drag-grip" aria-hidden="true">⋮⋮</span>
                       </button>
                     </div>
-                    {mapped && selectedCloudJob?.status === 'paused' && (
-                      <span className="boss-map-row__meta">
-                        <span className="sselect__inline-badge sselect__inline-badge--warn">临时停招</span>
-                        {' '}{selectedCloudJob.title}
-                      </span>
+                    {rowTitle !== bJob.title && <span className="boss-map-row__meta">BOSS 原名 · {bJob.title}</span>}
+                    {saved && (
+                      <div className="boss-map-row__pair">
+                        {!mapped && <span>上次映射</span>}
+                        <span title={'企业 · ' + mappedCompany}><Building2 size={12} aria-hidden="true" />
+                          <span>{mappedCompany}</span>
+                        </span>
+                        <span title={'岗位 · ' + mappedPosition}><Briefcase size={12} aria-hidden="true" />
+                          <span>{mappedPosition}</span>
+                        </span>
+                        {selectedCloudJob?.status === 'paused' &&
+                          <span className="sselect__inline-badge sselect__inline-badge--warn">临时停招</span>}
+                      </div>
                     )}
                     {bJob.status_label && bJob.status_label !== '开放中' &&
                       <span className="boss-map-row__meta">{bJob.status_label}</span>}
@@ -1115,26 +1244,26 @@ function MappingEditor({
                         </div>
                       </div>
 
-                      {pendingJob && editing.jobId != null && (!pendingJob.hasBook || !pendingJob.hasKnowledge) && (
+                      {pendingJob && editing.jobId != null && (pendingJob.pending || !pendingJob.hasBook || !pendingJob.hasKnowledge) && (
                         <span className="boss-map-row__readiness" role="status">
-                          {pendingJob.job ? pendingJob.label : catalog ? '当前目录未找到该岗位，请重新选择' : '云端目录未加载，请刷新'}
+                          {pendingJob.job ? pendingJob.label : catalog ? `当前目录未找到该${pendingJob.company ? '岗位' : '企业'}，请重新选择` : '云端目录未加载，请刷新'}
                         </span>
                       )}
                       <div className="mapping-editor-actions">
                         <button type="button" className="btn btn-secondary btn-xs" onClick={() => setPicker(null)}>取消</button>
                         <button type="button" className="btn btn-primary btn-xs"
-                          disabled={locked || ambiguous || (editing.jobId != null ? !pendingJob?.job : !mapped)}
+                          disabled={locked || ambiguous || (editing.jobId != null ? !pendingJob?.job : !saved)}
                           onClick={() => {
                             freezeSlots();
                             confirmMapping(bJob.key, editing);
                             setPicker(null);
                             requestAnimationFrame(() => document.getElementById(targetInputId)?.closest('.boss-map-row')?.scrollIntoView({ block: 'nearest' }));
                           }}>
-                          {mapped && editing.jobId == null ? '解除映射' : '确认映射'}
+                          {saved && editing.jobId == null ? '解除映射' : '确认映射'}
                         </button>
                       </div>
                     </div> : <>
-                      {/* Independent Auto-Reply + Auto-Greet + Greet Target Stepper */}
+                      {/* Each action has its own permission. */}
                       <div className="job-hosting-controls">
                         <label className="job-action-check">
                           <input
@@ -1143,7 +1272,7 @@ function MappingEditor({
                             disabled={controlsDisabled || !hasKnowledge}
                             onChange={(e) => handleAutoReplyToggle(bJob, e.target.checked)}
                           />
-                          <span>自动回复</span>
+                          <span title="自动回复">回复</span>
                         </label>
 
                         <div className="job-greet-group">
@@ -1154,12 +1283,26 @@ function MappingEditor({
                               disabled={controlsDisabled || !hasBook}
                               onChange={(e) => handleAutoGreetToggle(bJob, e.target.checked)}
                             />
-                            <span>自动招呼</span>
+                            <span title="自动招呼">招呼</span>
+                          </label>
+
+                          <label className="job-action-check">
+                            <input
+                              type="checkbox"
+                              aria-label={`${bJob.title} 跟进`}
+                              checked={!ambiguous && hasKnowledge && draft.autoFollowup}
+                              disabled={controlsDisabled || !hasKnowledge}
+                              onChange={(e) => {
+                                const checked = e.currentTarget.checked;
+                                updateDraft(bJob.key, cur => ({ ...cur, autoFollowup: checked, error: null, suggested: false }));
+                              }}
+                            />
+                            <span title="跟进回复">跟进</span>
                           </label>
 
                           <div className={`greet-target-control ${!hasBook || !draft.autoGreet ? 'is-disabled' : ''}`}>
-                            <label className="greet-target-control__label" htmlFor={targetInputId}>
-                              剩余目标
+                            <label className="greet-target-control__label" htmlFor={targetInputId} title="本轮剩余目标，每成功招呼一人减一">
+                              目标次数
                             </label>
                             <div className="greet-stepper">
                               <FocusSafeInput
@@ -1198,21 +1341,22 @@ function MappingEditor({
                                 </button>
                               </div>
                             </div>
-                            <span>人</span>
                           </div>
                         </div>
                       </div>
 
-                      {(mapped || draft.greetCompleted > 0) && (
+                      {(saved || draft.greetCompleted > 0) && (
                         <div className="boss-map-row__foot">
                           <div className="boss-map-row__foot-left">
                             <span>今日已招呼 <strong>{draft.greetCompleted} 人</strong></span>
                           </div>
-                          {mapped && (
-                            <span className={`boss-map-row__readiness ${hasKnowledge && hasBook ? 'is-ready' : ''}`}
-                              title={mappingWordbookLabel(selectedCloudJob?.wordbook ?? null)}>
+                          {mappingHint ? <span className="boss-map-row__readiness" role="status">
+                            <AlertCircle size={12} />{mappingHint}
+                          </span> : mapped && (
+                            <span className={`boss-map-row__readiness ${!pending && hasKnowledge && hasBook ? 'is-ready' : ''}`}
+                              role="status" title={pending ? (hasKnowledge ? '同步完成前继续使用上一版知识库' : '首次同步完成后可开启自动回复') : mappingWordbookLabel(selectedCloudJob?.wordbook ?? null)}>
                               <BookOpen size={12} />
-                              {selectedCloudJob ? label : catalog ? '当前目录未找到该岗位' : '云端目录未加载，请刷新'}
+                              {label}
                             </span>
                           )}
                         </div>
@@ -1231,8 +1375,6 @@ function MappingEditor({
             </div>
         )}
       </CollapsibleCard>
-      {scheduleSection}
-      {contactReminder}
       <div className="step2-start-footer">
         <div className="step2-start-summary" role="status">
           {autoGreetCount || autoReplyCount ? <>
@@ -1246,6 +1388,8 @@ function MappingEditor({
           </button>}
         </div>
       </div>
+      {scheduleSection}
+      {contactReminder}
     </CollapsibleCard>
   );
 }

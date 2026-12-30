@@ -135,7 +135,7 @@ describe('minimal standalone login gate and external register URL', () => {
     assert.equal(result, visible);
     assert.equal(launches, 1);
     const gate = readFileSync(path.join(DESKTOP_ROOT, 'src', 'components', 'PlatformAuthGate.tsx'), 'utf-8');
-    assert.match(gate, /await onAuthenticated\(next, \{ autoLaunchBoss \}\);\s*setPassword\(''\)/);
+    assert.match(gate, /await onAuthenticated\(next, \{ autoLaunchBoss, login: \{ submitted, rpcStarted \} \}\);\s*setPassword\(''\)/);
     assert.match(gate, /busy \? '登录中……' : '立即登录'/);
     const app = readFileSync(path.join(DESKTOP_ROOT, 'src', 'App.tsx'), 'utf-8');
     assert.match(app, /await waitForBossWindow[\s\S]*?setPlatformStatus\(next\)/);
