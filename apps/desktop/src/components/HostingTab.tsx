@@ -63,7 +63,9 @@ import type {
   SelfCheckProgressEvent,
   SelfCheckProgressItem,
   SelfCheckResult,
+  UpdateProgress,
 } from '../types/ipc';
+import { UpdateTransfer } from './UpdateTransfer';
 import { FollowupPanel } from './FollowupPanel';
 import { ipc, normalizeRunStatus } from '../lib/ipc';
 import { HostingTour, type TourStep } from './HostingTour';
@@ -113,6 +115,7 @@ function scheduledSlot(slot: HostingScheduleSlot): HostingScheduleSlot {
 }
 
 export interface HostingTabProps {
+  updateProgress?: UpdateProgress;
   startupSelfCheckStarted: React.RefObject<boolean>;
   startupSession: StartupSession;
   onStartupData: (data: StartupData) => void;
@@ -285,6 +288,7 @@ export function resolveDashboardMetrics(
 }
 
 export function HostingTab({
+  updateProgress,
   startupSelfCheckStarted,
   startupSession,
   onStartupData,
@@ -503,6 +507,7 @@ export function HostingTab({
   const hostingSession = busyAction === 'start' || busyAction === 'force_start' || isActiveRun
     || runStatus.phase === 'stopping' || Boolean(scheduleStatus?.armed)
     || (runStatus.phase === 'error' && !!(runStatus.active_alert || runStatus.run_id));
+  const mappingLocked = hostingSession || stopping;
   const hudSession = useRef(false);
   useEffect(() => {
     if (hudSession.current === hostingSession && !(hostingSession && !hudVisible)) return;
@@ -511,7 +516,7 @@ export function HostingTab({
   }, [hostingSession, hudVisible, onToggleHudBar]);
 
   const bossNavigationDisabled = isRunning || busyAction !== null;
-  const bossNavigationHint = '托管运行中，请先暂停后再执行自检或刷新本地岗位';
+  const bossNavigationHint = '托管运行中，请先暂停后再执行自检';
 
   const elapsedLabel = useElapsedLabel(runStatus);
   const estimate = greetingEstimate(runStatus);
@@ -541,8 +546,7 @@ export function HostingTab({
     }
     setStep2Open(true);
     setMappingFocus({ title, serial: Date.now() });
-    if (isRunning) onNotify('当前正在托管，请先暂停再修改岗位。', 'info');
-  }, [isPlatformOnline, isGuestOnline, isRunning, onNotify]);
+  }, [isPlatformOnline, isGuestOnline, onNotify]);
   useEffect(() => {
     if (mappingRequest && mappingRequest.serial !== lastRequest.current) {
       lastRequest.current = mappingRequest.serial;
@@ -991,7 +995,7 @@ export function HostingTab({
   };
 
   const handleFetchPublishedJobs = async () => {
-    if (isRunning) return;
+    if (mappingLocked) return;
     const previous = latestBackendSelfCheckRef.current;
     const revision = stopRevision.current;
     setBusyAction('fetch_jobs');
@@ -1853,8 +1857,8 @@ export function HostingTab({
         <button
           type="button"
           className="btn btn-secondary btn-xs selfcheck-action-btn"
-          disabled={bossNavigationDisabled}
-          title={isRunning ? bossNavigationHint : undefined}
+          disabled={mappingLocked || bossNavigationDisabled}
+          title={mappingLocked ? '终止托管后可刷新本地岗位' : undefined}
           onClick={() => void handleFetchPublishedJobs()}
         >
           <RefreshCw size={11} className={busyAction === 'fetch_jobs' ? 'spin' : ''} />
@@ -1874,6 +1878,10 @@ export function HostingTab({
           {busyAction === 'update_apply' ? '正在启动更新...' : '立即重启并更新'}
         </button>
       );
+    }
+    if ((item.action === 'download_update' || item.action === 'check_update') &&
+        updateProgress && ['downloading', 'verifying'].includes(updateProgress.stage)) {
+      return <UpdateTransfer progress={updateProgress} />;
     }
     if (item.action === 'download_update') {
       return (
@@ -2597,10 +2605,9 @@ export function HostingTab({
           publishedJobsMeta={publishedJobsMeta}
           jobConfigs={jobConfigs}
           publishedJobsLoading={busyAction === 'check' || busyAction === 'fetch_jobs'}
-          publishedJobsDisabled={isRunning}
           cloudBlocked={cloudBlocked}
           isHostingRunning={isRunning}
-          startingHosting={busyAction === 'start'}
+          mappingLocked={mappingLocked}
           scheduleSaving={scheduleSaving}
           open={tourStep === 'config' || tourStep === 'jobs' || step2Open}
           tourStep={tourStep}
@@ -2696,21 +2703,8 @@ export function HostingTab({
           onRefreshCatalog={onRefreshSelectorCatalog}
           startRef={startMapping}
           onStartHosting={handleStartHostingWithConfigs}
-          onSaveMappingConfigs={async (configs, accountLabel) => {
-            if (hostingSession || busyAction || cloudBlocked) throw new Error('请先停止托管并完成自检。');
-            const revision = stopRevision.current;
-            setBusyAction('save_mapping');
-            try {
-              const result = await saveAndVerifyMapping(configs, accountLabel);
-              if (revision !== stopRevision.current) return;
-              setJobConfigs(result.items);
-              onNotify('岗位配置已保存，未启动托管。', 'info');
-            } finally {
-              if (revision === stopRevision.current) setBusyAction(null);
-            }
-          }}
           onSaveJobOrder={handleSaveJobOrder}
-          deletionLocked={hostingSession || busyAction !== null}
+          deletionLocked={busyAction !== null}
           onDeleteCard={async job => {
             startupSession.mappingChanged();
             const key = job.boss_job_key || job.key;
@@ -3070,7 +3064,7 @@ export function HostingTab({
               <button
                 type="button"
                 className="btn btn-primary step2-start-btn"
-                disabled={stopping || savingPower || busyAction !== null || isGuestOnline || cloudBlocked || scheduleSaving || runStatus.phase === 'stopping'}
+                disabled={mappingLocked || savingPower || busyAction !== null || isGuestOnline || cloudBlocked || scheduleSaving}
                 onClick={() => {
                   if (isPlatformOnline) void startMapping.current?.();
                   else void handleOfflineStart();

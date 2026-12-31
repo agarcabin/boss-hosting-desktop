@@ -1380,6 +1380,9 @@ export interface WordbooksSyncResult {
 }
 
 export interface UpdateProgress {
+  mirror_host?: string;
+  bytes_per_second?: number;
+  eta_seconds?: number | null;
   route?: 'platform' | 'github' | 'mirror';
   use_alternate?: boolean;
   selecting_route?: boolean;
@@ -1392,6 +1395,7 @@ export interface UpdateProgress {
 }
 
 export interface UpdateCheckResult {
+  package_bytes?: number;
   alternate_download_available?: boolean;
   version?: string;
   ok: boolean;

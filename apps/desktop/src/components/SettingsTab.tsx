@@ -1,3 +1,4 @@
+import { UpdateTransfer } from './UpdateTransfer';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
@@ -114,7 +115,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '1.6.116';
+  const appVersion = hostInfo?.app_version ?? '1.6.118';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -1106,16 +1107,9 @@ export function SettingsTab({
                     : ''
             }`}
           >
-            <div className="update-status-box__text">{updateState.message}</div>
-            {updateState.progress &&
-              (updateState.status === 'downloading' || updateState.status === 'verifying') && (
-                <div className="update-progress-track" aria-label="更新下载进度">
-                  <div
-                    className="update-progress-fill"
-                    style={{ width: `${Math.max(4, updateState.progress.percent)}%` }}
-                  />
-                </div>
-              )}
+            {!['downloading', 'verifying'].includes(updateState.status) &&
+              <div className="update-status-box__text">{updateState.message}</div>}
+            <UpdateTransfer progress={updateState.progress} size={updateState.package_bytes} ready={updateState.ready_to_restart} />
             {updateState.ready_to_restart ? (
               <button
                 type="button"
@@ -1145,7 +1139,7 @@ export function SettingsTab({
         <button
           type="button"
           className="btn btn-secondary"
-          disabled={busy !== null}
+          disabled={busy !== null || ['downloading', 'verifying'].includes(updateState?.status || '')}
           onClick={() => void handleCheckUpdate()}
         >
           <ShieldCheck size={13} />

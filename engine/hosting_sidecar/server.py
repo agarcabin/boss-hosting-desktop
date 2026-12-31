@@ -14721,6 +14721,13 @@ class SidecarServer:
 
     # ------------------------------------------------------------------ RPC: updater.*
 
+    def _record_verified_download(self, prepared: dict[str, Any]) -> None:
+        # Persist before notifying the UI: the user can restart immediately.
+        try:
+            self.platform_client.queue_verified_download(prepared)
+        except Exception:
+            self.log("warn", "updater", "download_receipt_queue_failed")
+
     def _run_update_check(
         self,
         *,
@@ -14751,6 +14758,7 @@ class SidecarServer:
                     info,
                     on_progress=lambda prog: self.emit_event("event.update_status", {**info, "progress": prog, "status": prog.get("stage", "downloading")}),
                 )
+                self._record_verified_download(prepared)
                 merged = {**info, **prepared}
                 self.emit_event("event.update_status", merged)
                 self.log("info", "updater", f"update_prepared version={prepared.get('version')} mode={prepared.get('install_mode')}")
@@ -14797,6 +14805,7 @@ class SidecarServer:
                 **({"use_alternate": True} if params.get("use_alternate") is True else {}),
                 on_progress=lambda prog: self.emit_event("event.update_status", {"status": prog.get("stage", "downloading"), "progress": prog}),
             )
+            self._record_verified_download(prepared)
             self.emit_event("event.update_status", prepared)
             self.log("info", "updater", f"downloaded_update version={prepared.get('version')} mode={prepared.get('install_mode')} route={prepared.get('download_route','unknown')} routes={','.join(prepared.get('route_history', []))}")
             return prepared

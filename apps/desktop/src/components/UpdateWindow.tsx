@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ArrowDownToLine, CircleCheck, RefreshCw } from 'lucide-react';
+import { UpdateTransfer } from './UpdateTransfer';
 import { ipc } from '../lib/ipc';
 import type { UpdateCheckResult, UpdateProgress } from '../types/ipc';
 
@@ -33,7 +34,7 @@ export function UpdateWindow() {
         return;
       }
       setError('');
-      setProgress(status.download_progress?.version === last?.latest_version ? status.download_progress : undefined);
+      setProgress(status.download_progress?.version === last?.latest_version ? status.download_progress : prepared?.progress);
     };
     const load = () => void refresh().catch(() => { if (active) setError('无法读取更新信息，请稍后重试。'); });
     const events = [
@@ -61,6 +62,7 @@ export function UpdateWindow() {
         const result = await ipc.updaterDownload(info);
         if (!result.ok || !result.ready_to_restart) throw new Error(result.message || '下载失败，请重试。');
         setInfo({ ...info, ...result });
+        setProgress(result.progress);
       } else {
         const state = await ipc.updaterStatus();
         if (!state.prepared_update?.ready_to_restart || !version || state.prepared_update.version !== version) throw new Error('安装包已变化，请重新检查更新。');
@@ -87,12 +89,12 @@ export function UpdateWindow() {
       </div>
     </header>
     <section aria-label="版本说明">{info?.release_notes?.replace(/\*\*/g, '') || (info ? '暂无版本说明' : error ? '暂无版本说明' : '正在读取版本信息…')}</section>
-    <div role="status">
-      {error ? <span className="update-error">{error}</span> : downloading ?
-        <>{progress?.stage === 'verifying' ? '正在校验安装包' : progress?.selecting_route ? '正在选择最快线路…'
-          : (progress?.switch_count ? '已换线 · ' : '') + (progress?.use_alternate ? '镜像下载中 ' : '正在下载 ') + (progress?.total_bytes ? Math.round(progress.percent) + '%' : ((progress?.downloaded_bytes || 0) / 1048576).toFixed(1) + ' MB')}
-          <progress max={100} value={progress?.percent || 0} /></> :
-        ready ? '安装将关闭并重启桌面端。' : '自动选择下载线路并校验安装包，确认后再安装。'}
+    <div className="update-transfer-area">
+      <UpdateTransfer progress={error ? undefined : progress} size={info?.package_bytes} ready={ready} />
+      {(!downloading || error) && <div role="status">
+        {error ? <span className="update-error">{error}</span> :
+          ready ? '安装将关闭并重启桌面端。' : '自动选择最快线路，校验通过后再确认安装。'}
+      </div>}
     </div>
     <footer>
       <button className="btn btn-secondary" onClick={close}>{downloading ? '后台下载' : '稍后再说'}</button>

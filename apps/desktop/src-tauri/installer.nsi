@@ -240,7 +240,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
 ;    only if a previous installation was detected
 !include "pages\reinstall.nsh"
-Page custom ConfirmUpgrade
+Page custom ConfirmUpgrade ConfirmUpgradeLeave
 
 ; 5. Choose install directory page
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipForUpgrade
@@ -270,16 +270,34 @@ Page custom ConfirmUpgrade
 ; Show run app after installation.
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
-!define MUI_FINISHPAGE_RUN_TEXT "立即启动${PRODUCTNAME}"
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_FINISHPAGE_RUN_TEXT "完成后立即启动${PRODUCTNAME}"
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipForUpgrade
 ; Allow hooks to `!undef` or redefine the finish page defines above
 !ifmacrodef NSIS_HOOK_PREFINISHPAGE
   !insertmacro NSIS_HOOK_PREFINISHPAGE
 !endif
 !insertmacro MUI_PAGE_FINISH
 
+Var LaunchArgs
 Function RunMainBinary
-  nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+  SetOutPath "$INSTDIR"
+  ; Keep an explicitly elevated install from elevating the desktop client.
+  UserInfo::GetAccountType
+  Pop $0
+  ${If} $0 == "Admin"
+    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$LaunchArgs"
+    Return
+  ${EndIf}
+  ClearErrors
+  Exec '"$INSTDIR\${MAINBINARYNAME}.exe" $LaunchArgs'
+  ${If} ${Errors}
+    ClearErrors
+    ExecShell "open" "$INSTDIR\${MAINBINARYNAME}.exe" "$LaunchArgs" SW_SHOWNORMAL
+    ${If} ${Errors}
+      MessageBox MB_ICONEXCLAMATION "安装已完成，应用未能自动启动。请从开始菜单打开${PRODUCTNAME}。" /SD IDOK
+      ClearErrors
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 
 ; Uninstaller Pages
@@ -508,6 +526,7 @@ Section Install
   ; because finish page will be skipped
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
+  ${OrIf} $ShortcutAfterUpgrade = ${BST_CHECKED}
     Call CreateOrUpdateDesktopShortcut
   ${EndIf}
 
@@ -515,26 +534,33 @@ Section Install
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif
 
-  ; Auto close this page for passive mode
+  ; Interactive upgrades already collected the finish options before copying.
   ${If} $PassiveMode = 1
+  ${OrIf} $IsUpgrade = 1
     SetAutoClose true
   ${EndIf}
 SectionEnd
 
-; Arguments passed with the `/ARGS` flag,
-; forwarded to the app when it is started by the installer
-Var LaunchArgs
-
 Function .onInstSuccess
-  ; Check for `/R` flag only in silent and passive installers because
-  ; GUI installer has a toggle for the user to (re)start the app
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
-    ${GetOptions} $CMDLINE "/R" $LaunchArgs
-    ${IfNot} ${Errors}
-      ${GetOptions} $CMDLINE "/ARGS" $LaunchArgs
-      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$LaunchArgs"
+    ${GetParameters} $0
+    ${GetOptions} $0 "/R" $1
+    ${If} ${Errors}
+      ; Older passive updaters may omit /R. Never auto-launch a plain /S.
+      ${If} $PassiveMode != 1
+      ${OrIf} $SavedUpdateMode != 1
+        Return
+      ${EndIf}
     ${EndIf}
+    ${GetOptions} $0 "/ARGS" $LaunchArgs
+    ${If} ${Errors}
+      StrCpy $LaunchArgs ""
+      ClearErrors
+    ${EndIf}
+    Call RunMainBinary
+  ${ElseIf} $LaunchAfterUpgrade = ${BST_CHECKED}
+    Call RunMainBinary
   ${EndIf}
 FunctionEnd
 

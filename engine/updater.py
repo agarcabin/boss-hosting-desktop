@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from collections import deque
+import math
 import hashlib
 import json
 import os
@@ -40,7 +42,7 @@ from zipfile import ZipFile
 
 import state_paths
 
-APP_VERSION = "1.6.116"
+APP_VERSION = "1.6.118"
 DEFAULT_RELEASE_CHANNEL = "stable"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
 INSTALLER_MIRRORS = ("gh-proxy.com", "gh-proxy.org", "ghproxy.net", "v4.gh-proxy.org")
@@ -1162,6 +1164,7 @@ class DesktopUpdater:
                 continue
             assets = rel.get("assets") if isinstance(rel.get("assets"), list) else []
             installer_digest = ""
+            installer_size = portable_size = 0
             installer_url = ""
             portable_url = ""
             installer_sha_url = ""
@@ -1176,11 +1179,13 @@ class DesktopUpdater:
                 low = aname.lower()
                 if low.endswith(".exe") and "setup" in low:
                     installer_url = aurl
+                    installer_size = asset.get("size")
                     installer_digest = _extract_sha256_from_text(str(asset.get("digest") or "").removeprefix("sha256:"))
                 elif low.endswith(".exe.sha256") and "setup" in low:
                     installer_sha_url = aurl
                 elif low.endswith("portable.zip"):
                     portable_url = aurl
+                    portable_size = asset.get("size")
                 elif low.endswith("portable.zip.sha256"):
                     portable_sha_url = aurl
                 elif low == "release-manifest.json" and aurl and not installer_digest and compare_versions(parsed.normalized, self.current_version) > 0:
@@ -1216,6 +1221,8 @@ class DesktopUpdater:
                     "latest_version": parsed.normalized,
                     "channel": rel_channel,
                     "download_url": installer_url,
+                    "installer_size": installer_size,
+                    "portable_size": portable_size,
                     "portable_url": portable_url,
                     "installer_sha256_url": installer_sha_url,
                     "portable_sha256_url": portable_sha_url,
@@ -1375,9 +1382,12 @@ class DesktopUpdater:
             msg = f"当前已是最新{ch_label} v{self.current_version}"
             status_str = "up_to_date"
 
+        use_zip = bool(portable_url and (layout["install_mode"] == "portable" or not download_url))
+        size = raw.get("portable_size" if use_zip else "installer_size")
         result: dict[str, Any] = {
             "ok": True,
             "checked": True,
+            "package_bytes": size if eligible and type(size) is int and size > 0 else 0,
             "current_version": self.current_version,
             "current_channel": self.current_channel,
             "requested_channel": requested_channel,
@@ -1679,6 +1689,10 @@ class DesktopUpdater:
 
         route = "platform"
         route_history = []
+        samples: deque[tuple[float, int]] = deque()
+        package_size = info.get("package_bytes")
+        if type(package_size) is not int or package_size < 0:
+            package_size = 0
         last_event = 0.
         started = time.monotonic()
         def _emit_prog(stage: str, downloaded: int, total: int) -> None:
@@ -1686,9 +1700,24 @@ class DesktopUpdater:
             now = time.monotonic()
             if stage == "downloading" and now - started > 1500:
                 raise UpdateError("更新下载超过 25 分钟，请检查网络后重试", code="download_timeout")
-            if stage == "downloading" and downloaded and downloaded != total and now - last_event < .25:
+            if stage == "downloading" and samples and downloaded < samples[-1][1]:
+                samples.clear()  # Reconnect returned HTTP 200 instead of resuming.
+            if stage == "downloading" and samples and downloaded and downloaded != total and now - last_event < .25:
                 return
             last_event = now
+            total = total or package_size
+            speed = 0
+            eta = None
+            if stage == "downloading" and route_history:
+                samples.append((now, downloaded))
+                # Smooth short bursts without including time spent probing other routes.
+                while len(samples) > 2 and now - samples[1][0] >= 2:
+                    samples.popleft()
+                elapsed = now - samples[0][0]
+                if elapsed >= .25:
+                    speed = max(0, round((downloaded - samples[0][1]) / elapsed))
+                    if total > downloaded and speed:
+                        eta = math.ceil((total - downloaded) / speed)
             pct = int(round((downloaded / total) * 100)) if total > 0 else 0
             prog = {
                 "stage": stage,
@@ -1699,6 +1728,9 @@ class DesktopUpdater:
                 "switch_count": max(0, len(route_history) - 1),
                 "selecting_route": not route_history,
                 "route": route,
+                "mirror_host": route_history[-1] if route == "mirror" and route_history else "",
+                "bytes_per_second": speed,
+                "eta_seconds": eta,
                 "total_bytes": total,
             }
             with self._lock:
@@ -1725,7 +1757,8 @@ class DesktopUpdater:
             if stage == "downloading" and not downloaded:
                 route = route_name(url)
                 host = urllib.parse.urlsplit(url).hostname
-                route_history.append(host if host in INSTALLER_MIRRORS else route)
+                route_history.append(host if route == "mirror" else route)
+                samples.clear()
             _emit_prog(stage, downloaded, total)
 
         urls = [artifact_url]
@@ -1825,6 +1858,8 @@ class DesktopUpdater:
         }
         _emit_prog("ready_to_restart", dest_file.stat().st_size, dest_file.stat().st_size)
         with self._lock:
+            prepared["progress"] = dict(self._download_progress)
+            prepared["package_bytes"] = dest_file.stat().st_size
             self._prepared_update = prepared
         return prepared
 

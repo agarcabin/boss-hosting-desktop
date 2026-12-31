@@ -10,14 +10,14 @@ import { ipc } from '../src/lib/ipc.ts';
 import type { BossJobMappingPanel } from '../src/components/BossJobMappingPanel.tsx';
 import type { HostingTab } from '../src/components/HostingTab.tsx';
 
-it('disables BOSS self-check and job fetching during hosting and re-enables both after pause', async () => {
+it('keeps job mapping locked through pause and stopping until the run ends', async () => {
   const vite = await createServer({
     server: { middlewareMode: true, ws: false, watch: null },
     optimizeDeps: { noDiscovery: true },
   });
   try {
     const { HostingTab: Tab } = await vite.ssrLoadModule('/src/components/HostingTab.tsx');
-    const render = (phase: 'running' | 'paused') => {
+    const render = (phase: 'running' | 'paused' | 'idle' | 'stopping') => {
       const props: ComponentProps<typeof HostingTab> = {
         recordsAccount: '',
         bossWindow: {
@@ -54,7 +54,13 @@ it('disables BOSS self-check and job fetching during hosting and re-enables both
     assert.match(running.match(fetchBtn)?.[1] ?? '', /\bdisabled=""/);
     assert.doesNotMatch(running.match(fetchBtn)?.[0] ?? '', /\bspin\b/);
     assert.ok(paused.match(fetchBtn), '刷新本地岗位');
-    assert.doesNotMatch(paused.match(fetchBtn)?.[1] ?? '', /\bdisabled=""/);
+    for (const html of [paused, render('stopping')]) {
+      assert.match(html.match(fetchBtn)?.[1] ?? '', /\bdisabled=""/);
+      assert.match(html, /终止托管后可修改/);
+    }
+    const idle = render('idle');
+    assert.ok(idle.match(fetchBtn));
+    assert.doesNotMatch(idle.match(fetchBtn)?.[1] ?? '', /\bdisabled=""/);
     assert.doesNotMatch(running, /正在读取 BOSS 岗位/);
   } finally {
     await vite.close();
@@ -198,10 +204,15 @@ describe('per-job daily greeting quota contracts', () => {
         { key: 'b', title: '测试岗位乙', title_aliases: ['旧测试岗位乙'], status: 'active', status_label: '开放中' },
       ];
       const rendered = render({ publishedJobs });
-      assert.match(rendered, />回复<\/span>.*>招呼<\/span>.*>目标次数<\/label>/s);
+      assert.match(rendered, />回复<\/span>.*>招呼<\/span>.*>招呼次数<\/label>/s);
       assert.match(rendered, /本轮剩余目标/);
       assert.doesNotMatch(rendered, /开始托管/); // Single shared button in HostingTab.
-      assert.doesNotMatch(rendered, /昨日业绩/);
+      assert.doesNotMatch(rendered, /昨日业绩|保存配置|目标次数/);
+      const locked = render({ publishedJobs, mappingLocked: true });
+      assert.match(locked, /终止托管后可修改/);
+      for (const input of locked.match(/<input\b[^>]*>/g) ?? []) {
+        assert.match(input, /\bdisabled=""/);
+      }
 
       const ambiguous = render({
         publishedJobs: [publishedJobs[0], { ...publishedJobs[0], key: 'other' }],

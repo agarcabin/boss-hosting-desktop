@@ -3475,6 +3475,18 @@ class PlatformClient:
 
     # ------------------------------------------------------------------ Telemetry, Candidates, Assets, Chats, Unanswered
 
+    def queue_verified_download(self, prepared: dict[str, Any]) -> None:
+        """Queue once per verified stable transfer. No file paths, URLs or device IDs."""
+        if (not prepared.get("ready_to_restart") or prepared.get("channel") != "stable"
+                or not self.is_authenticated or self.is_guest):
+            return
+        owner = self.candidate_name_scope()
+        if not owner:
+            return
+        payload = {"event_id": str(uuid.uuid4()), "version": prepared["version"],
+                   "sha256": prepared["sha256"]}
+        self._enqueue_retry("verified_download", payload, "", candidate_owner=owner)
+
     def start_telemetry_session(
         self,
         *,
@@ -5186,7 +5198,7 @@ class PlatformClient:
                     # Legacy records have no provable owner. Never upload them as a different user.
                     dropped += 1
                     continue
-                if task.kind in ("telemetry_events", "candidates_batch", "candidate_asset", "chat_ingest", "unanswered_question", "xiaoba", "semantic_receipt",
+                if task.kind in ("verified_download", "telemetry_events", "candidates_batch", "candidate_asset", "chat_ingest", "unanswered_question", "xiaoba", "semantic_receipt",
                                  "daily_mapping", "daily_mappings_batch"):
                     if not task.candidate_owner or task.candidate_owner != self.candidate_name_scope():
                         deferred_tasks.append(task)
@@ -5200,7 +5212,10 @@ class PlatformClient:
 
                 processed += 1
                 try:
-                    if task.kind == "telemetry_events":
+                    if task.kind == "verified_download":
+                        self._request_json("POST", "/desktop/updates/download-completed", body=task.payload,
+                                           auth_required=True, candidate_owner=task.candidate_owner, timeout_seconds=5)
+                    elif task.kind == "telemetry_events":
                         self._request_json("POST", "/telemetry/events/batch", body=task.payload, auth_required=True, candidate_owner=task.candidate_owner)
                     elif task.kind == "candidates_batch":
                         self.upload_candidates_batch(task.payload["records"], enqueue_on_failure=False,

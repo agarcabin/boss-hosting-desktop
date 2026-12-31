@@ -51,10 +51,9 @@ export interface BossJobMappingPanelProps {
   followupTriggers?: FollowupTriggerSettings;
   onFollowupTriggersChange?: (next: FollowupTriggerSettings) => void;
   publishedJobsLoading?: boolean;
-  publishedJobsDisabled?: boolean;
   cloudBlocked?: boolean;
   isHostingRunning?: boolean;
-  startingHosting?: boolean;
+  mappingLocked?: boolean;
   scheduleSaving?: boolean;
   open?: boolean;
   tourStep?: import('./HostingTour').TourStep | null;
@@ -66,7 +65,6 @@ export interface BossJobMappingPanelProps {
   onWakeBoss: () => Promise<void>;
   onRefreshCatalog: () => Promise<void>;
   onStartHosting: (configs: JobConfigItem[], accountLabel: string) => Promise<void | boolean>;
-  onSaveMappingConfigs?: (configs: JobConfigItem[], accountLabel: string) => Promise<void>;
   mappingRequest?: { title: string; serial: number };
   deletionLocked?: boolean;
   onDeleteCard?: (job: BossPublishedJob) => Promise<void>;
@@ -169,7 +167,6 @@ function findCompanyIdForJob(
 export function validateJobConfigsBeforeStart(
   configs: JobConfigItem[],
   ambiguousTitles: Set<string>,
-  saveOnly = false,
 ): { ok: true } | { ok: false; message: string; invalidKeys: string[] } {
   const invalidKeys: string[] = [];
   for (const cfg of configs) {
@@ -196,10 +193,10 @@ export function validateJobConfigsBeforeStart(
   const hasAutoGreet = configs.some(
     (cfg) => cfg.auto_greet && cfg.cloud_job_id != null && cfg.greet_target > 0,
   );
-  if (!saveOnly && !hasAutoReply && !hasAutoGreet) {
+  if (!hasAutoReply && !hasAutoGreet) {
     return {
       ok: false,
-      message: '请至少为一个已上架岗位勾选「自动回复」，或勾选「自动招呼」并设置大于 0 的招呼目标数量',
+      message: '请至少为一个已上架岗位勾选「自动回复」，或勾选「自动招呼」并设置大于 0 的招呼次数',
       invalidKeys: [],
     };
   }
@@ -301,10 +298,9 @@ function MappingEditor({
   publishedJobsMeta,
   jobConfigs = EMPTY_CONFIGS,
   publishedJobsLoading = false,
-  publishedJobsDisabled = false,
   cloudBlocked = false,
   isHostingRunning = false,
-  startingHosting = false,
+  mappingLocked = false,
   scheduleSaving = false,
   open,
   tourStep, scheduleSection,
@@ -315,7 +311,6 @@ function MappingEditor({
   onWakeBoss,
   onRefreshCatalog,
   onStartHosting,
-  onSaveMappingConfigs,
   mappingRequest,
   onSaveJobOrder,
   deletionLocked = false,
@@ -350,6 +345,7 @@ function MappingEditor({
   const [manualJobs, setManualJobs] = useState<BossPublishedJob[]>(initial.manualJobs);
   const [titleOverrides, setTitleOverrides] = useState<Record<string, string>>(initial.titles);
   const [editingTitleKey, setEditingTitleKey] = useState<string | null>(null);
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [editingTitleValue, setEditingTitleValue] = useState('');
   const [localOrderKeys, setLocalOrderKeys] = useState<string[]>([]);
 
@@ -762,14 +758,19 @@ function MappingEditor({
     }
   };
 
-  const [savingMapping, setSavingMapping] = useState(false);
-  const locked = cloudBlocked || isHostingRunning || startingHosting || savingMapping;
+  const locked = cloudBlocked || isHostingRunning || mappingLocked;
+  useEffect(() => {
+    if (!locked) return;
+    setPicker(null);
+    setEditingTitleKey(null);
+    setConfirmKey(null);
+  }, [locked]);
   const handledRequest = React.useRef<number | null>(null);
   useEffect(() => {
     if (!mappingRequest || mappingRequest.serial === handledRequest.current || publishedJobsLoading) return;
     handledRequest.current = mappingRequest.serial;
     if (locked) {
-      onNotify('请先停止托管或等待当前操作完成，再配置岗位。', 'warn');
+      onNotify('请先终止托管或等待当前操作完成，再配置岗位。', 'warn');
       return;
     }
     revealMapping();
@@ -795,7 +796,7 @@ function MappingEditor({
     !mappingOpen || picker !== null || openJobs.length < 2 || open === false || !isPlatformOnline;
   const sort = useJobCardSort(JSON.stringify([split, ...displayJobs.map(job => job.key)]), sortDisabled, commitJobReorder);
 
-  const handleStartClick = async (saveOnly = false) => {
+  const handleStartClick = async () => {
     if (locked || scheduleSaving || publishedJobsLoading) return;
     if (!openJobs.length) {
       revealMapping();
@@ -814,7 +815,7 @@ function MappingEditor({
       return;
     }
     const payload = buildPayloadItems();
-    const validation = validateJobConfigsBeforeStart(payload, ambiguousTitles, saveOnly);
+    const validation = validateJobConfigsBeforeStart(payload, ambiguousTitles);
     if (!validation.ok) {
       revealMapping();
       if (validation.invalidKeys.length > 0) {
@@ -833,18 +834,7 @@ function MappingEditor({
       return;
     }
     const accLabel = publishedJobsMeta?.account_label || '当前BOSS账号';
-    if (saveOnly) {
-      if (!onSaveMappingConfigs || deletionLocked) return;
-      setSavingMapping(true);
-      try {
-        await onSaveMappingConfigs(payload, accLabel);
-      } catch (err) {
-        onNotify(err instanceof Error ? err.message : '岗位配置保存失败', 'error');
-        return;
-      } finally {
-        setSavingMapping(false);
-      }
-    } else if (await onStartHosting(payload, accLabel) === false) return;
+    if (await onStartHosting(payload, accLabel) === false) return;
     setDrafts((prev) => {
       const next: Record<string, RowConfigDraft> = {};
       for (const [k, v] of Object.entries(prev)) {
@@ -889,7 +879,6 @@ function MappingEditor({
   };
 
   const [deleting, setDeleting] = useState(false);
-  const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const deleteCard = async (job: BossPublishedJob) => {
     if (locked || deletionLocked || deleting || !onDeleteCard) return;
     setDeleting(true);
@@ -930,7 +919,7 @@ function MappingEditor({
           if (e.key === 'Escape') setEditingTitleKey(null);
         }} />
       <button type="button" className="boss-map-row__edit-title" aria-label="保存名称"
-        disabled={isHostingRunning || startingHosting} onClick={() => saveTitleOverride(job)}><Check size={14} /></button>
+        disabled={locked} onClick={() => saveTitleOverride(job)}><Check size={14} /></button>
       <button type="button" className="btn btn-xs btn-secondary" onClick={() => setEditingTitleKey(null)}>取消</button>
       {job && onDeleteCard && <button type="button" className="btn btn-xs delete-local-card"
         title={deletionLocked ? '请先结束托管，再删除卡片' : '删除本地岗位卡片'}
@@ -1001,7 +990,7 @@ function MappingEditor({
             <button
               type="button"
               className="btn btn-secondary btn-xs"
-              disabled={publishedJobsDisabled || busyTop !== null || publishedJobsLoading}
+              disabled={locked || busyTop !== null || publishedJobsLoading}
               onClick={() => void handleFetchClick()}
               title="从当前已登录的 BOSS 账号重新拉取在招岗位"
             >
@@ -1012,7 +1001,7 @@ function MappingEditor({
               type="button"
               className="btn btn-secondary btn-xs btn-catalog"
               aria-label="刷新云端岗位"
-              disabled={busyTop !== null}
+              disabled={locked || busyTop !== null}
               onClick={() => void handleCatalogClick()}
               title="刷新云端企业与统一岗位目录"
             >
@@ -1022,7 +1011,7 @@ function MappingEditor({
             <button
               type="button"
               className="btn btn-secondary btn-xs"
-              disabled={startingHosting || isHostingRunning}
+              disabled={locked}
               onClick={handleAddManualJob}
               title="抓取失败时手动添加一个岗位映射"
             >
@@ -1036,20 +1025,11 @@ function MappingEditor({
           <small>尚未识别 BOSS 账号，手动修改仅在当前页面有效。</small>}
         <div className="boss-mapping-sub">
           <span>
-            {isHostingRunning
-              ? '托管运行中，暂停后可调整顺序、映射和剩余目标。'
-              : pending.length ? '待映射岗位优先显示，配置后可开启回复和招呼。' : '拖动右侧手柄排序，点击「已映射」修改配置。'}
+            {locked
+              ? '岗位配置已锁定，终止托管后可修改。'
+              : pending.length ? '待映射岗位优先显示，配置后可开启回复和招呼。' : '开始托管时自动保存岗位配置。'}
           </span>
         </div>
-
-        {onSaveMappingConfigs && openJobs.length > 0 && (
-          <button type="button" className="btn btn-secondary btn-xs"
-            disabled={locked || deletionLocked || scheduleSaving || publishedJobsLoading || busyTop !== null}
-            title="仅保存岗位映射、开关和目标次数，不启动托管"
-            onClick={() => void handleStartClick(true)}>
-            <Check size={13} />{savingMapping ? '保存中…' : '保存配置'}
-          </button>
-        )}
         <WordbookVersionNotice
           platformBaseUrl={platformStatus.base_url}
           activeWordbook={platformStatus.active_wordbook}
@@ -1076,7 +1056,7 @@ function MappingEditor({
                 <button
                   type="button"
                   className="btn btn-secondary btn-xs"
-                  disabled={busyTop !== null}
+                  disabled={locked || busyTop !== null}
                   onClick={() => void handleWakeClick()}
                 >
                   <ExternalLink size={11} />
@@ -1086,7 +1066,7 @@ function MappingEditor({
               <button
                 type="button"
                 className="btn btn-primary btn-xs"
-                disabled={publishedJobsDisabled || busyTop !== null || publishedJobsLoading}
+                disabled={locked || busyTop !== null || publishedJobsLoading}
                 onClick={() => void handleFetchClick()}
               >
                 <RefreshCw size={11} className={publishedJobsLoading ? 'spin' : ''} />
@@ -1143,7 +1123,7 @@ function MappingEditor({
                           <span className="boss-map-row__title" title={rowTitle}>{rowTitle}</span>
                           <button type="button" className="boss-map-row__edit-title"
                             aria-label={'编辑 ' + rowTitle + ' 名称'} title="只修改显示名称，保留 BOSS 原名、岗位映射和开关"
-                            disabled={isHostingRunning || startingHosting}
+                            disabled={locked}
                             onClick={() => { setConfirmKey(null); setPicker(null); setEditingTitleKey(bJob.key); setEditingTitleValue(rowTitle); }}>
                             <Edit3 size={12} />
                           </button>
@@ -1166,7 +1146,7 @@ function MappingEditor({
                       <button type="button" className="boss-map-drag-handle"
                         data-testid={`job-drag-handle-${idx}`}
                         aria-label={`拖拽调整 ${rowTitle} 打招呼顺序`}
-                        title={locked ? '请先暂停托管后再拖拽调整顺序' : '按住上下拖动调整打招呼顺序，也可按上下方向键'}
+                        title={locked ? '请先终止托管再调整顺序' : '按住上下拖动调整打招呼顺序，也可按上下方向键'}
                         disabled={sortDisabled || (idx < split ? split : displayJobs.length - split) < 2}
                         onPointerDown={ev => sort.start(ev, idx)}
                         onPointerMove={sort.move} onPointerUp={sort.drop}
@@ -1305,7 +1285,7 @@ function MappingEditor({
 
                           <div className={`greet-target-control ${!hasBook || !draft.autoGreet ? 'is-disabled' : ''}`}>
                             <label className="greet-target-control__label" htmlFor={targetInputId} title="本轮剩余目标，每成功招呼一人减一">
-                              目标次数
+                              招呼次数
                             </label>
                             <div className="greet-stepper">
                               <FocusSafeInput
@@ -1316,7 +1296,7 @@ function MappingEditor({
                                 max={500}
                                 step={1}
                                 className="greet-stepper__input"
-                                aria-label={`${bJob.title} 招呼目标数量`}
+                                aria-label={`${bJob.title} 招呼次数`}
                                 disabled={controlsDisabled || !hasBook || !draft.autoGreet}
                                 value={String(hasBook ? draft.greetTarget : 0)}
                                 onChange={(e) => handleGreetTargetInput(bJob, e.target.value)}
@@ -1325,7 +1305,7 @@ function MappingEditor({
                                 <button
                                   type="button"
                                   className="greet-stepper__btn"
-                                  aria-label={`增加 ${bJob.title} 招呼目标数量`}
+                                  aria-label={`增加 ${bJob.title} 招呼次数`}
                                   title="增加 1"
                                   disabled={controlsDisabled || !hasBook || !draft.autoGreet || draft.greetTarget >= 500}
                                   onClick={() => handleGreetTargetStep(bJob, 1)}
@@ -1335,7 +1315,7 @@ function MappingEditor({
                                 <button
                                   type="button"
                                   className="greet-stepper__btn"
-                                  aria-label={`减少 ${bJob.title} 招呼目标数量`}
+                                  aria-label={`减少 ${bJob.title} 招呼次数`}
                                   title="减少 1"
                                   disabled={controlsDisabled || !hasBook || !draft.autoGreet || draft.greetTarget <= 0}
                                   onClick={() => handleGreetTargetStep(bJob, -1)}

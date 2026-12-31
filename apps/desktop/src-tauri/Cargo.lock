@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "boss-hosting-desktop"
-version = "1.6.116"
+version = "1.6.118"
 dependencies = [
  "ed25519-dalek",
  "hex",

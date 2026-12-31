@@ -1,6 +1,10 @@
 ; The product is current-user x64. Double click is always interactive.
 ; /P /UPDATE /R remains available to the in-app updater.
 Var IsUpgrade
+Var LaunchCheckbox
+Var LaunchAfterUpgrade
+Var ShortcutCheckbox
+Var ShortcutAfterUpgrade
 Var SavedUpdateMode
 Var Stage
 Var PauseButton
@@ -55,9 +59,22 @@ Function ConfirmUpgrade
   Pop $0
   ${NSD_CreateLabel} 4u 48u 290u 38u "$INSTDIR"
   Pop $0
-  ${NSD_CreateLabel} 4u 96u 290u 36u "保留本机配置和记录。请先退出托管平台。解包时可以暂停或取消，最后替换文件时请勿关闭安装程序。"
+  ${NSD_CreateLabel} 4u 84u 290u 32u "保留本机配置和记录。请先退出托管平台。解包时可以暂停或取消，最后替换文件时请勿关闭安装程序。"
   Pop $0
+  ${NSD_CreateCheckbox} 4u 120u 156u 14u "完成后立即启动${PRODUCTNAME}"
+  Pop $LaunchCheckbox
+  ${NSD_Check} $LaunchCheckbox
+  ${NSD_CreateCheckbox} 164u 120u 130u 14u "创建桌面快捷方式"
+  Pop $ShortcutCheckbox
+  ${If} $NoShortcutMode != 1
+    ${NSD_Check} $ShortcutCheckbox
+  ${EndIf}
   nsDialogs::Show
+FunctionEnd
+
+Function ConfirmUpgradeLeave
+  ${NSD_GetState} $LaunchCheckbox $LaunchAfterUpgrade
+  ${NSD_GetState} $ShortcutCheckbox $ShortcutAfterUpgrade
 FunctionEnd
 
 Function CheckDestination

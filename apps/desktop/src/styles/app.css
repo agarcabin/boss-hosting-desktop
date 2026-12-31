@@ -7237,7 +7237,7 @@ body.is-hud-window #root {
 
 .update-notice {
   height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr) auto auto;
-  gap: 16px; padding: 22px 24px; background: var(--bg-surface); font-size: 14px;
+  gap: 13px; padding: 18px 22px; background: var(--bg-surface); font-size: 14px;
 }
 .update-notice header, .update-notice footer { display: flex; align-items: center; gap: 12px; }
 .update-notice header { color: var(--brand); }
@@ -7247,7 +7247,27 @@ body.is-hud-window #root {
   background: var(--bg-canvas); padding: 14px 16px; line-height: 1.7; white-space: pre-wrap;
   border-radius: var(--radius-md); overflow: auto; overflow-wrap: anywhere; user-select: text;
 }
-.update-notice progress { display: block; width: 100%; height: 8px; accent-color: var(--brand); }
+.update-transfer-area { display: grid; gap: 5px; }
+.update-package { display:inline-flex; align-items:center; gap:6px; color:var(--text-secondary); font-size:13px; }
+.update-transfer {
+  container-type:inline-size; width:100%; min-width:0; font-size:13px; line-height:1.45;
+  color:var(--text-primary); font-variant-numeric:tabular-nums;
+}
+.update-transfer__title { display:flex; align-items:baseline; justify-content:space-between; gap:3px 8px; flex-wrap:wrap; }
+.update-transfer__title span { color:var(--text-secondary); }
+.update-transfer__title b { color:var(--brand); margin-left:5px; }
+.update-transfer .update-progress-track { margin:7px 0 10px; }
+.update-transfer dl { display:grid; grid-template-columns:1fr 1fr 1.2fr; gap:8px; margin:0; }
+.update-transfer dt { display:flex; align-items:center; gap:4px; color:var(--text-secondary); font-size:12px; }
+.update-transfer dt svg { color:var(--brand); }
+.update-transfer dd { font-size:13px; margin:3px 0 0; font-weight:650; overflow-wrap:anywhere; }
+@container (max-width: 315px) {
+  .update-transfer dl { grid-template-columns: 1fr 1fr; gap:6px 12px; }
+  .update-transfer dl > div:last-child { grid-column:1 / -1; display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; }
+  .update-transfer dl > div:last-child dd { margin:0; }
+  .update-transfer__title { font-size:12px; }
+}
+@media (prefers-reduced-motion: reduce) { .update-progress-fill { transition:none; } }
 .update-notice .update-error { color: var(--err); overflow-wrap: anywhere; }
 .update-download-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .update-download-actions > .btn { flex: 1 0 auto; }

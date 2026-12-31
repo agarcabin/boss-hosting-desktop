@@ -547,12 +547,9 @@ export function App(): React.JSX.Element {
             setUpdateState(prev => {
               if (!prev || prev.latest_version !== progress.version || prev.ready_to_restart) return prev;
               if (progress.stage === 'error') return { ...prev, status: 'update_available', progress: undefined,
-                message: '下载或校验失败，请重试或切换下载线路。' };
+                message: '下载或校验失败，请重试。' };
               if (!['downloading', 'verifying'].includes(progress.stage)) return prev;
-              const amount = progress.total_bytes ? progress.percent + '%' : (progress.downloaded_bytes / 1048576).toFixed(1) + ' MB';
-              return { ...prev, status: progress.stage, progress, message: progress.stage === 'verifying'
-                ? '正在校验安装包' : progress.selecting_route ? '正在选择最快线路…'
-                : (progress.switch_count ? '已换线 · ' : '') + (progress.use_alternate ? '镜像下载 ' : progress.route === 'github' ? 'GitHub 下载 ' : '平台直连下载 ') + amount };
+              return { ...prev, status: progress.stage, progress };
             });
           }
           const version = upd.latest_version || upd.version;
@@ -1050,7 +1047,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '1.6.116';
+  const appVersion = hostInfo?.app_version ?? '1.6.118';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1313,6 +1310,7 @@ export function App(): React.JSX.Element {
         {/* Keep the self-check result and subscription alive while viewing other tabs. */}
         <div style={{ display: activeTab === 'hosting' ? 'contents' : 'none' }}>
           <HostingTab
+            updateProgress={updateState?.progress}
             startupSelfCheckStarted={startupSelfCheckStarted}
             startupSession={startupSession}
             onStartupData={applyStartupData}

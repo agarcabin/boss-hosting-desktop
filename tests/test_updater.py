@@ -283,6 +283,62 @@ class TestUpdaterLogic(unittest.TestCase):
                 with patch.object(updater.urllib.request, "urlopen", return_value=resp):
                     self.assertIsNone(updater._InstallerRace([req.full_url], None, 1).take())
 
+    def test_transfer_rate_eta_uses_recent_bytes_and_resets_on_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upd, info, body = self._race_fixture(tmp)
+            info["package_bytes"] = len(body)
+            events = []
+            def transfer(urls, dest, expected, record):
+                record(urls[0], "downloading", 0, 0)
+                record(urls[0], "downloading", 1024, 0)
+                record(urls[1], "downloading", 0, len(body))
+                record(urls[1], "downloading", 512, len(body))
+                dest.write_bytes(body)
+                record(urls[1], "verifying", len(body), len(body))
+                return updater.verify_file_sha256(dest, expected)
+            with patch.object(upd, "_download_installer", side_effect=transfer), \
+                    patch.object(updater.time, "monotonic", side_effect=iter(range(1, 100))):
+                result = upd.download_and_prepare_update(info, on_progress=events.append)
+            self.assertTrue(events[0]["selecting_route"])
+            self.assertEqual(events[0]["total_bytes"], len(body))
+            self.assertEqual(events[2]["bytes_per_second"], 1024)
+            self.assertEqual(events[2]["eta_seconds"], (len(body) - 1) // 1024)
+            self.assertEqual(events[3]["switch_count"], 1)
+            self.assertEqual(events[3]["bytes_per_second"], 0)
+            self.assertIsNone(events[3]["eta_seconds"])
+            self.assertEqual(events[4]["bytes_per_second"], 512)
+            self.assertEqual(events[4]["mirror_host"], updater.INSTALLER_MIRRORS[1])
+            self.assertEqual(result["progress"]["stage"], "ready_to_restart")
+            self.assertIsNone(result["progress"]["eta_seconds"])
+
+    def test_verified_receipt_retry_is_account_bound_and_keeps_its_id(self):
+        c = platform_client.PlatformClient(in_memory=True)
+        data = dict(version="1.6.202", channel="stable", ready_to_restart=True, sha256="a"*64,
+                    artifact_path="do-not-send", route_history=["platform"])
+        c.queue_verified_download(data)
+        self.assertEqual(c.pending_queue_size, 0)
+        c._access_token = "synthetic"
+        c._user = dict(id=123, role="recruiter")
+        c._offline_mode = False
+        c.queue_verified_download(dict(data, ready_to_restart=False))
+        c.queue_verified_download(dict(data, channel="beta"))
+        c.queue_verified_download(data)
+        self.assertEqual(c.pending_queue_size, 1)
+        with patch.object(c, "_request_json") as post:
+            c._user["id"] = 321
+            c.flush_retry_queue()
+            post.assert_not_called()
+            c._user["id"] = 123
+            post.side_effect = platform_client.PlatformClientError("retry", retryable=True)
+            c.flush_retry_queue()
+            body = post.call_args.kwargs["body"]
+            self.assertEqual(set(body), {"event_id", "version", "sha256"})
+            post.side_effect = None
+            c.flush_retry_queue(ignore_backoff=True)
+            self.assertEqual(post.call_args.args, ("POST", "/desktop/updates/download-completed"))
+            self.assertEqual(post.call_args.kwargs["body"], body)
+            self.assertEqual(c.pending_queue_size, 0)
+
     def test_race_slow_replacement_restarts_cleanly_and_respects_remaining_time(self):
         self.assertFalse(updater._worth_switching(100, 120, 0, 10000))
         self.assertFalse(updater._worth_switching(100, 500, 9800, 10000))

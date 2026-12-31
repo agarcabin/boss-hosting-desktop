@@ -1,7 +1,7 @@
 {
   "name": "boss-hosting-desktop",
   "private": true,
-  "version": "1.6.116",
+  "version": "1.6.118",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -48,6 +48,8 @@ SectionEnd
   nsDialogs::CreateTimer $8 150
   nsDialogs::Show''')
     (root / 'hooks.nsh').write_text(hooks,encoding='utf-8-sig')
+    template = (Path(__file__).resolve().parents[1] / "apps/desktop/src-tauri/installer.nsi").read_text(encoding="utf8")
+    success = template[template.index("Function .onInstSuccess"):template.index("Function un.onInit")]
     compile_nsi("test", r'''Unicode true
 RequestExecutionLevel user
 OutFile test.exe
@@ -58,19 +60,30 @@ OutFile test.exe
 !define MAINBINARYNAME "testhost"
 !define UNINSTKEY "Software\HostingTestDummy"
 Var PassiveMode
+Var NoShortcutMode
 Var ExistingVersion
 Var PreviousInstallDir
 Var TestCase
+Var LaunchArgs
 !include "hooks.nsh"
 !define MUI_CUSTOMFUNCTION_GUIINIT MoveTest
-Page custom ConfirmUpgrade
+Page custom ConfirmUpgrade ConfirmUpgradeLeave
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 Function SkipIfPassive
 FunctionEnd
+Function RunMainBinary
+ FileOpen $1 "$EXEDIR\launch" a
+ FileSeek $1 0 END
+ FileWrite $1 "run($LaunchArgs)"
+ FileClose $1
+FunctionEnd
 Function VerifyPage
  GetFunctionAddress $8 VerifyPage
  nsDialogs::KillTimer $8
+ ${If} $TestCase == "optout"
+   SendMessage $LaunchCheckbox 0xF5 0 0
+ ${EndIf}
  GetDlgItem $1 $HWNDPARENT 1
  System::Call 'user32::GetWindowTextW(p r1,w .r0,i 128)'
  FileOpen $1 "$EXEDIR\upgrade-label" w
@@ -81,8 +94,17 @@ FunctionEnd
 Function .onInit
   ${GetParameters} $TestCase
   ${If} $TestCase == "upgrade"
+  ${OrIf} $TestCase == "optout"
     StrCpy $ExistingVersion "1.6.16"
     StrCpy $IsUpgrade 1
+  ${EndIf}
+  ${GetOptions} $TestCase "/P" $0
+  ${IfNot} ${Errors}
+    StrCpy $PassiveMode 1
+  ${EndIf}
+  ${GetOptions} $TestCase "/UPDATE" $0
+  ${IfNot} ${Errors}
+    StrCpy $SavedUpdateMode 1
   ${EndIf}
   StrCpy $INSTDIR "$EXEDIR\$TestCase"
 FunctionEnd
@@ -90,6 +112,9 @@ Function MoveTest
  System::Call 'user32::SetWindowPos(p $HWNDPARENT,p 0,i -20000,i -20000,i 0,i 0,i 0x15)'
 FunctionEnd
 Section
+  ${If} ${Silent}
+    Return
+  ${EndIf}
   SetOutPath "$INSTDIR"
   ShowWindow $HWNDPARENT 0
   Call BeginStaging
@@ -124,13 +149,24 @@ Section
   ${EndIf}
   Call CommitStaging
   SetErrorLevel 0
-  Quit
+  SetAutoClose true
 SectionEnd
-''')
+''' + success)
+
+    marker = root / "launch"
+    for flags, expected in [
+        ("/S", ""), ("/S /UPDATE", ""), ("/S /P", ""),
+        ("/S /UPDATE /P", "run()"), ("/S /UPDATE /P /R", "run()"),
+        ("/S /R /ARGS demo", "run(demo)"),
+    ]:
+        subprocess.run([str(root / "test.exe"), *flags.split()], timeout=15, check=True)
+        assert (marker.read_text() if marker.exists() else "") == expected, flags
+        marker.unlink(missing_ok=True)
+        print(flags, "OK")
 
     previous = ["testhost.exe", "uninstall.exe", "engine/old", "runtime/python/old", "runtime/vdd/old"]
     installed = ["testhost.exe", "uninstall.exe", "engine/new", "runtime/python/new", "runtime/vdd/parsec-vdd-0.41.0.0.exe"]
-    for mode in ("cancel", "install", "upgrade", "lock", "pause"):
+    for mode in ("cancel", "install", "upgrade", "optout", "lock", "pause"):
         destination = root / mode
         destination.mkdir()
         if mode != "install":
@@ -142,6 +178,8 @@ SectionEnd
                 path.write_text("prior")
         result = subprocess.run([str(root / "test.exe"), mode], timeout=15)
         assert result.returncode == {"cancel": 1, "lock": 42}.get(mode, 0), (mode, result.returncode)
+        assert (marker.read_text() if marker.exists() else "") == ("run()" if mode == "upgrade" else ""), mode
+        marker.unlink(missing_ok=True)
         if mode == "cancel":
             pause, cancel, *styles = (root / "buttons").read_text().split("-")
             assert pause == cancel == "1"
