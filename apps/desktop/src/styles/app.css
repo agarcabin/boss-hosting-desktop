@@ -1733,6 +1733,23 @@ button.stat-tile:hover .stat-val { color: var(--brand-hover); }
   line-height: 1.4;
 }
 
+.boss-download-dialog {
+  width: min(320px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  margin: auto;
+  padding: 18px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 12px 32px rgb(15 23 42 / 16%);
+}
+.boss-download-dialog::backdrop { background: rgb(15 23 42 / 38%); }
+.boss-download-dialog h2 { font-size: 16px; line-height: 1.5; margin: 0; }
+.boss-download-dialog p { margin: 8px 0 16px; font-size: 13px; line-height: 1.6; color: var(--text-secondary); }
+.boss-download-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.boss-download-actions .btn { flex: 1 1 auto; margin: 0; }
+
 .platform-gate__error {
   display: flex;
   align-items: flex-start;
@@ -7202,6 +7219,8 @@ body.is-hud-window #root {
 }
 .hosting-time strong { margin-left: 3px; color:var(--text-primary); font-weight:650; }
 .hosting-time span:last-child strong { color:var(--brand); }
+.hosting-job-summary span { white-space: nowrap; }
+.hosting-job-summary span strong { margin-left: 0; font-size: 13px; color: var(--text-primary); }
 .hosting-actions .control-grid { grid-template-columns: 1.5fr 1fr; }
 .hosting-actions .control-grid .btn { height: 36px; }
 .hosting-actions .hosting-tools { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; }

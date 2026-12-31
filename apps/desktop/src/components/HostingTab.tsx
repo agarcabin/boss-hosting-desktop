@@ -1,5 +1,5 @@
 import { BossRestartWait } from './BossRestartWait';
-import { waitForBossWindow } from './waitForBossWindow';
+import { BOSS_DESKTOP_DOWNLOAD_URL, waitForBossWindow } from './waitForBossWindow';
 import { useElapsedLabel } from './useElapsedLabel';
 import { GreetingProgress } from './GreetingProgress';
 import { greetingEstimate } from '../lib/greetingEstimate';
@@ -91,7 +91,7 @@ import {
 } from '../lib/selfCheckQueue';
 import { describeActiveWordbookSource, resolveWordbookVersionText } from '../lib/wordbookNotice';
 import { DashboardDetails, METRICS, type MetricKey } from './DashboardDetails';
-import { BossJobMappingPanel } from './BossJobMappingPanel';
+import { BossJobMappingPanel, JobMappingSummary, type MappingTotals } from './BossJobMappingPanel';
 import { CollapsibleCard } from './CollapsibleCard';
 import { FocusSafeInput } from './FocusSafeField';
 import { GreetingQuotaField } from './GreetingQuotaField';
@@ -365,6 +365,9 @@ export function HostingTab({
   const [tourStep, setTourStep] = useState<TourStep | null>(null);
   const [step2Open, setStep2Open] = useState<boolean>(!isActiveRun && initialAllGreen);
   const [dashboardOpen, setDashboardOpen] = useState<boolean>(isActiveRun);
+  const [mappingTotals, setMappingTotals] = useState<MappingTotals>({
+    autoGreetCount: 0, totalGreetTarget: 0, autoReplyCount: 0,
+  });
   const startMapping = useRef<() => Promise<void>>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -1128,7 +1131,7 @@ export function HostingTab({
             '未检测到 BOSS 客户端。是否打开官方桌面客户端下载页面？',
           )
         ) {
-          await ipc.openExternalUrl('https://www.zhipin.com/desktop/');
+          await ipc.openExternalUrl(BOSS_DESKTOP_DOWNLOAD_URL);
         }
       } else if (!bossClientMissing) {
         bossDownloadPromptedRef.current = false;
@@ -2598,6 +2601,7 @@ export function HostingTab({
       {/* Keep configuration editors mounted when individual sections collapse. */}
       {isPlatformOnline && !isGuestOnline && (
         <BossJobMappingPanel
+          onTotalsChange={setMappingTotals}
           mappingRequest={mappingFocus}
           platformStatus={platformStatus}
           catalog={selectorCatalog}
@@ -3044,10 +3048,14 @@ export function HostingTab({
               {interruptionAt && <time dateTime={interruption.at} title={interruptionAt}>{interruptionAt.slice(-8)}</time>}
             </div>
           )}
-          {isSelfCheckRunning ? (
+          {!mappingLocked && isSelfCheckRunning ? (
             <CheckActivity checkId={selfCheckProgress?.check_id}
               stage={currentCheck?.status === 'running' ? currentCheck.title : '核对自检结果'}
               passed={selfCheckPassedCount} total={selfCheckTotalCount} />
+          ) : !mappingLocked && isPlatformOnline && !isGuestOnline && !cloudBlocked ? (
+            <div className="hosting-time hosting-job-summary" role="status" aria-atomic="true">
+              <JobMappingSummary {...mappingTotals} />
+            </div>
           ) : <div className="hosting-time">
             <span>剩余招呼 <strong>{estimate ? estimate.left + ' 人'
               : isActiveRun && runStatus.hosting_mode === 'reply_only' ? '0 人' : '—'}</strong></span>

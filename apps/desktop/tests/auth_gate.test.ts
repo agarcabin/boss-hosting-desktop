@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { waitForBossWindow } from '../src/components/waitForBossWindow.ts';
+import { BossClientMissingError, waitForBossWindow } from '../src/components/waitForBossWindow.ts';
 import type { BossWindowEvent } from '../src/types/ipc.ts';
 import {
   buildPlatformRegisterUrl,
@@ -154,6 +154,39 @@ describe('minimal standalone login gate and external register URL', () => {
       assert.equal(result, dock);
       assert.equal(calls, expected);
     }
+  });
+
+  it('offers the desktop download only for confirmed missing installs on either login path', async () => {
+    const absent = { boss_running: false, boss_visible: false } as BossWindowEvent;
+    for (const mode of [false, 'startup'] as const) {
+      let wakes = 0;
+      const host = {
+        getDockStatus: async () => absent,
+        wakeBossClient: async () => { wakes++; throw new Error('launch failed'); },
+        findBoss: async () => ({ found: false }),
+      };
+      await assert.rejects(waitForBossWindow(host, mode), BossClientMissingError);
+      assert.equal(wakes, mode ? 1 : 0);
+      for (const findBoss of [async () => ({ found: true }), async () => { throw new Error('unavailable'); }]) {
+        await assert.rejects(waitForBossWindow({ ...host, findBoss }, mode, 30, 1),
+          mode ? /无法自动打开/ : /等待 BOSS 窗口超时/);
+      }
+    }
+  });
+
+  it('does not suggest installation if BOSS is hidden or opens during detection', async () => {
+    const visible = { boss_running: true, boss_visible: true } as BossWindowEvent;
+    let checks = 0;
+    const host = {
+      getDockStatus: async () => ({ boss_running: true, boss_visible: false } as BossWindowEvent),
+      wakeBossClient: async () => { throw new Error('launch failed'); },
+      findBoss: async () => { checks++; return { found: false }; },
+    };
+    await assert.rejects(waitForBossWindow(host, 'startup'), /无法自动打开/);
+    assert.equal(checks, 0);
+    const statuses = [{ boss_running: false, boss_visible: false } as BossWindowEvent, visible];
+    assert.equal(await waitForBossWindow({ ...host, getDockStatus: async () => statuses.shift()! }, false), visible);
+    assert.equal(checks, 1);
   });
 
   it('times out with guidance and honors the option to open BOSS manually', async () => {

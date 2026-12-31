@@ -25,6 +25,7 @@ import {
   buildPlatformRegisterUrl,
   STANDALONE_LOGIN_WINDOW_TITLE,
 } from '../lib/authLinks';
+import { BOSS_DESKTOP_DOWNLOAD_URL, BossClientMissingError } from './waitForBossWindow';
 import { BrandCloudIcon } from './BrandCloudIcon';
 import { FocusSafeInput } from './FocusSafeField';
 
@@ -61,7 +62,7 @@ export function PlatformAuthGate({
   status,
   standalone = false,
   connectionPending = false,
-  appVersion = '1.6.118',
+  appVersion = '1.6.120',
   releaseChannel = appVersion.includes('-beta') ? 'beta' : 'stable',
   onAuthenticated,
   onEnterOffline,
@@ -289,6 +290,32 @@ export function PlatformAuthGate({
     }
   };
 
+  const bossDownloadDialog = useRef<HTMLDialogElement>(null);
+  const handleLoginError = (err: unknown) => {
+    setErrorMsg(err instanceof Error ? err.message : String(err));
+    if (err instanceof BossClientMissingError) bossDownloadDialog.current?.showModal();
+  };
+  const downloadPrompt = (
+    <dialog ref={bossDownloadDialog} className="boss-download-dialog"
+      aria-labelledby="boss-download-title" aria-describedby="boss-download-description">
+      <h2 id="boss-download-title">未检测到 BOSS 直聘桌面版</h2>
+      <p id="boss-download-description">托管需要使用 BOSS 直聘桌面版。是否打开官方下载页？</p>
+      <div className="boss-download-actions">
+        <button type="button" className="btn btn-secondary" onClick={() => bossDownloadDialog.current?.close()}>
+          暂不下载
+        </button>
+        <button type="button" className="btn btn-primary" onClick={() => {
+          bossDownloadDialog.current?.close();
+          void ipc.openExternalUrl(BOSS_DESKTOP_DOWNLOAD_URL).catch(() => {
+            setErrorMsg('无法打开浏览器，请手动访问 ' + BOSS_DESKTOP_DOWNLOAD_URL);
+          });
+        }}>
+          <ExternalLink size={14} aria-hidden="true" />打开下载页
+        </button>
+      </div>
+    </dialog>
+  );
+
   const handleRefreshGuestRole = async () => {
     setBusy(true);
     setErrorMsg(null);
@@ -309,8 +336,7 @@ export function PlatformAuthGate({
         );
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setErrorMsg(msg);
+      handleLoginError(err);
     } finally {
       setBusy(false);
     }
@@ -362,8 +388,7 @@ export function PlatformAuthGate({
       await onAuthenticated(next, { autoLaunchBoss, login: { submitted, rpcStarted } });
       setPassword('');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setErrorMsg(msg);
+      handleLoginError(err);
     } finally {
       setBusy(false);
     }
@@ -435,6 +460,7 @@ export function PlatformAuthGate({
     return (
       <div ref={windowRef} className={standalone ? 'auth-window' : 'auth-embedded'}>
         {renderTitlebar()}
+        {downloadPrompt}
         <section
           ref={gateRef}
           className={`platform-gate guest-gate-card ${
@@ -513,6 +539,7 @@ export function PlatformAuthGate({
   return (
     <div ref={windowRef} className={standalone ? 'auth-window' : 'auth-embedded'}>
       {renderTitlebar()}
+      {downloadPrompt}
       <section
         ref={gateRef}
         className={`platform-gate platform-gate--minimal ${

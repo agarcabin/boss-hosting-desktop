@@ -182,7 +182,15 @@ describe('0.3.1-beta.17 UI consolidation, de-jargonizing, schedule placement & 1
       const outcomesIdx = hostingHtml.indexOf('data-testid="workbench-outcomes-card"');
       assert.ok(dashIdx > 0 && outcomesIdx > dashIdx && dashControlsIdx > outcomesIdx);
       assert.match(hostingHtml, /打开悬浮看板/);
-      assert.match(hostingHtml.slice(dashControlsIdx), /剩余招呼.*剩余时长.*开始托管.*终止.*后台运行.*看板数据.*强制继续.*悬浮看板/s);
+      const idleControls = hostingHtml.slice(dashControlsIdx);
+      assert.match(idleControls, /自动招呼.*剩余.*人.*自动回复.*开始托管.*终止.*后台运行.*看板数据.*强制继续.*悬浮看板/s);
+      assert.doesNotMatch(idleControls, /剩余时长|剩余招呼/);
+      for (const phase of ['running', 'paused', 'stopping'] as const) {
+        const html = renderHosting({ ...runStatus, phase, run_id: 'test-run' });
+        const controls = html.slice(html.indexOf('data-testid="dashboard-controls-section"'));
+        assert.match(controls, /剩余招呼.*剩余时长/s);
+        assert.doesNotMatch(controls, /hosting-job-summary/);
+      }
       assert.equal(hostingHtml.match(/step2-start-btn/g)?.length, 1);
 
       // The only start button lives in the sticky controls below the configuration.

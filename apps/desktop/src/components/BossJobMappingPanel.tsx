@@ -42,7 +42,21 @@ export function isValidFollowupTime(raw: string): boolean {
   return /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(String(raw || '').trim());
 }
 
+export interface MappingTotals {
+  autoGreetCount: number;
+  totalGreetTarget: number;
+  autoReplyCount: number;
+}
+
+export function JobMappingSummary({ autoGreetCount, totalGreetTarget, autoReplyCount }: MappingTotals) {
+  return <>
+    <span>自动招呼 <strong>{autoGreetCount}</strong> 岗，剩余 <strong>{totalGreetTarget}</strong> 人</span>
+    <span>自动回复 <strong>{autoReplyCount}</strong> 岗</span>
+  </>;
+}
+
 export interface BossJobMappingPanelProps {
+  onTotalsChange?: (totals: MappingTotals) => void;
   platformStatus: PlatformStatusResult;
   catalog: SelectorCatalogResult | null;
   publishedJobs: BossPublishedJob[];
@@ -301,6 +315,7 @@ function MappingEditor({
   cloudBlocked = false,
   isHostingRunning = false,
   mappingLocked = false,
+  onTotalsChange,
   scheduleSaving = false,
   open,
   tourStep, scheduleSection,
@@ -950,15 +965,18 @@ function MappingEditor({
     }
   };
 
-  // Keep the editor mounted so unsaved drafts survive a temporary loss of connectivity.
-  if (!isPlatformOnline || cloudBlocked) {
-    return <></>;
-  }
-
-  const enabledRows = buildPayloadItems(configuredRows);
+  const enabledRows = !isPlatformOnline || cloudBlocked ? [] : buildPayloadItems(configuredRows);
   const totalGreetTarget = enabledRows.reduce((sum, row) => sum + row.greet_target, 0);
   const autoGreetCount = enabledRows.filter(row => row.auto_greet && row.greet_target > 0).length;
   const autoReplyCount = enabledRows.filter(row => row.auto_reply).length;
+
+  // Publish the current draft even when the editor is collapsed, before the footer paints.
+  React.useLayoutEffect(() => {
+    onTotalsChange?.({ autoGreetCount, totalGreetTarget, autoReplyCount });
+  }, [onTotalsChange, autoGreetCount, totalGreetTarget, autoReplyCount]);
+
+  // Keep the editor mounted so unsaved drafts survive a temporary loss of connectivity.
+  if (!isPlatformOnline || cloudBlocked) return <></>;
 
   const summaryText = !openJobs.length ? '待添加'
     : `已映射 ${configuredRows.length}/${openJobs.length}${pending.length ? ' · 待处理 ' + pending.length : ''}`;
@@ -1360,10 +1378,10 @@ function MappingEditor({
       </CollapsibleCard>
       <div className="step2-start-footer">
         <div className="step2-start-summary" role="status">
-          {autoGreetCount || autoReplyCount ? <>
-            <span>自动招呼 <strong>{autoGreetCount}</strong> 岗，剩余 <strong>{totalGreetTarget}</strong> 人</span>
-            <span>自动回复 <strong>{autoReplyCount}</strong> 岗</span>
-          </> : <button type="button" className="config-fix" onClick={() => {
+          {autoGreetCount || autoReplyCount ? (
+            <JobMappingSummary autoGreetCount={autoGreetCount} totalGreetTarget={totalGreetTarget}
+              autoReplyCount={autoReplyCount} />
+          ) : <button type="button" className="config-fix" onClick={() => {
               revealMapping();
               requestAnimationFrame(() => document.querySelector('.boss-mapping-card')?.scrollIntoView({ block: 'start' }));
             }}>
