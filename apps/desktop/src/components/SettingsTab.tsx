@@ -115,7 +115,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '1.6.120';
+  const appVersion = hostInfo?.app_version ?? '1.6.127';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 

@@ -7367,6 +7367,21 @@ body.is-hud-window #root {
   font-size: 12px; line-height: 1.45; color: #42546b;
 }
 .boss-map-row__pair > span { display: inline-flex; gap: 4px; max-width: 100%; overflow-wrap: anywhere; }
+.boss-map-row__pair .job-origin {
+  align-self: center; border-radius: 4px; padding: 1px 5px;
+  color: #435468; background: #edf1f5; font-size: 11px; font-weight: 600;
+}
+.job-origin[data-origin="本次新识别"] { background: #d3f5ec; color: #056657; }
+.job-origin[data-origin="上次保存"], .job-origin[data-origin="上次识别"],
+.job-origin[data-origin="上次手动添加"] { background: #e4edff; color: #2f5391; }
+.job-history {
+  background: #f7f9fc; border: 1px solid var(--border); border-radius: 8px;
+  color: #4b5d71; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere;
+}
+.job-history summary { cursor: pointer; padding: 8px 10px; color: #2f5391; font-weight: 600; }
+.job-history__note { padding: 0 10px 8px; }
+.job-history__row { border-top: 1px solid var(--border); padding: 7px 10px; }
+.job-history__row strong { color: var(--text-primary); font-size: 13px; }
 .boss-map-row__pair svg { flex: none; margin-top: 2px; }
 .boss-map-row.is-editing { border-color: var(--company-color); box-shadow: 0 0 0 2px var(--wash); }
 .boss-map-row__head { margin: 0; padding: 0; gap: var(--job-gap); min-height: 25px; background: none; border: 0; }

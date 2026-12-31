@@ -42,7 +42,7 @@ from zipfile import ZipFile
 
 import state_paths
 
-APP_VERSION = "1.6.120"
+APP_VERSION = "1.6.127"
 DEFAULT_RELEASE_CHANNEL = "stable"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
 INSTALLER_MIRRORS = ("gh-proxy.com", "gh-proxy.org", "ghproxy.net", "v4.gh-proxy.org")

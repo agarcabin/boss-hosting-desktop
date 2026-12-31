@@ -1018,6 +1018,7 @@ class PlatformClient:
         self._offline_mode: bool = False
         self._active_mapping: dict[str, Any] | None = None
         self._daily_mappings: dict[str, dict[str, Any]] = {}
+        self._recent_cloud_jobs = None
         self._selector_jobs = {}
         self._selector_revision = None
         self._selector_complete = False
@@ -1057,6 +1058,8 @@ class PlatformClient:
         except Exception:
             data = {}
         self._mapping_owner = str(data.get("platform_mapping_owner") or "")
+        inventories = _safe_json_loads(data.get("platform_saved_job_lists_json", ""))
+        self._saved_job_lists = inventories if isinstance(inventories, dict) else {}
         self._mapping_username = str(data.get("platform_saved_username") or "")
         raw_mapping = _safe_json_loads(data.get("platform_active_mapping_json", ""))
         self._active_mapping = dict(raw_mapping) if isinstance(raw_mapping, dict) and raw_mapping else None
@@ -1131,6 +1134,7 @@ class PlatformClient:
                 pass
 
     def _clear_job_state(self):
+        self._recent_cloud_jobs = None
         self._daily_mappings.clear()
         self._job_sort_order.clear()
         self._active_mapping = self._active_wordbook = None
@@ -1145,6 +1149,87 @@ class PlatformClient:
                 (base != self._base_url or not self._mapping_username or self._mapping_username != username)):
             self._clear_job_state()
         self._mapping_owner, self._mapping_username = owner, username
+        # Upgrade only locally saved listings from the same verified platform login.
+        # Do not seed history from a fetch, an AI suggestion or a daily cloud refresh.
+        if owner not in self._saved_job_lists:
+            groups = {}
+            for row in self._daily_mappings.values():
+                if row.get("boss_original_title") and row.get("boss_job_key"):
+                    scope = self._inventory_scope(row.get("boss_account_id"), row.get("boss_account_label"))
+                    groups.setdefault(scope, []).append(self._inventory_item(row))
+            if groups:
+                self._saved_job_lists[owner] = [
+                    dict(account_id=key[0], account_label=key[1], saved_at="", items=rows)
+                    for key, rows in groups.items()]
+
+    @staticmethod
+    def _inventory_scope(account_id, label):
+        label = str(label or "").strip()
+        return str(account_id or "").strip(), "" if label == "当前BOSS账号" else label
+
+    @staticmethod
+    def _inventory_item(row):
+        # Card identity only. No action switches, quotas, candidate data or runnable mappings.
+        return dict(key=str(row.get("boss_job_key") or ""), id=boss_native_job_id(row),
+                    title=str(row.get("boss_original_title") or row["boss_published_title"]),
+                    display=str(row.get("boss_display_title") or ""),
+                    city=str(row.get("boss_city") or ""), company=str(row.get("company_name") or ""),
+                    position=str(row.get("cloud_job_name") or row.get("job_title") or ""))
+
+    def saved_job_lists(self):
+        with self._lock:
+            if not self.is_authenticated or self.is_guest or not self._mapping_owner:
+                return []
+            return self._saved_job_lists.get(self._mapping_owner, [])
+
+    def remember_job_list(self, rows, meta, person, *, delete_key="", from_scan=False):
+        """A scan contributes card identities, never mappings or action switches."""
+        with self._lock:
+            if (not person[0] or person != self.operation_person_stamp() or not self._mapping_owner
+                    or (not delete_key and not rows and not (from_scan and meta.get("inventory_complete")))
+                    or meta.get("scope_unverified") or not self.is_authenticated or self.is_guest):
+                return
+            account, label = self._inventory_scope(meta.get("boss_account_id"),
+                                                  meta.get("observed_account_label") or meta.get("account_label"))
+            def same(entry):
+                if account or entry["account_id"]:
+                    return entry["account_id"] == account
+                return entry["account_label"] == label
+            history = self.saved_job_lists()
+            old = next((entry for entry in history if same(entry)), None)
+            if from_scan and not (account or label):
+                return
+            if delete_key:
+                if not old:
+                    return
+                items = [item for item in old["items"] if item["key"] != delete_key]
+                if len(items) == len(old["items"]):
+                    return
+            else:
+                items = [self._inventory_item(row) for row in rows]
+                # An incomplete scan cannot establish that another listing is gone.
+                if old and (from_scan or not meta.get("ok") or meta.get("partial") or
+                            (meta.get("paging") or {}).get("complete") is False):
+                    if from_scan:
+                        for item in items:
+                            prior = next((v for v in old["items"] if
+                                          (v["id"] == item["id"] if item["id"] else v["key"] == item["key"])), None)
+                            if prior:
+                                for field in ("display", "company", "position"):
+                                    item[field] = prior[field]
+                    keys = {item["key"] for item in items}
+                    ids = {item["id"] for item in items if item["id"]}
+                    names = {item["title"] for item in items}
+                    items.extend(item for item in old["items"] if item["key"] not in keys
+                                 and item["id"] not in ids and item["title"] not in names
+                                 and (not from_scan or not meta.get("inventory_complete")
+                                      or item["key"].startswith("manual:")))
+            updated = dict(account_id=account, account_label=label,
+                           saved_at=datetime.now().astimezone().isoformat(timespec="seconds"), items=items)
+            remaining = [entry for entry in history if not same(entry)]
+            lists = {**self._saved_job_lists, self._mapping_owner: ([updated] if items else []) + remaining}
+            self._store.update({"platform_saved_job_lists_json": json.dumps(lists, ensure_ascii=False)})
+            self._saved_job_lists = lists
 
     def _persist_session(self) -> None:
         patch = {
@@ -1152,6 +1237,7 @@ class PlatformClient:
             "platform_base_url": self._base_url,
             "platform_base_url_custom": "1" if self._base_url_custom else "",
             "platform_mapping_owner": self._mapping_owner,
+            "platform_saved_job_lists_json": json.dumps(self._saved_job_lists, ensure_ascii=False),
             "platform_active_mapping_json": (
                 json.dumps(self._active_mapping, ensure_ascii=False) if self._active_mapping else ""
             ),
@@ -1433,6 +1519,7 @@ class PlatformClient:
                 "cloud_rag_ready": self.can_use_cloud_rag(),
                 "active_mapping": self.active_mapping,
                 "daily_mappings": self.daily_mappings_list(),
+                "saved_job_lists": self.saved_job_lists(),
                 "active_wordbook": dict(self._active_wordbook) if self._active_wordbook else None,
                 "pending_queue_size": len(self._retry_queue),
                 "login_prefs": self.login_prefs(),
@@ -2477,6 +2564,7 @@ class PlatformClient:
         configs: list[dict[str, Any]],
         *,
         active_title: str | None = None,
+        preserve_order: bool = False,
     ) -> list[dict[str, Any]]:
         """Persist per-job multi-select hosting configs (auto_reply, auto_greet, greet_target, cloud binding)."""
         saved: list[dict[str, Any]] = []
@@ -2508,7 +2596,7 @@ class PlatformClient:
                             del self._daily_mappings[old_slot]
                 merged = {**prev, **cfg}
                 merged["boss_published_title"] = title
-                merged["sort_order"] = sort_idx
+                merged["sort_order"] = prev.get("sort_order", cfg.get("sort_order", sort_idx)) if preserve_order else sort_idx
                 b_key = str(merged.get("boss_job_key") or f"title:{title}").strip()
                 if b_key and b_key not in new_order_keys:
                     new_order_keys.append(b_key)
@@ -2536,7 +2624,7 @@ class PlatformClient:
                          same_listing(active))):
                     self._active_mapping = dict(merged) if merged.get("job_id") else None
                 saved.append(dict(merged))
-            if new_order_keys:
+            if new_order_keys and not preserve_order:
                 for prev_k in self._job_sort_order:
                     if prev_k not in new_order_keys:
                         new_order_keys.append(prev_k)
@@ -2549,8 +2637,41 @@ class PlatformClient:
             self._persist_session()
         return saved
 
+    def restore_cloud_bindings(self, jobs, label, person):
+        """Use the latest saved binding of this platform user for each unique open title."""
+        from collections import Counter
+        counts = Counter(str(j.get("title") or j.get("boss_published_title") or "").strip() for j in jobs)
+        with self._lock:
+            if (not self._recent_cloud_jobs or self._recent_cloud_jobs[0] != self.reply_session_stamp()
+                    or person != self.operation_person_stamp() or not person[0]):
+                return 0
+            restored = 0
+            for title, count in counts.items():
+                row = self._recent_cloud_jobs[1].get(title)
+                if not row or not title or count != 1 or row.get("job_status") in ("deleted", "closed", "disabled"):
+                    continue
+                if self.apply_job_readiness(row).get("mapping_invalid"):
+                    continue
+                local = [r for r in self._daily_mappings.values()
+                         if r.get("boss_published_title") == title and r.get("job_id")]
+                if local:
+                    continue
+                item = {**row, "boss_account_label": label}
+                slot = self._mapping_slot(title, item)
+                previous = self._daily_mappings.get(slot, {})
+                if previous.get("boss_original_title") and previous.get("job_id") is None:
+                    continue  # Explicitly detached here.
+                self._daily_mappings[slot] = {**previous, **item, "cloud_job_id": item["job_id"],
+                    "cloud_job_name": item.get("job_title") or item.get("mapped_job_title") or "",
+                    "auto_reply": False, "reply_enabled": False, "auto_reply_enabled": False,
+                    "auto_greet": False, "auto_followup": False, "greet_target": 0}
+                restored += 1
+            if restored:
+                self._persist_session()
+            return restored
+
     def get_daily_mappings(self, *, mapping_date: str | None = None, startup_timings=None) -> dict[str, Any]:
-        """Fetch today's BOSS-to-cloud job mappings (merges cloud response with local cache)."""
+        """Stage this user's latest bindings for the open list, or read an explicit date."""
         target_date = str(mapping_date or _china_today_iso()).strip()
         source = "local_cache"
         stamp = self.reply_session_stamp()
@@ -2559,9 +2680,14 @@ class PlatformClient:
                 baseline = ({title: dict(row) for title, row in self._daily_mappings.items()}
                             if startup_timings is not None else None)
             try:
+                uid = (self.user or {}).get("id")
+                # An undated user-scoped read includes previous days and works on a new PC.
+                query = {"recruiter_id": uid} if uid else {}
+                if mapping_date or not uid:
+                    query["mapping_date"] = target_date
                 resp = self._selector_get(
                     "/mappings/daily", startup_timings=startup_timings, revision=stamp[1],
-                    query={"mapping_date": target_date},
+                    query=query,
                     auth_required=True,
                 )
                 raw_items = resp.get("items") if isinstance(resp.get("items"), list) else (
@@ -2577,6 +2703,25 @@ class PlatformClient:
                             raise PlatformClientError("自检状态已变化", code="session_changed")
                         if not (isinstance(resp.get("items"), list) or isinstance(resp.get("data"), list)):
                             raise PlatformClientError("映射数据不完整", code="invalid_mappings")
+                    if uid:
+                        raw_items = [r for r in raw_items if isinstance(r, dict)
+                                     and str(r.get("recruiter_id", r.get("recruiter_user_id", uid))) == str(uid)]
+                    if uid and not mapping_date:
+                        # API order is most recent date then latest edit. Keep only the first
+                        # binding per BOSS title and never import another user's switches.
+                        recent = {}
+                        today_rows = []
+                        for row in raw_items:
+                            title = str(row.get("boss_published_title") or "").strip()
+                            if not title or not row.get("job_id") or (row.get("mapping_date") or "") > target_date:
+                                continue
+                            if row.get("mapping_date") and (row.get("recruiter_id") or row.get("recruiter_user_id")):
+                                recent.setdefault(title, row)
+                            else:
+                                today_rows.append(row)
+                        self._recent_cloud_jobs = (stamp, recent)
+                        raw_items = today_rows
+                    if hasattr(startup_timings, "can_apply"):
                         startup_timings.raw_mappings = {
                             "source": "cloud", "mapping_date": target_date, "items": raw_items,
                         }

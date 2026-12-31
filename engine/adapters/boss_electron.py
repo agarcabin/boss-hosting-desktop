@@ -5071,6 +5071,44 @@ def parse_monthly_performance_rows(
     return result
 
 
+def _monthly_header_inside_frame(header, frame, owner):
+    # At 175% the two-pixel borders make heights differ by four pixels.
+    # Compare each edge individually and reject a larger unrelated ancestor.
+    def edges(r):
+        return (r["x"], r["y"], r["x"] + r["width"], r["y"] + r["height"])
+
+    return (_bounds_available(frame) and _bounds_available(owner)
+            and all(abs(x - y) <= 3 and abs(x - z) <= 3
+                    for x, y, z in zip(edges(header), edges(frame), edges(owner))))
+
+
+def _monthly_anchored_popup(tree, trigger, walker, selector_rect):
+    """Read the open dropdown under the live selector without copying the monthly table."""
+    if tree is None or not hasattr(trigger, "BuildUpdatedCache") or not _bounds_available(selector_rect):
+        return None
+    try:
+        frame = walker.GetParentElement(trigger)
+        owner = walker.GetParentElement(frame)
+        anchor = _element_bounds(owner)
+        if (_element_control_type(owner) != CT_GROUP or _element_control_type(frame) != CT_GROUP
+                or not _monthly_header_inside_frame(selector_rect, _element_bounds(frame), anchor)):
+            return None
+        panels = []
+        for panel in iter_raw_children(tree.bind(owner), walker):
+            if _element_control_type(panel) != CT_GROUP or _element_is_offscreen(panel):
+                continue
+            box = _element_bounds(panel)
+            if (_bounds_available(box) and abs(box["x"] - anchor["x"]) <= 12
+                    and abs(box["width"] - anchor["width"]) <= 24
+                    and min(abs(box["y"] - anchor["y"] - anchor["height"]),
+                            abs(anchor["y"] - box["y"] - box["height"])) <= 20
+                    and any(_element_control_type(child) == CT_LIST for child in iter_raw_children(panel, walker))):
+                panels.append(panel)
+        return panels[0] if len(panels) == 1 else None
+    except Exception:
+        return None
+
+
 def _monthly_menu_key(item):
     native = _monthly_job_id(item)
     return ("id", native) if native else ("title", _monthly_scope_key(item.get("title")))
@@ -5337,10 +5375,8 @@ def _monthly_zero_tail(rows, yesterday):
 
 def _collect_monthly_pages(first, today, *, job, scroller, scroll_read, restore, targets=None):
     """Use the live tree first, then probe the bottom and fill gaps by subdivision."""
-    count = int(today[-2:]) - 1
-    if not count:
-        return []
-    yesterday = f"{today[:8]}{count:02d}"
+    yesterday = (datetime.fromisoformat(today) - timedelta(days=1)).date().isoformat()
+    count = int(yesterday[-2:])
     pages = [first]
     rows = _merge_monthly_rows(pages)
 
@@ -5669,6 +5705,7 @@ def _extract_data_recruit_dropdown_elements(
     walker: Any = None,
     include_closed: bool = False,
     keep_duplicates: bool = False,
+    include_offscreen: bool = False,
 ) -> list[tuple[dict[str, Any], Any]]:
     """Return ``[(parsed_job, option_element), ...]`` from an open BOSS Data-Recruit「全部职位」menu.
 
@@ -5681,7 +5718,7 @@ def _extract_data_recruit_dropdown_elements(
     seen: set[str] = set()
     for desc in iter_raw_descendants(doc_element, walker=walker, max_nodes=1200,
                                      skip_subtree=lambda node: _element_control_type(node) in (50028, 50036)):
-        if _element_is_offscreen(desc) or _element_control_type(desc) != CT_LIST_ITEM:
+        if _element_control_type(desc) != CT_LIST_ITEM or (not include_offscreen and _element_is_offscreen(desc)):
             continue
         name = _element_name(desc).strip()
         child_texts = [
@@ -14826,7 +14863,7 @@ class BossElectronAdapter:
 
     def collect_monthly_performance(
         self, jobs: list[dict[str, Any]], *, today: str, allow_navigation: bool = True,
-        job_account: tuple[str, str] = ("", ""),
+        job_account: tuple[str, str] | None = ("", ""),
         discover_jobs: bool = False,
         progress: Callable[[int, int], None] | None = None,
         jobs_deadline: float | None = None,
@@ -14840,6 +14877,8 @@ class BossElectronAdapter:
                      menu_cache_hits=0, tab_cache_hits=0, observation_reuses=0, initial_docs_reused=0, nav_host_hits=0,
                      menu_wheels=0, menu_pages=0, menu_stagnant=0, menu_jump_hits=0,
                      table_scrolls=0, menu_opens=0, menu_reads=0, menu_scrolls=0)
+        last = (datetime.fromisoformat(today) - timedelta(days=1)).date().isoformat()
+        closed_days = int(last[-2:])
         incremental = missing_dates is not None
         targets = None
         if incremental:
@@ -14847,7 +14886,7 @@ class BossElectronAdapter:
             # silently expand an empty/invalid request into a full scan.
             if (len(missing_dates) != len(jobs) + 1 or not all(isinstance(group, list) for group in missing_dates)):
                 return {}
-            closed = {f"{today[:8]}{day:02d}" for day in range(1, int(today[-2:]))}
+            closed = {f"{last[:8]}{day:02d}" for day in range(1, closed_days + 1)}
             targets = [{d for d in group if isinstance(d, str) and d in closed} for group in missing_dates]
             discover_jobs = False
             stats["scopes_requested"] = sum(bool(group) for group in targets)
@@ -14858,7 +14897,7 @@ class BossElectronAdapter:
             if (not allow_navigation or (cancel and cancel())
                     or (jobs_deadline is not None and time.monotonic() >= jobs_deadline)):
                 return {}
-        if today.endswith("-01") or getattr(self, "backend", None) is None:
+        if (today.endswith("-01") and not incremental) or getattr(self, "backend", None) is None:
             return {}
         procs = self.backend.list_boss_processes()
         if not procs:
@@ -14890,8 +14929,9 @@ class BossElectronAdapter:
                 stats["nav_host_hits"] += 1
             else:
                 nav = self.extract_left_nav(left, walker=walker)
-        account, label = _performance_account(self, initial, walker)
-        expected_account, expected_label = job_account
+        # None denotes a platform-owned monthly query. Do not scrape a BOSS name.
+        account, label = ("", "") if job_account is None else _performance_account(self, initial, walker)
+        expected_account, expected_label = job_account or ("", "")
         if incremental and ((expected_account and expected_account != account)
                             or (not expected_account and expected_label and expected_label != label)):
             # An incremental plan belongs to the caller's verified account.
@@ -14930,7 +14970,7 @@ class BossElectronAdapter:
             if blocked:
                 return None
             docs = self.discover_documents(win.hwnd, timeout_s=0.25)
-            observed_account, observed_label = _performance_account(self, docs, walker)
+            observed_account, observed_label = ("", "") if job_account is None else _performance_account(self, docs, walker)
             blocked = bool(
                 not docs or self.detect_boss_app_error_window()
                 or _detect_state_chat_abort_reason({"documents": docs})
@@ -15007,7 +15047,7 @@ class BossElectronAdapter:
                 doc = read_checked()
                 return _overview_filter(doc, walker, date_filter=False) if doc is not None else None
 
-        month = today[:7]
+        month = last[:7]
 
         def row_days(scope_index):
             if not incremental:
@@ -15016,7 +15056,7 @@ class BossElectronAdapter:
             # reused tables can prove a change without a second full read.
             following = next((days for days in targets[scope_index + 1:] if days), set())
             days = targets[scope_index] | following
-            return {int(d[-2:]) for d in days} if len(days) < int(today[-2:]) - 1 else None
+            return {int(d[-2:]) for d in days} if len(days) < closed_days else None
 
         wanted_days = row_days(0)
 
@@ -15117,7 +15157,7 @@ class BossElectronAdapter:
                 nonlocal option_reason, pairs, at_top, menu_unsafe
                 pairs = []
                 at_top = False
-                with uia_observation(self, reuse_current=True):
+                with uia_observation(self, reuse_current=True) as tree:
                     menus = [cached] if cached is not None else [node for node in iter_raw_descendants(
                                 doc, walker=walker, max_nodes=1200,
                                 skip_subtree=lambda n: _element_control_type(n) in (50028, 50036))
@@ -15163,6 +15203,19 @@ class BossElectronAdapter:
                                         and all(abs(anchor[k] - selector_rect[k]) <= 3 for k in selector_rect)
                                         and _overview_filter_label(owner, walker) == selector_label):
                                     same_selector = True
+                                # Some Chromium builds put the clicked label inside a bordered
+                                # group beside the menu. Require the exact live trigger, its
+                                # wrapper and the same list owner, not a nearby matching title.
+                                if (not same_selector and selector_label and _bounds_available(selector_rect)
+                                        and _element_control_type(owner) == CT_GROUP
+                                        and not _element_is_offscreen(owner)
+                                        and not _element_name(owner).strip()):
+                                    frame = parent(trigger)
+                                    same_selector = (
+                                        _element_control_type(frame) == CT_GROUP and not same_node(frame, panel)
+                                        and not _element_is_offscreen(frame) and same_node(parent(frame), owner)
+                                        and _overview_filter_label(trigger, walker) == selector_label
+                                        and _monthly_header_inside_frame(selector_rect, _element_bounds(frame), anchor))
                                 if (not _bounds_available(rect) or not _bounds_available(anchor)
                                         or _element_control_type(panel) != CT_GROUP or _element_is_offscreen(panel)
                                         or not same_selector
@@ -15172,7 +15225,10 @@ class BossElectronAdapter:
                                                abs(anchor["y"] - rect["y"] - rect["height"])) > 20
                                         or not all(same_node(parent(row), group) for _, row in pairs[1:])):
                                     raise ValueError("unverified monthly popup")
-                                root = menu = panel
+                                menu = panel
+                                # Parent navigation returns an uncached live control.
+                                # Avoid an IPC round-trip for every text node in the list.
+                                root = tree.bind(panel) if tree is not None and hasattr(panel, "BuildUpdatedCache") else panel
                         except Exception:
                             stats["menu_unverified"] = stats.get("menu_unverified", 0) + 1
                             menu_unsafe = True
@@ -15219,7 +15275,7 @@ class BossElectronAdapter:
                     option_reason = "option_duplicate_title" if len(matches) > 1 else "option_not_found"
                     return (({}, matches[0]) if len(matches) == 1 else None), menu
 
-            def inspect_menu():
+            def inspect_menu(previous=None):
                 with uia_observation(self) as tree:
                     doc = read_checked()
                     if doc is None or jobs_expired():
@@ -15227,7 +15283,20 @@ class BossElectronAdapter:
                     stats["menu_reads"] += 1
                     if tree is not None and id(doc) in tree.roots:
                         stats["observation_reuses"] += 1
-                    cached = _monthly_cached_control(self.backend, doc, tree)
+                    cached = None
+                    if previous is not None and tree is not None:
+                        old_doc, panel, rect = previous
+                        try:
+                            if (tuple(old_doc.GetRuntimeId()) == tuple(doc.GetRuntimeId())
+                                    and _bounds_available(rect) and _element_bounds(panel) == rect
+                                    and not _element_is_offscreen(panel)):
+                                cached = tree.bind(panel)
+                        except Exception:
+                            pass
+                    if cached is None and job_account is None:
+                        cached = _monthly_anchored_popup(tree, trigger, walker, selector_rect)
+                    if cached is None:
+                        cached = _monthly_cached_control(self.backend, doc, tree)
                     if cached is not None:
                         try:
                             pair, menu = find_option(doc, cached)
@@ -15260,6 +15329,49 @@ class BossElectronAdapter:
                 live = getattr(self, "bound_window", None)
                 return (blocked or menu_unsafe or jobs_expired() or (cancel and cancel()) or not live
                         or (live.hwnd, getattr(live, "pid", None)) != (win.hwnd, getattr(win, "pid", None)))
+
+            # Chromium exposes clipped options to UIA even when the menu is
+            # behind another window. Scroll the exact option into view, then
+            # resolve the live visible row again before selecting anything.
+            if (not pair and menu is not None and not discovery and not stopped()
+                    and option_reason in ("option_not_found", "option_click_unavailable", "option_menu_empty")):
+                try:
+                    with uia_observation(self) as tree:
+                        popup = tree.bind(menu) if tree is not None and hasattr(menu, "BuildUpdatedCache") else menu
+                        if job is not None:
+                            options = _extract_data_recruit_dropdown_elements(
+                                popup, walker=walker, keep_duplicates=True, include_offscreen=True)
+                            target_row, _ = _monthly_option(job, options)
+                            target_node = target_row[1] if target_row else None
+                        else:
+                            rows = [row for row in iter_raw_descendants(popup, walker=walker, max_nodes=400)
+                                    if _element_control_type(row) == CT_LIST_ITEM and
+                                    _monthly_scope_key(_element_name(row) or " ".join(
+                                        _element_name(n) for n in iter_raw_descendants(row, walker=walker, max_nodes=12)
+                                        if _element_control_type(n) == CT_TEXT)) == "全部职位"]
+                            target_node = rows[0] if len(rows) == 1 else None
+                    # Chromium treats even a thin strip as visible. Reveal the
+                    # next row in the clipped direction to bring the target's
+                    # centre inside the viewport. Only the target may be clicked.
+                    if job is not None and target_node is not None and not _element_is_offscreen(target_node):
+                        bounds, viewport = _element_bounds(target_node), _element_bounds(menu)
+                        if _bounds_available(bounds) and _bounds_available(viewport):
+                            center = bounds["y"] + bounds["height"] / 2
+                            if center >= viewport["y"] + viewport["height"]:
+                                target_node = walker.GetNextSiblingElement(target_node) or target_node
+                            elif center < viewport["y"]:
+                                target_node = walker.GetPreviousSiblingElement(target_node) or target_node
+                    previous = (doc, menu, _element_bounds(menu))
+                    revealed = target_node is not None and not stopped() and scroll_element_into_view(target_node).get("ok")
+                except Exception:
+                    revealed = False
+                if revealed:
+                    stats["menu_scrolls"] += 1
+                    if not menu_wait(.12):
+                        return None
+                    doc, pair, menu = inspect_menu(previous)
+                    if doc is None or stopped():
+                        return None
 
             found = {}
             ambiguous = set()
@@ -15491,11 +15603,11 @@ class BossElectronAdapter:
                     skipped("budget" if jobs_expired() else option_reason or "option_discovery_incomplete")
                 jobs = discovered or []
                 pause(.125)
-            yesterday = f"{today[:8]}{int(today[-2:]) - 1:02d}"
+            yesterday = last
             baseline = first if not discover_jobs else None
             if not incremental:
                 stats["scopes_requested"] = len(jobs) + 1
-                stats["dates_requested"] = (len(jobs) + 1) * (int(today[-2:]) - 1)
+                stats["dates_requested"] = (len(jobs) + 1) * (closed_days)
             requested = [i for i in range(len(jobs)) if not incremental or targets[i + 1]]
             for position, index in enumerate(requested):
                 if blocked:
@@ -15539,11 +15651,12 @@ class BossElectronAdapter:
 
                         first = wait_for(observe_change, timeout=1.5)
                         if first is None and not blocked and not jobs_expired():
-                            # A stale all-zero aggregate may remain under a
-                            # newly selected job. Only the legacy skip path
-                            # can use this shortcut, never an actual upload.
-                            candidate = None if incremental else stable_page(selected_scope, last_page)
-                            if candidate and _monthly_zero_tail(candidate[2], yesterday):
+                            # Adjacent jobs often have identical metrics. After the
+                            # change wait, require another stable dated table under
+                            # the selected title, even when every value is zero.
+                            candidate = (stable_page(selected_scope, last_page) if last_page and
+                                         (not incremental or job_account is None) else None)
+                            if candidate and (job_account is None or _monthly_zero_tail(candidate[2], yesterday)):
                                 first = candidate
                             else:
                                 first = wait_for(observe_change, timeout=4.5)
@@ -15561,7 +15674,7 @@ class BossElectronAdapter:
                             if incremental:
                                 scope["scope_index"] = index + 1
                             result["scopes"].append(scope)
-                            expected_rows = len(targets[index + 1]) if incremental else int(today[-2:]) - 1
+                            expected_rows = len(targets[index + 1]) if incremental else closed_days
                             if len(rows) != expected_rows:
                                 skipped("budget" if jobs_expired() else "missing_dates")
                             continue

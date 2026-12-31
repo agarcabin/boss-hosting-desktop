@@ -2,7 +2,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { refreshedJobCheck, checkItemComplete } from '../src/lib/selfCheckQueue.ts';
+import { applyMonthlyReceipt, refreshedJobCheck, checkItemComplete } from '../src/lib/selfCheckQueue.ts';
+
+it('applies late receipts only to the matching finished check', () => {
+  const row = { id: 'monthly_data', status: 'passed', monthly_outcome: 'queued' };
+  const prior = { running: false, ok: true, check_id: 'one', items: [row] };
+  const done = { ...prior, items: [{ ...row, monthly_outcome: 'complete' }] };
+  assert.equal(applyMonthlyReceipt(prior, done)?.complete, true);
+  assert.equal(applyMonthlyReceipt(prior, { ...done, check_id: 'other' }), null);
+  assert.equal(applyMonthlyReceipt(done, done), null);
+  assert.equal(applyMonthlyReceipt(prior, { ...prior, items: [{ ...row, monthly_outcome: 'partial' }] })?.complete, false);
+});
 
 it('refresh replaces the job error alone and preserves pending scope and monthly checks', () => {
   const job = { id: 'boss_published_jobs', status: 'failed', detail: 'timeout' };
@@ -17,6 +27,20 @@ it('refresh replaces the job error alone and preserves pending scope and monthly
     assert.ok(!checkItemComplete(refreshedJobCheck(prior, { ...res, ...extra }).items[0]));
   assert.equal(refreshedJobCheck(prior, { ...res, ok: false }), null);
   assert.equal(refreshedJobCheck({ ...prior, running: true }, res), null);
+});
+
+it('passes 12 platform-owned jobs without a BOSS name or footer', () => {
+  const prior = { running: false, ok: true, items: [
+    { id: 'boss_published_jobs', status: 'passed', scope_unverified: true, jobs_partial: true },
+  ] };
+  const result = { ok: true, jobs: Array.from({ length: 12 }, () => ({})), total_count: 12,
+    platform_scoped: true, partial: true, paging: { complete: false } };
+  const next = refreshedJobCheck(prior, result);
+  assert.equal(next.items[0].detail, '已读取 12 个本机岗位');
+  assert.equal(next.complete, true);
+  const missing = refreshedJobCheck(prior, { ...result, jobs_missing: true, paging: { expected_rows: 15 } });
+  assert.equal(missing.items[0].scope_unverified, false);
+  assert.equal(missing.items[0].jobs_partial, true);
 });
 
 const DESKTOP_ROOT = path.resolve(import.meta.dirname, '..');
@@ -85,7 +109,7 @@ describe('0.0.1-beta.3 four-tab layout and top floating HUD bar contract', () =>
     const conf = JSON.parse(
       fs.readFileSync(path.join(DESKTOP_ROOT, 'src-tauri', 'tauri.conf.json'), 'utf8'),
     );
-    assert.equal(conf.version, '1.6.120');
+    assert.equal(conf.version, '1.6.127');
     const hudWin = conf.app.windows.find((w: { label?: string }) => w.label === 'hud_bar');
     assert.ok(hudWin, 'tauri.conf.json must define hud_bar window');
     assert.equal(hudWin.alwaysOnTop, true);

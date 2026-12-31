@@ -60,6 +60,13 @@ class InterruptionTests(unittest.TestCase):
         self.assertFalse(snapshot["hosting_interruption"]["manual"])
         self.assertEqual(self.current(), snapshot["hosting_interruption"])
 
+    def test_city_conflict_points_to_mapping(self):
+        self.greeting()
+        with contextlib.closing(self.s._open_ledger()) as db, db:
+            db.execute("UPDATE run_control SET state='paused',pause_reason='recommend_city_mismatch'")
+        self.assertIn("城市", self.current()["reason"])
+        self.assertIn("映射", self.current()["reason"])
+
     def test_schedule_stop_is_not_recorded_as_manual(self):
         self.greeting()
         self.s._schedule_stop_current_hosting(reason="schedule_window_ended")

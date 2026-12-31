@@ -341,9 +341,14 @@ def search_job(adapter, target, *, guard, company="", city=""):
             owned.observed = True
             matches = [r for r in state["rows"] if _key(r["title"]) == _key(title)]
             # BOSS shortens the company even when the full job title is visible.
-            # Never infer an employer from a prefix or accept an ambiguous menu.
-            clipped = (len(state["rows"]) == len(matches) == 1 and not company
-                       and matches[0].get("clipped_company"))
+            # A search can also return longer titles containing the search term.
+            # Require a single exact title. Every sibling must be identifiable and
+            # distinct even after removing status badges, never just a prefix.
+            clipped = (len(matches) == 1 and not company and matches[0].get("clipped_company")
+                       and all(r is matches[0] or (
+                           (r["selectable"] or r.get("clipped_company"))
+                           and be.match_recommend_job_title(r["label"], title) < 3
+                       ) for r in state["rows"]))
             if not clipped and any(not row["selectable"] and _key(be.clean_boss_job_title(row["title"])[0]) == _key(title)
                    for row in state["rows"]):
                 reason = "identity_conflict"
@@ -362,7 +367,7 @@ def search_job(adapter, target, *, guard, company="", city=""):
                     reason = "identity_conflict"
                     continue
                 if clipped:
-                    previous_clipped = row["label"]
+                    previous_clipped = tuple(r["label"] for r in state["rows"])
                     if prior != previous_clipped:
                         reason = "incomplete"
                         continue

@@ -382,7 +382,7 @@ class TestStartupRecovery(unittest.TestCase):
         for call in c._request_json.call_args_list:
             self.assertLessEqual(call.kwargs["timeout_seconds"], 4)
 
-    def test_workbench_cache_reopens_without_native_id_but_records_stay_unbound(self):
+    def test_platform_cache_survives_workbench_changes_but_records_stay_unbound(self):
         window = SimpleNamespace(pid=11, hwnd=22)
         docs = [be.DocumentInfo((1, 2), "file:///app.html#/main/webview", 23),
                 be.DocumentInfo((1, 3), "https://www.zhipin.com/web/client/chat", 23)]
@@ -398,7 +398,7 @@ class TestStartupRecovery(unittest.TestCase):
             s = self.server
             attach(s)
             key = s._daily_check_key()
-            self.assertTrue(key[2].startswith("workbench:"))
+            self.assertTrue(key[2].startswith("platform-session:"))
             self.assertEqual(s._read_record_identity(), "")
             s._daily_check_save(key, "jobs", {"ok": True, "jobs": [{"title": "demo"}]})
             s._daily_check_save(key, "monthly", {"uploaded": True, "history_complete": True})
@@ -408,16 +408,12 @@ class TestStartupRecovery(unittest.TestCase):
             self.assertEqual(set(read()), {"jobs", "monthly"})
             self.assertTrue(other._restore_daily_jobs(read())["daily_cached"])
             birth.return_value = 124
-            self.assertFalse(read())
-            birth.return_value = 123
             docs[1].runtime_id = (1, 4)
-            self.assertFalse(read())
-            docs[1].runtime_id = (1, 3)
-            docs.append(docs[1])
-            self.assertIsNone(other._daily_check_key())
-            docs.pop()
-            docs[1].url = "https://www.zhipin.com/web/user/login"
-            self.assertIsNone(other._daily_check_key())
+            self.assertEqual(set(read()), {"jobs", "monthly"})
+            with patch.object(other.platform_client, "operation_person_stamp", return_value=("another", 2)):
+                self.assertFalse(read())
+            with patch.object(other.platform_client, "operation_person_stamp", return_value=("", 3)):
+                self.assertIsNone(other._daily_check_key())
 
 
 class TestHostingScheduleEngine(unittest.TestCase):

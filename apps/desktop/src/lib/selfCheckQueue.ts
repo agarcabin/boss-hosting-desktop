@@ -3,12 +3,12 @@ import type { BossPublishedJobsResult, SelfCheckProgressEvent, SelfCheckProgress
 export function refreshedJobCheck(previous: SelfCheckProgressEvent | null, result: BossPublishedJobsResult) {
   if (!previous || previous.running || !result.ok || !result.jobs?.length ||
       result.total_count !== result.jobs.length || !previous.items.some(i => i.id === 'boss_published_jobs')) return null;
-  const partial = Boolean(result.partial || result.paging?.complete === false ||
+  const partial = result.platform_scoped ? Boolean(result.jobs_missing) : Boolean(result.partial || result.paging?.complete === false ||
     (result.paging?.expected_rows && result.paging.expected_rows !== result.jobs.length));
   const items = previous.items.map(item => {
     if (item.id !== 'boss_published_jobs') return item;
-    const unverified = Boolean(result.scope_unverified);
-    const suffix = unverified ? '，账号待核实' : partial ? '，总数待核对' : '';
+    const unverified = !result.platform_scoped && Boolean(result.scope_unverified);
+    const suffix = unverified ? '，请重新登录平台' : partial ? '，还有岗位未读取' : '';
     return { ...item, status: 'passed' as const, scope_unverified: unverified, jobs_partial: partial,
       detail: `已读取 ${result.jobs.length} 个本机岗位${suffix}` };
   });
@@ -24,6 +24,18 @@ export function acceptsCheckProgress(activeId: string | null, previous: SelfChec
   if (!activeId) return true; // untagged, lightweight display checks
   return previous?.running === true && previous.check_id === activeId &&
     (next.sequence ?? 0) > (previous.sequence ?? 0);
+}
+
+// A finished check can still receive the receipt for its own background upload.
+// Only replace the monthly row so a later manual job refresh is preserved.
+export function applyMonthlyReceipt(previous: SelfCheckProgressEvent | null, next: SelfCheckProgressEvent) {
+  if (!previous?.check_id || previous.running || next.running || previous.check_id !== next.check_id ||
+      !previous.items.some(i => i.id === 'monthly_data' && i.monthly_outcome === 'queued')) return null;
+  const row = next.items.find(i => i.id === 'monthly_data' && i.status === 'passed' &&
+    (i.monthly_outcome === 'complete' || i.monthly_outcome === 'partial'));
+  if (!row) return null;
+  const items = previous.items.map(i => i.id === 'monthly_data' ? row : i);
+  return { ...previous, items, sequence: next.sequence, complete: previous.ok === true && items.every(checkItemComplete) };
 }
 
 export function interruptedCheck(previous: SelfCheckProgressEvent): SelfCheckProgressEvent {

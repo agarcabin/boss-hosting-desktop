@@ -2538,17 +2538,19 @@ class ElectronGreetingLoop:
                     self._emit_log("warning", "区域已核对，团队商圈同步失败")
         except _LoopHalt:
             raise
+        except recommend_region.CityMismatch as exc:
+            self._pause_for_region(str(exc), code="recommend_city_mismatch")
         except (recommend_region.RegionError, hr_job.ConfigError) as exc:
             self._pause_for_region(str(exc))
         except Exception as exc:
             self._pause_for_region("无法读取推荐区域：" + type(exc).__name__)
 
-    def _pause_for_region(self, reason):
+    def _pause_for_region(self, reason, *, code="recommend_region_mismatch"):
         self._region_proof = None
         self._recommend_job_synced = False
         self._emit_log("warning", "推荐区域核验失败，已暂停托管。" + reason)
-        self._freeze_run_with_reason("recommend_region_mismatch")
-        raise _LoopHalt("recommend_region_mismatch", state="paused")
+        self._freeze_run_with_reason(code)
+        raise _LoopHalt(code, state="paused")
 
     def _wait_parked_renderer(self, summary):
         win = getattr(self.boss, "bound_window", None)

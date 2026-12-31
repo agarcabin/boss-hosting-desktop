@@ -1047,7 +1047,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '1.6.120';
+  const appVersion = hostInfo?.app_version ?? '1.6.127';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1335,6 +1335,10 @@ export function App(): React.JSX.Element {
             onOpenGreetingRecords={handleOpenGreetingRecords}
             onOpenReplyRecords={handleOpenReplyRecords}
             onPublishedJobsChange={handlePublishedJobsChange}
+            onSavedJobLists={lists => setPlatformStatus(prev =>
+              prev.authenticated && prev.base_url === platformStatus.base_url &&
+              prev.user?.id === platformStatus.user?.id && prev.user?.username === platformStatus.user?.username
+                ? { ...prev, saved_job_lists: lists } : prev)}
             onSelectJobId={setSelectedJobId}
             onRunStatusChange={applyRunStatus}
             onRefreshSelectorCatalog={refreshSelectorCatalog}

@@ -365,7 +365,8 @@ def _same_open_jobs(uia, msaa):
     return True
 
 
-def fetch_with_retries(fetch, *, confirm=False, on_retry=None, on_snapshot=None, fast=False, last_reader=None):
+def fetch_with_retries(fetch, *, confirm=False, on_retry=None, on_snapshot=None, fast=False, last_reader=None,
+                       platform_scoped=False):
     """Verify independent snapshots, ignoring order and volatile counters. Never union accounts."""
     retries = 0
     previous = account = best = None
@@ -396,7 +397,7 @@ def fetch_with_retries(fetch, *, confirm=False, on_retry=None, on_snapshot=None,
                 return best or result
             time.sleep(0.45)
             continue
-        if confirm and result.get("ok"):
+        if confirm and not platform_scoped and result.get("ok"):
             identity = (result.get("boss_account_id"), result.get("observed_account_label", result.get("account_label")))
             if account is not None and any(a and b and a != b for a, b in zip(account, identity)):
                 return {"ok": False, "jobs": [], "total_count": 0, "code": "boss_account_changed",
@@ -430,6 +431,12 @@ def fetch_with_retries(fetch, *, confirm=False, on_retry=None, on_snapshot=None,
                                  management_confirmed=not partial, code="partial" if partial else "ok",
                                  paging=dict(paging, complete=not partial, expected_rows=expected))
                 if not partial:
+                    return candidate
+                if (platform_scoped and not timed_out and not conflicting and paging.get("reason") == "no_footer"
+                        and len(rows) == len(result["jobs"]) and len(rows) >= expected
+                        and (not best or best["total_count"] <= len(rows))):
+                    # No counter is normal on the Open tab. The observed rows
+                    # suffice for a delta. Keep partial for destructive inventory updates.
                     return candidate
                 if confirm and not conflicting and not timed_out:
                     evidence = _open_job_evidence(result, scope, expected)

@@ -42,6 +42,12 @@ class Reader:
                 with contextlib.suppress(OSError):
                     pipe.close()
 
+    def refresh_login(self):
+        """Re-enumerate Electron windows in a fresh UIA process after login."""
+        self._stop()
+        self.hint = self.identity = None
+        self.metrics["login_refreshes"] = self.metrics.get("login_refreshes", 0) + 1
+
     def close(self):
         _active.reset(self.token)
         self._stop()

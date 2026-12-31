@@ -8,6 +8,7 @@ def read_mounted_jobs(handles, frame_url, parse_card, deadline, *, evidence=None
     import ctypes as c
     from ctypes import wintypes
     import comtypes.client
+    from comtypes import COMError
     from comtypes.automation import VARIANT
 
     api = comtypes.client.GetModule("oleacc.dll")
@@ -86,7 +87,7 @@ def read_mounted_jobs(handles, frame_url, parse_card, deadline, *, evidence=None
             ole.AccessibleObjectFromWindow(wintypes.HWND(hwnd), wintypes.DWORD(0xfffffffc),
                                            c.byref(api.IAccessible._iid_), c.byref(root))
             visit(root, 0, 0)
-        except (OSError, c.COMError):
+        except (OSError, COMError):
             continue
         if found:
             if evidence is not None:

@@ -1,12 +1,21 @@
 """Read-only startup probe from the main HWND, excluding Chromium parking windows."""
 
 import ctypes
+import _ctypes
 from ctypes import wintypes
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
 import time
+
+
+UNKNOWN_REASONS = frozenset({
+    "root_owner", "process_changed", "window_unverified", "documents_unverified", "document_changed",
+    "document_missing", "document_route", "links_unverified", "link_missing", "link_route",
+    "link_bounds", "disabled",
+})
 
 
 def probe(pid: int, hwnd: int, timeout_s: float = 1.3) -> str:
@@ -27,6 +36,10 @@ def probe(pid: int, hwnd: int, timeout_s: float = 1.3) -> str:
     status = result.stdout.strip()
     if result.returncode == 0 and status in (b"ready", b"stale", b"protected"):
         return status.decode("ascii")
+    if result.returncode == 0 and status.startswith(b"unknown:"):
+        code = status[8:].decode("ascii", errors="replace")
+        if code in UNKNOWN_REASONS:
+            return "unknown:" + code
     return "unknown"
 
 
@@ -53,6 +66,8 @@ def _visible(uia, root, kind):
     request.TreeFilter = uia.ControlViewCondition
     for prop in (30001, 30045, 30010):  # bounds, Value.Value, IsEnabled
         request.AddProperty(prop)
+    if kind == 50005:  # Hyperlink. Only compare known left navigation captions in memory.
+        request.AddProperty(30005)
     nodes = root.FindAllBuildCache(4, uia.CreateAndCondition(cond, uia.ControlViewCondition), request)
     if nodes is None or nodes.Length > 256:
         # Never accept a partial view with unchecked documents or challenges.
@@ -87,6 +102,34 @@ def _empty_shell(uia, root):
     return 50037 in kinds and kinds <= {50037, 50033}  # TitleBar and Pane
 
 
+def _named_navigation(link, area):
+    """Some Electron builds expose the menu caption without a ValuePattern URL."""
+    box = link.CachedBoundingRectangle
+    width, height = area.right - area.left, area.bottom - area.top
+    if not (width >= 360 and height >= 240 and area.left <= box.left < box.right <= area.left + width * .30
+            and area.top <= box.top < box.bottom <= area.bottom and box.bottom - box.top >= 8):
+        return None
+    name = link.GetCachedPropertyValue(30005)
+    if not isinstance(name, str):
+        return None
+    name = name.strip()
+    if name in ("职位", "职位管理"):
+        return "jobs", box
+    if name in ("推荐", "推荐牛人") or re.fullmatch(r"(?:消息|沟通)(?:\s*\d+\+?)?", name):
+        return "peer", box
+    return None
+
+
+def _same_sidebar(items):
+    jobs = [r for kind, r in items if kind == "jobs"]
+    if len(jobs) != 1:
+        return False
+    job = jobs[0]
+    return any(kind == "peer" and r.bottom <= job.top
+               and min(r.right, job.right) > max(r.left, job.left)
+               for kind, r in items)
+
+
 def _surface(be, backend, pid, hwnd, reasons=None):
     def unknown(code):
         if reasons is not None:
@@ -114,19 +157,25 @@ def _surface(be, backend, pid, hwnd, reasons=None):
     usable = False
     reason = "document_route"
     for doc, url in routes:
-        if not (be.BOSS_CLIENT_HOST_URL_RE.match(url) or be.BOSS_CHAT_URL_RE.match(url)
-                or be.BOSS_RECOMMEND_HOST_URL_RE.match(url)):
+        if not be._is_workbench_host(url):
             continue
         links = _visible(uia, doc, be.CT_HYPERLINK)
         if links is None:
             return unknown("links_unverified")
         reason = "link_missing"
+        named = []
         for link in links:
             href = _route(link)
             if _protected(be, href):
                 return "protected"
             if not (doc.CachedIsEnabled and link.CachedIsEnabled):
                 reason = "disabled"
+                continue
+            if not href:
+                entry = _named_navigation(link, doc.CachedBoundingRectangle)
+                if entry:
+                    named.append(entry)
+                reason = "link_route"
                 continue
             if not (be.BOSS_CHAT_URL_RE.match(href) or be.BOSS_RECOMMEND_HOST_URL_RE.match(href)
                     or be.BOSS_JOB_LIST_URL_RE.match(href) or be.BOSS_CLIENT_HOST_URL_RE.match(href)):
@@ -138,6 +187,9 @@ def _surface(be, backend, pid, hwnd, reasons=None):
                 reason = "link_bounds"
                 continue
             usable = True
+        # Never mix documents, interpret foreign URLs by name, or return early
+        # before checking the remaining documents for login and challenge pages.
+        usable = usable or _same_sidebar(named)
     return "ready" if usable else unknown(reason)
 
 
@@ -167,7 +219,13 @@ def _run(pid, hwnd):
         status = _window(api, pid, hwnd)
         if status != "visible":
             return status
-        state = _surface(be, backend, pid, hwnd, reasons)
+        try:
+            state = _surface(be, backend, pid, hwnd, reasons)
+        except (OSError, getattr(_ctypes, "COMError", OSError)):
+            # A Chromium remount can invalidate a cached element halfway through
+            # a read. Let the bounded same-window review take a fresh snapshot.
+            reasons.append("document_changed")
+            state = "unknown"
         current = _window(api, pid, hwnd)
         return state if current == "visible" else current
 

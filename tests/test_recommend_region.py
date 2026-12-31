@@ -141,8 +141,79 @@ class RegionTests(TestCase):
                 setattr(self.loop.boss, attr, value)
                 with self.assertRaises(_LoopHalt):
                     self.loop._guard_region(configure=True)
-                self.loop._freeze_run_with_reason.assert_called_with("recommend_region_mismatch")
+                expected = "recommend_city_mismatch" if attr == "city" else "recommend_region_mismatch"
+                self.loop._freeze_run_with_reason.assert_called_with(expected)
+                if attr == "city":
+                    self.assertEqual(self.loop.boss.actions, ["trigger"])
                 self.loop._platform_client.sync_boss_region.assert_not_called()
+
+    def test_district_list_mounts_after_city_and_unlimited(self):
+        a = self.adapter
+        self.loop.job_cfg = {"list_filters":{"region":dict(CONFIG, area="", only_local=False)}}
+        extract = a._extract_live_recommend_header
+        pending = [1, 2]
+        def render(frame, walker):
+            header = extract(frame, walker)
+            if a.open and pending:
+                pending.pop()
+                rows = frame.element.raw_children[0].raw_children
+                rows[:] = [row for row in rows if row.op != "district"]
+            return header
+        a._extract_live_recommend_header = render
+        self.loop._guard_region(configure=True)
+        self.assertEqual(a.saved, "北仑区")
+        self.assertEqual(a.actions, ["trigger", "district", "confirm", "trigger", "trigger"])
+
+    def test_district_after_delayed_remount_requires_live_node(self):
+        a = self.adapter
+        self.loop.job_cfg = {"list_filters":{"region":dict(CONFIG, area="", only_local=False)}}
+        a.selected = a.saved = "宁波"
+        extract = a._extract_live_recommend_header
+        frames = []
+        def render(frame, walker):
+            header = extract(frame, walker)
+            for row in frame.element.raw_children[0].raw_children:
+                if row.CurrentName == "北仑区" and row.op == "district":
+                    row.CurrentIsOffscreen = len(frames) < 2
+                    frames.append(row)
+            return header
+        a._extract_live_recommend_header = render
+        a.scroll_into_view = Mock(return_value={"ok":True})
+        self.loop._guard_region(configure=True)
+        self.assertEqual(a.saved, "北仑区")
+        self.assertEqual(a.actions.count("district"), 1)
+        a.scroll_into_view.assert_called_once_with(frames[0])
+
+    def test_unresolved_scroll_does_not_dispatch_hidden_option(self):
+        a = self.adapter
+        a.scroll_into_view = Mock(return_value={"ok":True})
+        with self.assertRaises(_LoopHalt):
+            self.loop._guard_region(configure=True)
+        self.assertEqual(a.scroll_into_view.call_count, 1)
+        self.assertNotIn("area", a.actions)
+        self.assertNotIn("confirm", a.actions)
+        self.assertIsNone(self.loop._region_proof)
+
+    def test_city_and_district_same_city_suffix_does_not_block(self):
+        a = self.adapter
+        a.city = "宁波市"
+        a.selected = a.saved = "宁波"
+        self.loop.job_cfg = {"list_filters":{"region":dict(CONFIG, area="", only_local=False)}}
+        self.loop._guard_region(configure=True)
+        self.assertEqual(a.saved, "北仑区")
+        self.assertFalse(a.open)
+
+    def test_scroll_does_not_click_after_job_change(self):
+        a = self.adapter
+        def changed(node):
+            a.title = "另一个岗位"
+            node.CurrentIsOffscreen = False
+            return {"ok": True}
+        a.scroll_into_view = changed
+        with self.assertRaises(_LoopHalt):
+            self.loop._guard_region(configure=True)
+        self.assertNotIn("area", a.actions)
+        self.assertNotIn("confirm", a.actions)
 
     def test_card_text_cannot_count_as_option(self):
         self.loop.job_cfg = {"list_filters":{"region":dict(CONFIG, area="无效商圈")}}

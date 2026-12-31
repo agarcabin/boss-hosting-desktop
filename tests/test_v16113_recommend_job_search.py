@@ -129,6 +129,34 @@ class RecommendationSearch(unittest.TestCase):
             a.results = labels
             self.assertEqual(a.search(**kwargs)["status"], "blocked")
 
+    def test_company_clipped_beside_distinct_longer_titles(self):
+        title = "合成操作员"
+        exact = TARGET.replace(TITLE, title).replace("示例企业", "合成示例企业...")
+        longer = TARGET.replace(TITLE, title + "/正式岗")
+        a = Menu()
+        a.results = [longer, exact]
+        result = a.search(title)
+        self.assertEqual(result["status"], "matched", result)
+        self.assertEqual(result["option"]["label"], exact)
+        self.assertGreaterEqual(a._sleep.call_count, 2)
+        for other in (exact, longer.replace("/正式岗", "…"), longer.replace("/正式岗", "（已关闭）"),
+                      longer.replace("/正式岗", " 竞"), longer.replace("/正式岗", "")):
+            with self.subTest(other=other):
+                a = Menu()
+                a.results = [exact, other]
+                self.assertEqual(a.search(title)["status"], "blocked")
+
+    def test_clipped_row_with_unstable_siblings_is_not_selected(self):
+        a = Menu()
+        exact = TARGET.replace("示例企业", "合成示例企业...")
+        def change_results(_):
+            if a.pattern.CurrentValue:
+                sibling = TARGET.replace(TITLE, TITLE + str(a._sleep.call_count))
+                a.display([sibling, exact])
+        a._sleep.side_effect = change_results
+        self.assertEqual(a.search()["status"], "blocked")
+        self.assertEqual(a.writes, [TITLE[:7], ""])
+
     def test_transient_incomplete_result_does_not_clear_query(self):
         a = Menu()
         a.results = [TITLE]

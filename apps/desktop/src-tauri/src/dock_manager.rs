@@ -1709,6 +1709,11 @@ mod win_imp {
         // reads must still invalidate the write and be observed on the next pass.
         let gesture = MOVE_SIZE.lock().ok().and_then(|mut events| events.take());
         let (mut boss_running, mut snapshot) = find_boss_main_window();
+        // The self-check temporarily expands the report viewport on compact displays.
+        // Keep the sidebar where it is until the original BOSS frame is restored.
+        if snapshot.as_ref().is_some_and(monthly_viewport_active) {
+            return 150;
+        }
         let attached = inner.lock().is_ok_and(|g| g.last_event.attached && !g.user_hidden
             && !g.standalone_auth && !g.bootstrap_hold && !g.restart_wait.active(std::time::Instant::now()));
         if let Some((snap, input)) = snapshot.as_ref().filter(|s| attached && !background_masked(s))
@@ -2797,6 +2802,7 @@ mod win_imp {
                 && !IsIconic(hwnd).as_bool() && IsZoomed(hwnd).as_bool() == snap.is_zoomed
                 && !snap.is_moving_or_sizing && !is_moving_or_sizing(hwnd)
                 && window_arranged(hwnd) != Some(true) && !background_masked(snap)
+                && !monthly_viewport_active(snap)
                 && try_window_monitor(hwnd) == Some(snap.monitor)
                 && !MOVE_SIZE.lock().is_ok_and(|events| {
                     events.target == Some((snap.hwnd, snap.pid)) && events.pending()
@@ -3421,6 +3427,14 @@ mod win_imp {
             return windows.into_iter().next();
         }
         windows.into_iter().find(|w| w.is_visible)
+    }
+
+    fn monthly_viewport_active(snap: &BossWindowSnapshot) -> bool {
+        unsafe {
+            !windows::Win32::UI::WindowsAndMessaging::GetPropW(
+                HWND(snap.hwnd as *mut c_void), w!("BossHostingDesktop.MonthlyViewport.v1"),
+            ).is_invalid()
+        }
     }
 
     pub(super) fn background_masked(snap: &BossWindowSnapshot) -> bool {

@@ -26,6 +26,47 @@ class NavigationTests(unittest.TestCase):
         backend._get_uia.return_value.ElementFromHandle.return_value = root
         return probe._surface(be, backend, 42, 40)
 
+    def test_chat_host_jobs_and_data_routes_match_main_adapter(self):
+        for route in ("/web/chat/job/list", "/web/chat/job_v2/list", "/web/chat/data-recruit"):
+            self.assertEqual(self.read(control(route, children=[control("/web/chat/index")])), "ready")
+        self.assertEqual(self.read(control("/web/frame/job_v2/list", children=[
+            control("/web/chat/index")])), "unknown")
+
+    def test_without_href_require_two_distinct_aligned_navigation_links(self):
+        def label(name, top, x=12, enabled=True):
+            item = control(enabled=enabled)
+            item.GetCachedPropertyValue = lambda key: name if key == 30005 else ""
+            item.CachedBoundingRectangle = NS(left=x, top=top, right=x+48, bottom=top+32)
+            return item
+        def page(*links):
+            doc = control("/web/client/index", children=links)
+            doc.CachedBoundingRectangle = NS(left=0, top=0, right=960, bottom=600)
+            return doc
+        jobs = label("职位管理", 230)
+        chat = label("沟通 2", 74)
+        self.assertEqual(self.read(page(jobs, chat)), "ready")
+        self.assertEqual(self.read(page(jobs, chat, control("/safe/verify"))), "protected")
+        for nodes in ((jobs,), (jobs,label("职位", 125)), (jobs, label("消息", 125, enabled=False)),
+                      (jobs,label("推荐", 230)), (jobs,label("推荐", 140, x=450)),
+                      (jobs,label("推荐", 620)), (jobs,control("https://example.invalid/"))):
+            self.assertEqual(self.read(page(*nodes)), "unknown")
+        self.assertEqual(self.read(page(jobs), page(chat)), "unknown")
+
+    def test_transient_uia_read_loss_rechecks_without_marking_stale(self):
+        backend = Mock()
+        backend._get_uia.return_value.ElementFromHandle.return_value.CurrentProcessId = 42
+        with patch.object(be, "Win32BossBackend", return_value=backend), \
+             patch.object(be, "_process_birth", return_value=55), \
+             patch.object(probe, "_window", return_value="visible"), \
+             patch.object(probe, "_visible", side_effect=OSError("stale element")):
+            self.assertEqual(probe._run(42, 40), "unknown:document_changed")
+
+    def test_external_probe_keeps_only_known_diagnostics(self):
+        for data, expected in ((b"unknown:link_missing", "unknown:link_missing"),
+                               (b"unknown:other", "unknown"), (b"unknown:disabled extra", "unknown")):
+            with patch.object(probe.subprocess, "run", return_value=NS(returncode=0, stdout=data)):
+                self.assertEqual(probe.probe(42, 40), expected)
+
     def test_first_document_and_first_link_can_be_irrelevant(self):
         doc = control("/web/client/index", children=[
             control("https://example.invalid/"), control("/web/client/index", x=200),

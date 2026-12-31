@@ -80,6 +80,7 @@ import { describeInterruption, formatAlertCodeLabel, formatPhaseStep } from '../
 import { formatRecordReason } from '../lib/recordReasons';
 import {
   acceptsCheckProgress,
+  applyMonthlyReceipt,
   checkItemComplete,
   refreshedJobCheck,
   createActiveVisualQueue,
@@ -151,6 +152,7 @@ export interface HostingTabProps {
   onRefreshSelectorCatalog: () => Promise<void>;
   onRefreshEffectiveWordbook?: () => Promise<void>;
   onMappingConfirmed: (mapping: DailyMappingResult) => void;
+  onSavedJobLists?: (lists: NonNullable<PlatformStatusResult['saved_job_lists']>) => void;
   onOpenAuthGate: () => void;
   onClearStaleAlert?: () => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
@@ -315,6 +317,7 @@ export function HostingTab({
   onOpenGreetingRecords,
   onOpenReplyRecords,
   onPublishedJobsChange,
+  onSavedJobLists,
   onSelectJobId,
   onRunStatusChange,
   onRefreshSelectorCatalog,
@@ -790,6 +793,16 @@ export function HostingTab({
   // Outline and status lights immediately follow the same backend snapshot. Never run a
   // second timer through a batch of checks that has already completed.
   const showCheckProgress = useCallback((ev: SelfCheckProgressEvent) => {
+    if (!activeCheckRef.current) {
+      const updated = applyMonthlyReceipt(latestBackendSelfCheckRef.current, ev);
+      if (updated) {
+        latestBackendSelfCheckRef.current = updated;
+        setSelfCheckProgress(updated);
+        setVisualQueue(createSettledVisualQueue(updated.items));
+        setSelfCheck(prev => prev ? { ...prev, complete: updated.complete, check_items: updated.items } : prev);
+        return true;
+      }
+    }
     if (!ev.cloud_recovery &&
         !acceptsCheckProgress(activeCheckRef.current, latestBackendSelfCheckRef.current, ev)) return false;
     latestBackendSelfCheckRef.current = ev;
@@ -861,6 +874,23 @@ export function HostingTab({
       window.clearInterval(id);
     };
   }, [busyAction, showCheckProgress]);
+
+  // A receipt can arrive while the foreground RPC is returning or the tab is remounting.
+  useEffect(() => {
+    if (busyAction === 'check' || selfCheckProgress?.running ||
+        !selfCheckProgress?.items.some(i => i.monthly_outcome === 'queued')) return;
+    let active = true;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const snapshot = await ipc.systemSelfCheckStatus();
+        if (active && snapshot?.check_id === selfCheckProgress.check_id && showCheckProgress(snapshot)) return;
+      } catch { /* Retry while this check is still waiting for its receipt. */ }
+      if (active) timer = window.setTimeout(poll, 2500);
+    };
+    void poll();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [busyAction, selfCheckProgress, showCheckProgress]);
 
   // Dwell 700ms on the green "自检全部通过" banner before auto-collapsing Step 1 & expanding Step 2
   useEffect(() => {
@@ -1035,7 +1065,7 @@ export function HostingTab({
         }
       }
       if (res.ok && res.total_count > 0) {
-        onNotify(res.message || `已拉取 ${res.total_count} 个 BOSS 已发布岗位`, res.partial ? 'warn' : 'info');
+        onNotify(res.message || `已拉取 ${res.total_count} 个 BOSS 已发布岗位`, (res.platform_scoped ? res.jobs_missing : res.partial) ? 'warn' : 'info');
       } else {
         onNotify(res.message || '暂未读取到已发布岗位', res.ok ? 'warn' : 'error');
       }
@@ -1144,6 +1174,9 @@ export function HostingTab({
         : result.cached_open_jobs;
       if (Array.isArray(nextOpenJobs)) {
         onPublishedJobsChange(nextOpenJobs, result.published_jobs_meta ?? null);
+      } else if (!result.ok && result.items.some(item => item.key === 'boss_proc' && item.status === 'fail')) {
+        // A failed workbench probe has no live inventory, even on a repeated check.
+        onPublishedJobsChange([], null);
       }
       const finalItems: SelfCheckProgressItem[] =
         Array.isArray(result.check_items) && result.check_items.length > 0
@@ -1173,11 +1206,12 @@ export function HostingTab({
 
       const allPassed = isSelfCheckAllPassed(finalItems);
       if (result.ok && finalItems.some(item => item.scope_unverified)) {
-        onNotify('BOSS 账号待核实，请核对后重新自检。月报暂未同步。', 'warn');
+        onNotify('请重新登录平台后自检。月报暂未同步。', 'warn');
       } else if (result.ok && (!allPassed || result.complete === false)) {
         const pending = finalItems.find(item => !checkItemComplete(item));
         const detail = pending?.detail?.trim().replace(/\s*·\s*[\d.]+\s*秒$/, '');
-        onNotify(detail ? `${detail}。可继续使用托管。` : '自检有待处理项，请查看自检明细。可继续使用托管。', 'warn');
+        onNotify(detail ? `${detail}。可继续使用托管。` : '自检有待处理项，请查看自检明细。可继续使用托管。',
+          pending?.monthly_outcome === 'queued' ? 'info' : 'warn');
       } else if (result.update_check?.ready_to_restart) {
         onNotify(
           `发现并已自动校验新版本 v${result.update_check.latest_version}，点击自检明细中的「立即重启并更新」即可升级`,
@@ -1411,6 +1445,7 @@ export function HostingTab({
         }
       }
       const savedSnap = await saveAndVerifyMapping(configs, accountLabel);
+      if (savedSnap.saved_job_lists) onSavedJobLists?.(savedSnap.saved_job_lists);
       if (revision !== stopRevision.current) return false;
       if (savedSnap?.ok && Array.isArray(savedSnap.items)) {
         setJobConfigs(savedSnap.items);
@@ -2462,6 +2497,9 @@ export function HostingTab({
         onToggle={setStep1Open}
         ariaLabel="启动自检"
         testId="step1-self-check-card"
+        headerStatus={!step1Open && allSelfCheckPassed
+          ? <span className="selfcheck-status-pill selfcheck-status-pill--passed">{selfCheckSummaryText}</span>
+          : undefined}
       >
         <div className="card-row">
           <div className="startup-check-toolbar">
@@ -2519,7 +2557,7 @@ export function HostingTab({
               const legacyItem = legacyActionByKey.get(item.id) ?? legacyActionByKey.get(item.key);
               const monthly = item.status === 'passed' ? item.monthly_outcome : undefined;
               const pendingSync = item.status === 'passed' && !checkItemComplete(item);
-              const statusText = pendingSync ? item.scope_unverified ? '账号待核实' : item.jobs_partial ? '总数待核对' : '待补同步'
+              const statusText = monthly === 'queued' ? '后台上传中' : pendingSync ? item.scope_unverified ? '请登录平台' : item.jobs_partial ? '部分已读' : '待补同步'
                 : monthly === 'cached' ? '今日已同步' : monthly === 'complete' ? '已同步' : lightStatusLabel(item.status);
               return (
                 <div
@@ -2567,8 +2605,9 @@ export function HostingTab({
             })}
             {!isSelfCheckRunning && pendingCheck && (
               <div className="check-followup" role="status">
-                {pendingCheck.scope_unverified ? 'BOSS 账号未核实，请核对账号并重新自检。' :
-                  pendingCheck.jobs_partial ? '已保留读到的岗位，岗位总数待核对。月报进度请查看「月报数据」。' :
+                {pendingCheck.scope_unverified ? '请重新登录平台后自检。' :
+                  pendingCheck.jobs_partial ? '还有岗位未读取，可刷新本地岗位。月报进度请查看「月报数据」。' :
+                  pendingCheck.monthly_outcome === 'queued' ? '月报正在后台上传，可继续使用托管。' :
                   pendingCheck.monthly_outcome === 'partial' ? '月报汇总已同步，部分岗位明细不完整。' :
                   '请查看上方自检明细，仍可使用托管。'}
               </div>
@@ -2708,6 +2747,18 @@ export function HostingTab({
           startRef={startMapping}
           onStartHosting={handleStartHostingWithConfigs}
           onSaveJobOrder={handleSaveJobOrder}
+          onBindingChange={async (item, label) => {
+            startupSession.mappingChanged();
+            try {
+              const saved = await ipc.platformJobConfigsSave({
+                items: [item], boss_account_label: label, single_binding: true,
+              });
+              if (!saved.ok) throw new Error('岗位映射保存失败');
+              setJobConfigs(saved.items);
+            } catch (err) {
+              onNotify(err instanceof Error ? err.message : String(err), 'warn');
+            }
+          }}
           deletionLocked={busyAction !== null}
           onDeleteCard={async job => {
             startupSession.mappingChanged();
@@ -2716,6 +2767,7 @@ export function HostingTab({
               items: [], boss_account_label: publishedJobsMeta?.account_label || '', delete_card_key: key,
             });
             if (!result.ok) throw new Error('岗位卡片删除失败');
+            if (result.saved_job_lists) onSavedJobLists?.(result.saved_job_lists);
             setJobConfigs(result.items);
             const remaining = publishedJobs.filter(item => (item.boss_job_key || item.key) !== key);
             if (remaining.length !== publishedJobs.length) {

@@ -390,6 +390,77 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
     }
   });
 
+  it('keeps previous cards editable on failed or partial scans without replacing a different listing', async () => {
+    const vite = await createServer({
+      root: DESKTOP_ROOT, server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
+    try {
+      const { compareSavedJobs, BossJobMappingPanel } =
+        await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx');
+      const meta = { ok: true, boss_account_id: 'a', account_label: '示例账号' };
+      const jobs = [{ key: 'boss-id:1', title: '合成改名' }, { key: 'boss-id:3', title: '合成乙' }];
+      const items = [{ key: 'boss-id:1', title: '合成甲', id: '1' },
+        { key: 'boss-id:2', title: '合成乙', id: '2', display: '本机旧岗位' }];
+      const lists = [{ account_id: 'a', account_label: meta.account_label, items, saved_at: '' }];
+      const compare = (changes = {}) => compareSavedJobs(jobs, { ...meta, ...changes }, lists);
+      assert.deepEqual([...compare().badges.values()], ['上次保存', '本次新识别']);
+      assert.deepEqual(compare().missing, [items[1]]);
+      assert.deepEqual(compare({boss_account_id:'b'}).missing, []);
+      assert.equal(compare({daily_cached:true}).badges.get('boss-id:3'), '今日缓存');
+      assert.equal(compare({scope_unverified:true}).badges.get('boss-id:1'), '待核对');
+      const duplicate = compareSavedJobs([{key:'x', title:'合成乙'}, {key:'y', title:'合成乙'}], meta, lists);
+      assert.deepEqual([...duplicate.badges.values()], ['待核对','待核对']);
+      const platformStatus = { ...makePlatformStatus(), saved_job_lists: lists };
+      const render = (publishedJobs: unknown[], publishedJobsMeta: unknown) => renderToStaticMarkup(
+        createElement(BossJobMappingPanel, { platformStatus, publishedJobs, publishedJobsMeta, open:true }));
+      const html = render(jobs, meta);
+      assert.match(html, /本次未识别 1 岗/);
+      assert.match(html, /本机旧岗位/);
+      assert.equal((html.match(/data-job-key=/g) || []).length, 2);
+      const offline = render([], null);
+      assert.equal((offline.match(/data-origin="上次识别"/g) || []).length, 2);
+      assert.equal((offline.match(/data-job-key=/g) || []).length, 2);
+      assert.match(offline, /本机旧岗位/);
+      assert.doesNotMatch(render([], {...meta, ok:false, boss_account_id:'b'}), /data-job-key=/);
+      const partial = render(jobs.slice(0,1), {...meta, partial:true});
+      assert.equal((partial.match(/data-job-key=/g) || []).length, 2);
+      assert.match(partial, /data-origin="上次识别"/);
+      assert.equal((render(jobs, {...meta, partial:true}).match(/data-job-key=/g) || []).length, 2);
+    } finally {
+      await vite.close();
+    }
+  });
+
+  it('restores unbound drafts as normal manual cards only for the original platform user', async () => {
+    const vite = await createServer({
+      root: DESKTOP_ROOT, server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    try {
+      const { BossJobMappingPanel } = await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx');
+      const account = makePlatformStatus();
+      const key = 'unbound-job-titles:' + JSON.stringify([account.base_url, account.user!.id, account.user!.username]);
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+        getItem: (k: string) => k === key ? JSON.stringify(['合成岗位草稿', '合成岗位草稿', 4, '']) : null,
+      }});
+      const render = (platformStatus: PlatformStatusResult) => renderToStaticMarkup(createElement(
+        BossJobMappingPanel, { platformStatus, open: true, publishedJobs: [], jobConfigs: [] },
+      ));
+      const result = render(account);
+      assert.equal((result.match(/data-origin="上次手动添加"/g) || []).length, 1);
+      assert.match(result, /合成岗位草稿/);
+      assert.match(result, /data-job-key="manual:/);
+      assert.match(result, /boss-map-drag-handle/);
+      assert.doesNotMatch(render({ ...account, user: { ...account.user!, id: 25 } }), /合成岗位草稿/);
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'localStorage', original);
+      else Reflect.deleteProperty(globalThis, 'localStorage');
+      await vite.close();
+    }
+  });
+
   it('reorders job mapping cards via Pointer Events drag helpers without HTML5 draggable and preserves order on refresh', async () => {
     const panelSrc = fs.readFileSync(
       path.join(DESKTOP_ROOT, 'src', 'components', 'BossJobMappingPanel.tsx'),

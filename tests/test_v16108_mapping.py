@@ -41,6 +41,99 @@ class Mapping108(TestCase):
     def save(self, *items):
         return self.srv._rpc_platform_job_configs_save({"items": list(items)})
 
+    def test_last_verified_inventory_is_not_a_runnable_snapshot(self):
+        c = self.client
+        c._bind_mapping_owner(c.base_url, c._user, "demo")
+        second = card("合成岗位乙", "j2")
+        self.srv._published_jobs.append(second)
+        rows = [config(self.job), config(second, auto_reply=False, boss_display_title="备注乙")]
+        history = self.save(*rows)["saved_job_lists"]
+        self.assertEqual([x["id"] for x in history[0]["items"]], ["j1", "j2"])
+        self.assertEqual(history[0]["items"][1]["display"], "备注乙")
+        self.assertNotIn("auto_reply", history[0]["items"][0])
+        self.srv._save_job_configs_internal(rows[:1])
+        self.srv._rpc_platform_job_configs_save(dict(items=rows[:1], order_only=True))
+        self.assertEqual(c.status()["saved_job_lists"], history)
+        self.srv._published_jobs = [self.job]
+        self.srv._published_jobs_meta["partial"] = True
+        self.save(rows[0])
+        self.assertEqual(len(c.saved_job_lists()[0]["items"]), 2)
+        self.assertEqual(len(self.srv._build_job_configs_snapshot()["items"]), 2)
+        self.assertEqual(len(self.srv._cached_open_jobs_list()), 1)
+        with patch.object(self.srv, "_verify_job_bindings", return_value={"ok": False}):
+            self.srv._published_jobs_meta["partial"] = False
+            self.save(rows[0])
+        self.assertEqual(len(c.saved_job_lists()[0]["items"]), 2)
+        c._load_persisted_session()
+        self.assertEqual(len(c.saved_job_lists()[0]["items"]), 2)
+        self.save(rows[0])
+        self.assertEqual(len(c.saved_job_lists()[0]["items"]), 1)
+
+    def test_failed_refresh_keeps_manual_and_recognized_cards_for_explicit_start(self):
+        c, srv = self.client, self.srv
+        c._bind_mapping_owner(c.base_url, c._user, "demo")
+        manual = config(dict(key="manual:solo", title="手动质检岗", boss_job_id=None))
+        rows = [config(self.job), manual]
+        self.save(*rows)
+        srv._remember_scanned_cards([self.job], srv._published_jobs_meta, c.operation_person_stamp())
+        c._load_persisted_session()
+        srv._published_jobs = []
+        srv._published_jobs_meta["ok"] = False
+        srv._published_jobs_date = None
+        items = srv._build_job_configs_snapshot()["items"]
+        self.assertEqual({r["boss_job_key"] for r in items}, {self.job["key"], "manual:solo"})
+        with patch.object(srv, "_native_record_account", return_value="native-boss-acc-01"):
+            self.assertTrue(self.save(*items)["mapping_check"]["ok"])
+            self.assertEqual(len(srv._selected_hosting_jobs(items)), 2)
+            self.assertEqual(srv._selected_hosting_jobs(), [])
+            self.assertEqual(srv._selected_hosting_jobs([dict(rows[0], boss_published_title="其他岗位")]), [])
+        with patch.object(srv, "_native_record_account", return_value="other"):
+            with self.assertRaises(protocol.ProtocolError):
+                srv._selected_hosting_jobs(items)
+        with patch.object(srv, "_daily_check_key", return_value=None):
+            srv._rpc_platform_job_configs_save(dict(delete_card_key=self.job["key"], boss_account_label="演示甲"))
+        self.assertEqual([i["key"] for i in c.saved_job_lists()[0]["items"]], ["manual:solo"])
+
+    def test_scan_without_save_then_partial_refresh_and_account_change(self):
+        c, srv = self.client, self.srv
+        c._bind_mapping_owner(c.base_url, c._user, "demo")
+        c._persist_session()
+        srv._remember_scanned_cards([self.job], srv._published_jobs_meta, c.operation_person_stamp())
+        c._load_persisted_session()
+        other = card("新增检测员", "j2")
+        srv._published_jobs = [other]
+        srv._published_jobs_meta["partial"] = True
+        srv._remember_scanned_cards([other], srv._published_jobs_meta, c.operation_person_stamp())
+        self.assertEqual(len(c.saved_job_lists()[0]["items"]), 2)
+        self.assertTrue(self.save(config(self.job), config(other))["mapping_check"]["ok"])
+        self.assertEqual(len(srv._selected_hosting_jobs([config(self.job)])), 1)
+        srv._published_jobs_meta["partial"] = False
+        self.assertEqual(srv._selected_hosting_jobs([config(self.job)]), [])
+        srv._published_jobs_meta.update(ok=False, boss_account_id="other")
+        self.assertEqual(srv._selected_hosting_jobs([config(self.job)]), [])
+
+    def test_inventory_owner_scope_deletion_and_legacy_import(self):
+        c = self.client
+        self.save(config(self.job))
+        c._bind_mapping_owner(c.base_url, c._user, "demo")
+        c._daily_mappings = {self.job["title"]: config(self.job, boss_original_title=self.job["title"],
+                            boss_account_id="native-boss-acc-01", boss_account_label="演示甲")}
+        c._bind_mapping_owner(c.base_url, c._user, "demo")
+        self.assertEqual(c.saved_job_lists()[0]["items"][0]["id"], "j1")
+        self.save(config(self.job))
+        person = c.operation_person_stamp()
+        c.remember_job_list([config(card("合成乙", "j2"))], dict(ok=True, boss_account_id="other"), person)
+        self.assertEqual(len(c.saved_job_lists()), 2)
+        c.remember_job_list([config(card("合成丙", "j3"))], dict(ok=True, boss_account_id="third"),
+                            (person[0], person[1]+1))
+        self.assertEqual(len(c.saved_job_lists()), 2)
+        c.remember_job_list([], self.srv._published_jobs_meta, person, delete_key=self.job["key"])
+        self.assertEqual([entry["account_id"] for entry in c.saved_job_lists()], ["other"])
+        c._bind_mapping_owner(c.base_url, {"id": 105}, "other")
+        self.assertEqual(c.saved_job_lists(), [])
+        c._bind_mapping_owner(c.base_url, c._user, "demo")
+        self.assertEqual(len(c.saved_job_lists()), 1)
+
     def test_restore_manual_card_beside_native_jobs_without_ui_storage(self):
         job = dict(key="manual:test", title="人工录入质检员", boss_job_id=None)
         self.srv._published_jobs_meta.update(boss_account_id=None, account_label="当前BOSS账号")

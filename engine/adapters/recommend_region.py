@@ -13,6 +13,10 @@ class RegionError(RuntimeError):
     pass
 
 
+class CityMismatch(RegionError):
+    pass
+
+
 @dataclass
 class Panel:
     trigger: object
@@ -127,18 +131,28 @@ def apply(adapter, target, region, guard):
         guard()
         panel = read(adapter, target)
         if panel.city and panel.city.removesuffix("市") != city.removesuffix("市"):
-            raise RegionError("当前岗位城市与配置不符")
+            raise CityMismatch("当前岗位城市与配置不符，请核对岗位映射和词库地区")
         return panel
 
-    def click(node):
+    def click(panel, locate):
         guard()
+        node = locate(panel)
         if be._element_is_offscreen(node):
             if not adapter.scroll_into_view(node).get("ok"):
                 raise RegionError("无法滚动至指定区域")
-            sleep(.15)
-            guard()
-            if be._element_is_offscreen(node):
+            # Chromium can replace the whole district column during scrolling.
+            # Reacquire the exact option in the same panel, never click a stale handle.
+            for _ in range(6):
+                sleep(.15)
+                fresh = snapshot()
+                if (fresh.city, fresh.label) != (panel.city, panel.label):
+                    raise RegionError("滚动期间区域面板已变化")
+                node = locate(fresh)
+                if not be._element_is_offscreen(node):
+                    break
+            else:
                 raise RegionError("区域选项不可见")
+            guard()
         if not adapter.dispatch_action_once(node).get("ok"):
             raise RegionError("区域操作没有响应")
         sleep(.18)
@@ -153,8 +167,19 @@ def apply(adapter, target, region, guard):
 
     def opened(p):
         if not p.city:
-            click(p.trigger)
-            return wait(lambda x: bool(x.city))
+            click(p, lambda x: x.trigger)
+            p = wait(lambda x: bool(x.city))
+        # The city and the "不限" placeholder can mount before the district list.
+        # Only observe. A changed selection or an ambiguous option must still stop us.
+        if district and not any(s == district for s, _ in p.districts):
+            original = p.city, p.label
+            def ready(current):
+                if (current.city, current.label) != original:
+                    raise RegionError("读取区县期间区域面板已变化")
+                return any(s == district for s, _ in current.districts)
+            p = wait(ready)
+        if district:
+            p.option(district)
         return p
 
     def selected(p):
@@ -165,29 +190,27 @@ def apply(adapter, target, region, guard):
     p = opened(snapshot())
     # Reset a previously selected area before targeting the same district again.
     if district and p.label != district and names_of(p):
-        click(p.option("不限"))
+        click(p, lambda x: x.option("不限"))
         p = wait(lambda x: x.city and not names_of(x))
     if not district or p.label != district:
-        click(p.option(district or "不限"))
+        click(p, lambda x: x.option(district or "不限"))
         p = wait(lambda x: x.city and (x.label == district if district else selected(x)))
     if district:
         p.option(district)
         if area:
             p = wait(lambda x: x.city and x.label == district and area in names_of(x))
-            click(p.option(area, area=True))
+            click(p, lambda x: x.option(area, area=True))
             p = wait(lambda x: x.city and selected(x))
     original_names = names_of(p)
     if p.checked() != region["only_local"]:
-        click(p.checkbox)
+        click(p, lambda x: x.checkbox)
         p = wait(lambda x: x.city and x.checked() == region["only_local"])
     if not selected(p):
         raise RegionError("所选区域与目标不一致")
-    click(p.confirm)
+    click(p, lambda x: x.confirm)
     closed = wait(lambda x: not x.city and selected(x))
     sleep(.35)
     verified = opened(closed)
-    if district:
-        verified.option(district)
     if area:
         verified.option(area, area=True)
     names = names_of(verified) if district else []
@@ -197,10 +220,10 @@ def apply(adapter, target, region, guard):
     if area and verified.label == district + "·1":
         # A count alone cannot identify the area. In the reopened preview, selecting
         # that very option must clear the sole selection. Restore it before closing.
-        click(verified.option(area, area=True))
+        click(verified, lambda x: x.option(area, area=True))
         verified = wait(lambda x: x.city and x.label == district)
-        click(verified.option(area, area=True))
+        click(verified, lambda x: x.option(area, area=True))
         verified = wait(lambda x: x.city and x.label == district + "·1")
-    click(verified.trigger)
+    click(verified, lambda x: x.trigger)
     final = wait(lambda x: not x.city and selected(x))
     return final.label, names

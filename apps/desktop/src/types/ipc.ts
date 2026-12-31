@@ -94,7 +94,7 @@ export interface SelfCheckProgressItem {
   duration_ms?: number | null;
   scope_unverified?: boolean;
   jobs_partial?: boolean;
-  monthly_outcome?: 'complete' | 'partial' | 'cached' | 'incomplete' | 'skipped';
+  monthly_outcome?: 'queued' | 'complete' | 'partial' | 'cached' | 'incomplete' | 'skipped';
 }
 
 export interface BossWindowRect {
@@ -278,7 +278,15 @@ export interface JobConfigItem {
   sort_order?: number;
 }
 
+export interface SavedJobList {
+  account_id: string;
+  account_label: string;
+  saved_at: string;
+  items: Array<{ key: string; id: string; title: string; display: string; city: string; company: string; position: string }>;
+}
+
 export interface JobConfigsSnapshot {
+  saved_job_lists?: SavedJobList[];
   ok: boolean;
   mapping_check?: { ok: boolean; checked: number; failed: number; issues: { boss_job_key: string; reason: string }[] };
   items: JobConfigItem[];
@@ -295,6 +303,9 @@ export interface JobConfigsSnapshot {
 }
 
 export interface BossPublishedJobsResult {
+  platform_scoped?: boolean;
+  jobs_missing?: boolean;
+  daily_cached?: boolean;
   scope_unverified?: boolean;
   partial?: boolean;
   paging?: { complete?: boolean; expected_rows?: number; reason?: string };
@@ -1208,6 +1219,7 @@ export interface OperationCounts {
 }
 
 export interface PlatformStatusResult {
+  saved_job_lists?: SavedJobList[];
   operation_stats_owner?: string;
   ok?: boolean;
   authenticated: boolean;

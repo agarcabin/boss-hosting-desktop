@@ -2,17 +2,99 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import threading
 import time
+import uuid
 from collections import Counter
+from contextlib import contextmanager
 
 import platform_client
+import secrets_dpapi
+import state_paths
 from adapters.boss_electron import MONTHLY_METRIC_COLUMNS
+
+
+def _report_size(width, height, dpi):
+    scale = max(96, dpi) / 96
+    if width >= 1040 * scale and height >= 800 * scale:
+        return width, height
+    return max(width, round(1500 * scale)), max(height, round(1000 * scale))
+
+
+@contextmanager
+def _monthly_viewport(boss):
+    """Let Chromium lay out the month selector and all columns on a small monitor."""
+    from adapters.boss_electron import Win32BossBackend
+    if not isinstance(getattr(boss, "backend", None), Win32BossBackend):
+        yield
+        return
+    import ctypes as c
+    from ctypes import wintypes as wt
+    win = getattr(boss, "bound_window", None)
+    if not win:
+        boss.detect_state(ax_timeout_s=.35)
+        win = boss.bound_window
+    if not win or not boss.is_eligible_main_window(win):
+        yield
+        return
+    api = c.WinDLL("user32")
+    hwnd = wt.HWND(win.hwnd)
+    def frame():
+        pid, rect = wt.DWORD(), wt.RECT()
+        if (api.GetWindowThreadProcessId(hwnd, c.byref(pid)) and pid.value == win.pid
+                and not api.IsIconic(hwnd) and api.GetWindowRect(hwnd, c.byref(rect))):
+            return rect.left, rect.top, rect.right-rect.left, rect.bottom-rect.top
+    initial = frame()
+    if not initial:
+        yield
+        return
+    size = _report_size(*initial[2:], api.GetDpiForWindow(hwnd))
+    flag = "BossHostingDesktop.MonthlyViewport.v1"
+    if size == initial[2:] or not api.SetPropW(hwnd, flag, wt.HANDLE(1)):
+        yield
+        return
+    def resize(dims):
+        # Keep position, stacking and focus when sizing the temporary frame.
+        return api.SetWindowPos(hwnd, None, 0, 0, *dims, 0x0002 | 0x0004 | 0x0010 | 0x0400)
+    class Placement(c.Structure):
+        _fields_ = [("length", wt.UINT), ("flags", wt.UINT), ("show", wt.UINT),
+                    ("min", wt.POINT), ("max", wt.POINT), ("normal", wt.RECT)]
+    original = Placement()
+    original.length = c.sizeof(original)
+    was_maximized = api.IsZoomed(hwnd) and api.GetWindowPlacement(hwnd, c.byref(original))
+    placed = None
+    try:
+        if was_maximized:
+            # Windows clamps a maximized Electron frame to the work area even
+            # when SetWindowPos reports success. Restore without taking focus.
+            api.ShowWindow(hwnd, 4)
+            time.sleep(.2)
+        if resize(size):
+            time.sleep(.35)
+            placed = frame()
+        yield
+    finally:
+        try:
+            if was_maximized and frame() and (not placed or frame() == placed):
+                api.SetWindowPlacement(hwnd, c.byref(original))
+            elif placed and frame() == placed and placed[:2] == initial[:2]:
+                resize(initial[2:])
+        finally:
+            api.RemovePropW(hwnd, flag)
+
+
+def platform_scope(key):
+    return bool(key and key[2].startswith("platform-session:"))
 
 
 def usable_scope(meta):
     """A verified subset is sufficient for a delta, never for replacing all jobs."""
     if not meta.get("ok") or meta.get("scope_unverified"):
         return False
+    if meta.get("platform_scoped") and meta.get("total_count"):
+        return True
     if not meta.get("partial"):
         return True
     page = meta.get("paging") or {}
@@ -81,7 +163,7 @@ def _batches(raw, scopes, gaps):
 
 
 def reconcile(server, *, person, today, yesterday, key, deadline, in_check, collect_jobs, non_blocking,
-              current, cancelled, progress, on_yesterday):
+              current, cancelled, progress, on_yesterday, enqueue=None):
     client = server.platform_client
     started = time.monotonic()
     stats = dict(query_ms=0, monthly_ms=0, upload_ms=0, missing=0, requested_scopes=0,
@@ -90,6 +172,7 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
                   stat_date=yesterday, synced_on_date=today, incremental=True, monthly_jobs_skipped=0)
 
     pending = []
+    queued = 0
     required = set()
     retried = set()
     nonzero = set()
@@ -124,7 +207,7 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
         jobs = [dict(j) for j in server._published_jobs] if live and collect_jobs else []
     if not live or not usable_scope(meta):
         return finish("jobs_unverified")
-    if meta.get("partial"):
+    if meta.get("partial") and not meta.get("platform_scoped"):
         result["verified_subset"] = True
         if not in_check or not key or not jobs or meta.get("total_count") != len(jobs):
             return finish("jobs_unverified")
@@ -134,11 +217,13 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
         key = server._daily_check_key()
     native = str(meta.get("boss_account_id") or "").strip()
     observed_label = str(meta.get("observed_account_label") or "").strip()
+    if platform_scope(key):
+        native, observed_label = "", ""
     if not key or key[:2] != (today, person[0]) or (native and native != key[2]):
         return finish("account_unverified")
     # Visual job readers can lack an account ID even if the live workbench
     # exposed one. A local workbench fingerprint must never become a cloud ID.
-    if not native and not key[2].startswith("workbench:"):
+    if not native and not platform_scope(key) and not key[2].startswith("workbench:"):
         native = key[2]
     account = {"boss_account_label": server._effective_boss_account_label(observed_label)}
     if native:
@@ -149,8 +234,8 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
             return finish("jobs_unverified")
     except ValueError:
         return finish("jobs_unverified")
-    first = today[:8] + "01"
-    days = int(today[-2:]) - 1
+    first = yesterday[:8] + "01"
+    days = int(yesterday[-2:])
     try:
         gaps = _lookup(client, person, account, scopes, first, yesterday, min(deadline, time.monotonic() + 4))
     except (ValueError, OSError, platform_client.PlatformClientError):
@@ -199,9 +284,7 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
             if not any(gaps) or deadline - time.monotonic() < 8:
                 break
             retried.update(i for i in required if pending[i])
-        # Many scopes each need an acknowledged write. Reserve a bounded share of
-        # the same overall deadline so later jobs can be saved before it expires.
-        upload_budget = min(9, max(4, sum(bool(group) for group in gaps) * .75))
+        # Foreground collection owns the whole deadline. Only local durable writes run here.
         # No UI lock during the network probe, and no navigation at all when complete.
         if not server._boss_ui_lock.acquire(blocking=not non_blocking):
             return finish("boss_ui_busy")
@@ -213,10 +296,11 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
                     detail=(f"正在补采 {len(retried)} 个岗位的缺失明细…" if attempt else
                             f"需补 {stats['missing']} 条月报，正在读取缺失日期…"))
             read_start = time.monotonic()
-            raw = server.boss.collect_monthly_performance(
-                jobs, today=today, allow_navigation=True, job_account=(native, observed_label),
-                missing_dates=gaps, cancel=cancelled, jobs_deadline=deadline - upload_budget - 1,
-                progress=progress if in_check else None) or {}
+            with _monthly_viewport(server.boss):
+                raw = server.boss.collect_monthly_performance(
+                    jobs, today=today, allow_navigation=True, job_account=None if platform_scope(key) else (native, observed_label),
+                    missing_dates=gaps, cancel=cancelled, jobs_deadline=deadline,
+                    progress=progress if in_check else None) or {}
             stats["monthly_ms"] += round((time.monotonic() - read_start) * 1000)
             observations = {k: v for k, v in (raw.get("uia_stats") or {}).items()
                                   if type(v) is int and k in ("elapsed_ms", "scopes_requested", "scopes_read",
@@ -233,6 +317,8 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
             for name, value in observations.items():
                 stats["uia_stats"][name] = stats["uia_stats"].get(name, 0) + value
             if not raw.get("scopes") and time.monotonic() >= deadline:
+                if queued:
+                    break
                 return finish("monthly_timeout")
             if stale() or key != server._daily_check_key():
                 return finish("scope_changed")
@@ -245,6 +331,8 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
             return finish("history_incomplete")
         read_id = str(raw.get("boss_account_id") or "").strip()
         label = str(raw.get("boss_account_label") or "").strip()
+        if platform_scope(key):
+            read_id, label = "", ""
         if ((native and read_id != native) or (read_id and read_id != key[2])
                 or (not native and observed_label and label and label != observed_label)):
             return finish("scope_changed")
@@ -255,7 +343,30 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
             return finish("account_unverified")
 
         upload_start = time.monotonic()
-        upload_end = min(deadline, upload_start + upload_budget) if in_check else deadline
+        if enqueue is not None:
+            batches = list(_batches(raw, scopes, gaps))
+            if stale():
+                return finish("scope_changed")
+            if batches:
+                bodies = [{**account, **scopes[i], "items": rows} for i, rows in batches]
+                summary = next((r for i, rows in batches if not i for r in rows
+                                if r["stat_date"] == yesterday), None)
+                if not enqueue(person, bodies):
+                    return finish("queue_failed")
+                for i, rows in batches:
+                    queued += len(rows)
+                    stats["read_rows"] += len(rows)
+                    pending[i].difference_update(row["stat_date"] for row in rows)
+                    if any(row[k] for row in rows for k in MONTHLY_METRIC_COLUMNS.values()):
+                        nonzero.add(i)
+                    acknowledged[i] += len(rows)
+                result.update(queued=queued, summary_collected=not pending[0])
+                # The local snapshot is an observation, not a server receipt.
+                if summary is not None and not stale():
+                    on_yesterday(raw)
+            failed = False
+            continue
+        upload_end = deadline
         failed = False
         for i, rows in _batches(raw, scopes, gaps):
             if stale():
@@ -263,7 +374,7 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
             stats["read_rows"] += len(rows)
             receipt = {}
             body = {**account, **scopes[i], "items": rows}
-            ok = server._save_boss_history("monthly", body, person, today[:7],
+            ok = server._save_boss_history("monthly", body, person, yesterday[:7],
                                            upload_deadline=0.0 if failed else upload_end, monthly_receipt=receipt)
             if receipt.get("attempted"):
                 stats["submitted"] += len(rows)
@@ -284,6 +395,10 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
     if stale():
         return finish("scope_changed")
     complete = not stats["remaining"]
+    if queued:
+        result.update(collection_complete=complete, history_days=days-len(pending[0]),
+                      monthly_jobs_skipped=sum(map(bool, pending[1:])))
+        return finish("queued" if complete else "queued_partial")
     result.update(ok=complete, monthly_synced=not pending[0], history_complete=complete,
                   history_days=days-len(pending[0]), monthly_jobs_skipped=sum(map(bool, pending[1:])),
                   uploaded=complete and bool(stats["submitted"]))
@@ -291,3 +406,90 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
         return finish("monthly_inserted")
     return finish("upload_unconfirmed" if failed else "monthly_timeout" if time.monotonic() >= deadline
                   else "history_incomplete")
+
+
+class MonthlyOutbox:
+    """Encrypted, immutable per-capture files. A replay always rechecks missing dates."""
+
+    def __init__(self, client, log, on_confirm=None):
+        self.on_confirm = on_confirm
+        self.client = client
+        self.log = log
+        self.lock = threading.Lock()
+        self.running = False
+        self.wake = False
+        self.idle = threading.Event()
+        self.idle.set()
+
+    def _folder(self, person):
+        owner = hashlib.sha256(person[0].encode()).hexdigest()
+        return state_paths.state_dir() / "monthly_outbox" / owner
+
+    def enqueue(self, person, bodies, *, ticket=None):
+        if not bodies or not person[0] or self.client.operation_person_stamp() != person:
+            return False
+        try:
+            blob = json.dumps({"owner": person[0], "batches": bodies, "ticket": ticket}, ensure_ascii=False).encode()
+            path = self._folder(person) / f"{time.time_ns()}-{uuid.uuid4().hex}.bin"
+            secrets_dpapi._atomic_write_bytes(path, secrets_dpapi.dpapi_protect(blob))
+        except Exception as exc:
+            self.log("warn", "startup", f"monthly queue_failed error={type(exc).__name__}")
+            return False
+        self.start()
+        return True
+
+    def start(self):
+        # Never wait for a network operation or the legacy history cache lock.
+        with self.lock:
+            self.wake = True
+            if not self.running:
+                self.running = True
+                self.idle.clear()
+                try:
+                    threading.Thread(target=self._run, daemon=True, name="monthly-upload").start()
+                except RuntimeError:
+                    self.running = False
+                    self.idle.set()
+                    self.log("warn", "startup", "monthly upload deferred")
+
+    def _run(self):
+        while True:
+            with self.lock:
+                self.wake = False
+            try:
+                self._flush()
+            except Exception as exc:
+                self.log("warn", "startup", f"monthly upload deferred error={type(exc).__name__}")
+            with self.lock:
+                if not self.wake:
+                    self.running = False
+                    self.idle.set()
+                    return
+
+    def _flush(self):
+        client = self.client
+        person = client.operation_person_stamp()
+        if not person[0] or not client.is_authenticated or client.offline_mode or client.is_guest:
+            return
+        for path in sorted(self._folder(person).glob("*.bin")):
+            try:
+                item = json.loads(secrets_dpapi.dpapi_unprotect(path.read_bytes()))
+                if item["owner"] != person[0]:
+                    continue
+                batches = item["batches"]
+            except Exception as exc:
+                self.log("warn", "startup", f"monthly queue_unreadable error={type(exc).__name__}")
+                continue
+            saved = 0
+            for body in batches:
+                if client.operation_person_stamp() != person:
+                    return
+                receipt = retry_pending(client, person, body, deadline=time.monotonic() + 30)
+                if not receipt.get("ok"):
+                    self.log("warn", "startup", f"monthly upload deferred saved={saved}")
+                    return
+                saved += receipt.get("saved_count", 0)
+            path.unlink(missing_ok=True)
+            if self.on_confirm and item.get("ticket") and client.operation_person_stamp() == person:
+                self.on_confirm(person, item["ticket"])
+            self.log("info", "startup", f"monthly upload confirmed scopes={len(batches)} inserted={saved}")
