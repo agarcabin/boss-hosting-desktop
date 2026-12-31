@@ -23,7 +23,7 @@ import {
 } from '../lib/wordbookNotice';
 import { FocusSafeInput } from './FocusSafeField';
 import { CollapsibleCard } from './CollapsibleCard';
-import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
+import { SearchableSelect, companyColor, type SearchableSelectOption } from './SearchableSelect';
 import { WordbookVersionNotice } from './WordbookVersionNotice';
 
 export interface CloudJobSelection {
@@ -112,6 +112,7 @@ export function CloudJobSelectorCard({
       companies.map((comp) => ({
         value: String(comp.company_id),
         label: comp.company_name,
+        dotColor: companyColor(comp.company_color),
         sublabel: `${comp.city ? `${comp.city} · ` : ''}${comp.jobs.length} 个在招岗`,
         keywords: [comp.company_code, comp.city].filter(Boolean),
       })),
@@ -122,6 +123,7 @@ export function CloudJobSelectorCard({
     () =>
       companyJobs.map((job) => ({
         value: String(job.job_id),
+        dotColor: companyColor(selectedCompany?.company_color),
         label: job.title,
         sublabel: job.salary_structure || job.work_location || undefined,
         badge: job.status === 'paused' ? '临时停招' :
@@ -129,7 +131,7 @@ export function CloudJobSelectorCard({
         badgeTone: job.status === 'paused' ? 'warn' : job.rag_sync?.rag_ready ? 'ok' : 'brand',
         keywords: [job.job_code, job.work_location, job.wordbook?.title || ''].filter(Boolean),
       })),
-    [companyJobs],
+    [companyJobs, selectedCompany?.company_color],
   );
 
   const isPlatformOnline = Boolean(

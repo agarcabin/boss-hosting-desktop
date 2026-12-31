@@ -1681,6 +1681,7 @@ class SidecarServer:
                 and " skip_issue=" in redacted_msg):
             issue = redacted_msg.rsplit(" skip_issue=", 1)[1]
             field = {"conversation_open_failed": "open_detail",
+                     "coworker_incomplete": "coworker_detail",
                      "reply_receipt_unconfirmed": "receipt_detail"}.get(issue)
             marker = f" {field}="
             detail = redacted_msg.split(marker, 1)[1].split(" ", 1)[0] if field and marker in redacted_msg else ""
@@ -1715,6 +1716,9 @@ class SidecarServer:
             "conversation_mismatch": "会话未匹配", "conversation_selection_mismatch": "选中行不一致",
         }
         extra = {}
+        if code == "coworker_incomplete" and detail in ("time_unreadable", "panel_unavailable"):
+            labels[code] += "（时间未读全）" if detail == "time_unreadable" else "（面板未就绪）"
+            extra["coworker_detail"] = detail
         if code == "conversation_open_failed" and detail in details:
             labels[code] += "（" + details[detail] + "）"
             extra["open_detail"] = detail
@@ -3854,6 +3858,7 @@ class SidecarServer:
                     attempt = 0
                     skip_scans = final_reader = False
                     compare_startup = False
+                    filter_settling = False
                     reopened = False
                     mismatches = 0
                     readers = []
@@ -3887,6 +3892,10 @@ class SidecarServer:
                                         mode, final_reader, timeout = "ocr", True, min(14, remaining)
                                 elif reopen and remaining >= 8:
                                     timeout = min(7, remaining - 4)
+                                elif attempt == 2 and skip_scans and filter_settling and remaining >= 7:
+                                    # The first worker switched to Open just before timing out.
+                                    # Re-read that window once, retaining the final OCR budget.
+                                    mode, timeout = "uia_recheck", min(5.5, remaining - 2)
                                 elif skip_scans or remaining < 11 or mode == "ocr":
                                     mode, final_reader = "ocr", True
                                     # A slow UIA worker may leave <9 s for OCR, including its
@@ -3924,8 +3933,13 @@ class SidecarServer:
                         if not use_worker:
                             return fetch_fn(**options)
                         try:
-                            snapshot = isolated_fetch(**options, on_trace=lambda line: self.log(
-                                "info", "boss_jobs", f"{prefix} {line}"))
+                            def worker_trace(line):
+                                nonlocal filter_settling
+                                if checking and mode == "uia_initial" and "filter ready=" in line:
+                                    filter_settling = "filter ready=True changed=True" in line
+                                self.log("info", "boss_jobs", f"{prefix} {line}")
+
+                            snapshot = isolated_fetch(**options, on_trace=worker_trace)
                             pg = snapshot.get("paging") or {}
                             if (checking and mode in ("uia_initial", "uia_recheck") and snapshot.get("ok")
                                     and snapshot.get("source") == "job_management" and snapshot.get("rows_verified")

@@ -2938,6 +2938,7 @@ class ElectronGreetingLoop:
             win = self.boss.bound_window
             if (be._detect_state_chat_abort_reason(state) or state.get("active_module") != "recommend"
                     or not win or win.hwnd != hwnd
+                    or not getattr(win, "is_visible", True) or getattr(win, "is_iconic", False)
                     or not frame or frame.is_offscreen or not be._is_live_element(frame.element)
                     or self.boss.detect_boss_app_error_window() or self.boss.has_resume_rejection_prompt()
                     or (account and self.boss.read_bound_native_account_id() != account)):
@@ -2952,7 +2953,7 @@ class ElectronGreetingLoop:
                 if getattr(self.boss.bound_layers, "resume_frame", None) is not None:
                     stable, clean = None, 0
                     continue
-                key = (rect, None)
+                key = (rect, getattr(frame, "runtime_id", None))
                 clean = clean + 1 if key == stable else 1
                 stable = key
                 if clean == 2:
@@ -2960,6 +2961,11 @@ class ElectronGreetingLoop:
                 continue
             if clean or not expected:
                 return False
+            if getattr(self, "_pending_close_hold", "") == "replaced":
+                # A replacement ID can be a disappearing animation frame or a
+                # different person's resume. Never act on either. Only absence
+                # on two fresh workbench observations can release the hold.
+                continue
             if attempted:
                 # A queued close may take another frame. Do not dispatch again.
                 if be._element_automation_id(dialog) != expected.dialog_automation_id:
@@ -3064,8 +3070,20 @@ class ElectronGreetingLoop:
         with be.resume_close_diagnostics(self.boss, "greeting", self._emit_log) as trace:
             original_window = getattr(getattr(self.boss, "bound_window", None), "hwnd", None)
             original_stamp = self._current_window_display_stamp()
+            restore_zoom = None
+            with contextlib.suppress(Exception):
+                from hosting_sidecar.window_zoom import watch_resume_close
+                restore_zoom = watch_resume_close(self.boss)
             try:
                 trace.closed = self._try_close_resume_overlay(overlay, trace.steps, timings)
+                foreground_escape = self._foreground_escape_queued(trace.steps)
+                if restore_zoom and foreground_escape:
+                    with contextlib.suppress(Exception):
+                        action = restore_zoom(lambda: not self._stop_event.is_set() and not self._pause_event.is_set()
+                                              and not self.boss.detect_boss_app_error_window()
+                                              and not self.boss.has_resume_rejection_prompt())
+                        if action:
+                            self._emit_log("info", f"简历关闭后恢复原最大化状态 result={action}")
                 if trace.closed:
                     self._pending_close = None
                     self._pending_close_hold = ""
@@ -3073,8 +3091,9 @@ class ElectronGreetingLoop:
                     self._pending_close = self._stuck_resume = overlay
                     self._stuck_hwnd = original_window
                     self._stuck_stamp = original_stamp
-                    self._pending_close_hold = ("conflict" if "review:conflict" in trace.steps else
-                                                "read_only" if timings["uncertain"] else "")
+                    self._pending_close_hold = ("replaced" if "dialog:replaced" in trace.steps else
+                                                "conflict" if "review:conflict" in trace.steps else
+                                                "read_only" if timings["uncertain"] or foreground_escape else "")
                 return trace.closed
             finally:
                 with contextlib.suppress(Exception):
@@ -3082,6 +3101,11 @@ class ElectronGreetingLoop:
                     rest = elapsed - sum(timings[k] for k in ("gate_ms", "probe_ms", "action_ms"))
                     uia_metrics.record("close", elapsed_ms=round(elapsed), confirm_ms=round(max(0., rest)),
                                        closed=int(trace.closed), **{k:round(v) for k,v in timings.items()})
+
+    @staticmethod
+    def _foreground_escape_queued(steps):
+        return any(step in ("foreground_esc:queued", "esc:foreground:queued", "retry_esc:foreground:queued")
+                   for step in steps)
 
     def _try_close_resume_overlay(self, overlay: be.ResumeOverlay | None, steps: list[str], timings=None) -> bool:
         """Close the same resume, treating ambiguous results as observation-only."""
@@ -3266,6 +3290,10 @@ class ElectronGreetingLoop:
         closed, still_open = wait_for_close(first_wait_until)
         if closed or still_open is None:
             return closed
+        if fast and self._foreground_escape_queued(steps):
+            # The renderer can retain the old dialog until detect_state rebinds
+            # the document. A second Escape may reach the uncovered workbench.
+            return review(still_open, True)
         if self._monotonic() >= deadline:
             # Slow UIA calls can consume the polling budget before the fallback
             # first returns. Verify the same dialog again, once, without a second Esc.
@@ -3621,6 +3649,27 @@ class ElectronGreetingLoop:
                         now_utc=now_utc,
                         strict_require_tab=self.config.strict_coworker_require_tab,
                     )
+
+        # The right panel renders separately from the resume. Give the first
+        # record one more read, with no further tab changes or page expansion.
+        if (self._coworker_reader is None and not obs.get("lookup_completed")
+                and obs.get("state") in ("unavailable", "records")
+                and self._monotonic() + .35 < deadline):
+            self._interruptible_sleep(.35)
+            self._pre_action_gate_recent()
+            try:
+                fresh = self.boss.extract_resume_overlay()
+                if _confirmed_resume_identity(overlay, fresh) and self._monotonic() <= deadline:
+                    settled = parse_coworker_observation_from_overlay(
+                        fresh, now_utc=now_utc, strict_require_tab=True)
+                    # A vanished record cannot be reinterpreted as no history.
+                    if (settled.get("lookup_completed") and
+                            (settled["state"] == "records" or
+                             (settled["state"] == "empty" and obs["state"] == "unavailable"))):
+                        obs = settled
+            except Exception:
+                # Preserve the original incomplete evidence and review policy.
+                pass
 
         # Evaluate using ONLY the first (most recent) coworker contact record — never paginate or expand full history.
         res = coworker_progress.evaluate(obs, at=now_utc, threshold_days=threshold_days)
@@ -4349,7 +4398,8 @@ class ElectronGreetingLoop:
             self._record_resume_attempt(
                 candidate_id, attempt_id, resume_acquisition.Evidence("unknown", reason="coworker_review_before_read"),
             )
-            self._emit_log("warning", "已跳过当前候选人，继续托管 skip_issue=coworker_incomplete")
+            detail = "time_unreadable" if coworker_res.get("state") == "records" else "panel_unavailable"
+            self._emit_log("warning", f"已跳过当前候选人，继续托管 coworker_detail={detail} skip_issue=coworker_incomplete")
             summary.skipped += 1
             self._ledger_record_candidate(
                 candidate_id,

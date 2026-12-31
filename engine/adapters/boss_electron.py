@@ -16688,6 +16688,8 @@ class BossElectronAdapter:
     ) -> tuple[bool, tuple[int, int] | None]:
         """Reacquire the target row by identity before using its current physical bounds."""
         rows, matched = self._resolve_chat_row(target, known_job_titles, observations)
+        if matched is not None and matched.get("is_selected") is True and observations is not None:
+            observations.append("selected")
         if matched is None or matched.get("is_selected") is not False:
             return False, None
         window = self.bound_window
@@ -16711,6 +16713,9 @@ class BossElectronAdapter:
             _, fresh = self._resolve_chat_row(target, known_job_titles, observations)
             if after_recheck is not None and not after_recheck():
                 return False
+            if (fresh is not None and fresh.get("is_selected") is True and observations is not None
+                    and self.bound_window.hwnd == window.hwnd):
+                observations.append("selected")
             if (fresh is None or fresh.get("is_selected") is not False
                     or self.bound_window.hwnd != window.hwnd):
                 return False
@@ -17026,9 +17031,13 @@ class BossElectronAdapter:
                 if fallback_block:
                     return fallback_block
                 clicked |= did_click
+                if (not clicked and not was_selected and row_observations[-1:] == ["selected"]):
+                    # Selection landed after the initial pane snapshot. Verify
+                    # the live unread row and header instead of clicking again.
+                    was_selected = True
                 if not did_click and not was_selected and not retry_coordinate:
                     attempt += 1
-                    if attempt == 1 and row_observations:
+                    if attempt == 1:
                         self._sleep(min(.2, max(.05, float(poll_interval_s))))
                     continue
 
@@ -18963,6 +18972,7 @@ class BossElectronAdapter:
             # Verify send receipt strictly: must observe same conversation + cleared draft + genuine new recruiter bubble
             receipt_started = monotonic_fn()
             deadline = receipt_started + max(0.3, float(receipt_timeout_s))
+            stable_empty_reads = 0
             confirmed = False
             poll_attempts = 0
             receipt_state = "dialog_unavailable"
@@ -19058,6 +19068,9 @@ class BossElectronAdapter:
                             "transcript_changed" if not transcript_ok else
                             "bubble_mismatch" if appended_messages else "bubble_not_visible"
                         )
+                        if (matched_after and not row_refresh and receipt_state == "bubble_not_visible"
+                                and observed_messages == submitted_messages):
+                            stable_empty_reads += 1
                         if not draft_after and (has_appended_receipt or (
                                 not inbound_append and after_exact_recruiter > before_exact_recruiter)):
                             if row_refresh:
@@ -19121,6 +19134,11 @@ class BossElectronAdapter:
                     # One slow UIA read can exhaust the entire timeout. Give
                     # the renderer another read, without submitting again.
                     if monotonic_fn() >= deadline and poll_attempts >= 2:
+                        # On slow machines two reads can both return the original
+                        # transcript. Allow one last observation, never a re-submit.
+                        if (poll_attempts == stable_empty_reads == 2 and float(receipt_timeout_s) >= 5
+                                and monotonic_fn() - receipt_started < 15):
+                            continue
                         break
             except Exception as exc:
                 if confirmed:
@@ -21823,6 +21841,15 @@ def extract_current_chat_dialog(
             sent_state = "unknown"
 
         if role == "system" and not (attachment or exchange):
+            # A static free-reply entitlement banner may follow the candidate's
+            # bubble. Never strip a general cost warning, recall or request.
+            if (not {"item-friend", "item-myself"}.intersection(all_cls)
+                    and re.fullmatch(
+                        r"(?:该职位[是为]集招职位[，,]?回复需消耗沟通权益[。.]?)?"
+                        r"(?:该牛人通过企业VIP曝光职位(?:对|向)您发起(?:沟通|咨询|招呼|求职|会话)[，,。]?)?"
+                        r"(?:使用)?企业VIP回复[，,]?本条消息不消耗权益[。.]?",
+                        re.sub(r"\s+", "", body), re.I)):
+                continue
             # Keep a diagnostic signal for notice-only dialogs without changing
             # the outbox's sequence or adding a new kind to its wire format.
             system_notices.append({"role": "system", "kind": "system", "text": ""})

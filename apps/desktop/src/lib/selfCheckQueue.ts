@@ -1,4 +1,20 @@
-import type { SelfCheckProgressEvent, SelfCheckProgressItem } from '../types/ipc';
+import type { BossPublishedJobsResult, SelfCheckProgressEvent, SelfCheckProgressItem } from '../types/ipc';
+
+export function refreshedJobCheck(previous: SelfCheckProgressEvent | null, result: BossPublishedJobsResult) {
+  if (!previous || previous.running || !result.ok || !result.jobs?.length ||
+      result.total_count !== result.jobs.length || !previous.items.some(i => i.id === 'boss_published_jobs')) return null;
+  const partial = Boolean(result.partial || result.paging?.complete === false ||
+    (result.paging?.expected_rows && result.paging.expected_rows !== result.jobs.length));
+  const items = previous.items.map(item => {
+    if (item.id !== 'boss_published_jobs') return item;
+    const unverified = Boolean(result.scope_unverified);
+    const suffix = unverified ? '，账号待核实' : partial ? '，总数待核对' : '';
+    return { ...item, status: 'passed' as const, scope_unverified: unverified, jobs_partial: partial,
+      detail: `已读取 ${result.jobs.length} 个本机岗位${suffix}` };
+  });
+  const complete = items.every(checkItemComplete);
+  return { ...previous, items, complete, ok: complete || previous.ok, published_jobs: result.jobs };
+}
 
 // Progress snapshots and push notifications share one per-request sequence.
 // A result (including an error) closes that request even if a poll is still in flight.

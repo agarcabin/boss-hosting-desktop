@@ -42,6 +42,55 @@ class BackgroundReview(unittest.TestCase):
         ticks = iter((0., 1., 2., 3., 4., 5., 6., 7., 8., 9.))
         self.loop._monotonic = lambda: next(ticks)
 
+    def test_replaced_dialog_must_clear_twice_without_acting_on_replacement(self):
+        replacement = NS(CurrentAutomationId="boss-dynamic-dialog-changing")
+        self.a.probe_resume_dialog = Mock(side_effect=[self.dialog, replacement, replacement, None, None])
+        self.a.extract_resume_overlay = Mock(return_value=self.ov)
+        self.assertFalse(self.loop._close_resume_overlay(self.ov))
+        self.assertEqual(self.loop._pending_close_hold, "replaced")
+        self.assertTrue(self.loop._recover_stuck_before_retry(self.card))
+        self.assertEqual(self.a.probe_resume_dialog.call_count, 5)
+        self.assertIsNone(self.loop._pending_close)
+        self.io.fallback.assert_called_once()
+        self.io.mask.assert_not_called()
+        self.io.esc.assert_not_called()
+
+    def test_replaced_dialog_still_visible_never_authorizes_close_or_retry(self):
+        self.loop._stuck_resume = self.ov
+        self.loop._pending_close_hold = "replaced"
+        self.a.probe_resume_dialog = Mock(return_value=NS(CurrentAutomationId="other"))
+        self.assertFalse(self.loop._recover_stuck_before_retry(self.card))
+        self.assertFalse(self.io.mock_calls)
+
+    def test_foreground_escape_rebinds_instead_of_sending_again(self):
+        self.staged(self.ov, [None, None])
+        self.io.fallback.side_effect = lambda *a, **k: be._close_step("esc:foreground:queued") or True
+        self.assertTrue(self.loop._close_resume_overlay(self.ov))
+        self.io.fallback.assert_called_once()
+        self.io.esc.assert_not_called()
+        self.io.mask.assert_not_called()
+
+    def test_close_zoom_only_restores_same_foreground_window_without_user_input(self):
+        from hosting_sidecar.window_zoom import watch_resume_close, Frame
+        win = NS(pid=1, hwnd=22)
+        boss = NS(bound_window=win, bound_state="workbench_ready")
+        original = Frame(22, 1, True, (0, 0, 800, 600), 4, 168)
+        smaller = replace(original, zoomed=False, rect=(20, 20, 720, 550))
+        for after, foreground, tick, allowed in (
+                (smaller, 22, 8, True), (smaller, 22, 9, False), (smaller, 23, 8, False),
+                (replace(smaller, monitor=5), 22, 8, False), (None, 22, 8, False),
+                (original, 22, 8, False)):
+            native = Mock()
+            native.api.GetForegroundWindow.return_value = 22
+            native.api.GetLastInputInfo.side_effect = lambda ref: ref._obj.__setitem__(1, value) or True
+            native.sample.side_effect = [original, after]
+            value = 8
+            check = watch_resume_close(boss, native=native)
+            native.api.GetForegroundWindow.return_value = foreground
+            value = tick
+            check(lambda: True)
+            self.assertEqual(native.restore.called, allowed)
+
     def test_missing_identity_then_double_clear(self):
         self.staged(replace(self.ov, native_geek_id=""), [None, None])
         with patch("uia_metrics.record") as record:

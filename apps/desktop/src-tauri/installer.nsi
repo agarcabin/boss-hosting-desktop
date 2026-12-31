@@ -350,7 +350,7 @@ Function .onInit
         StrCpy $INSTDIR "$PROGRAMFILES\${PRODUCTNAME}"
       ${EndIf}
     !else if "${INSTALLMODE}" == "currentUser"
-      StrCpy $INSTDIR "$LOCALAPPDATA\${PRODUCTNAME}"
+      StrCpy $INSTDIR "$LOCALAPPDATA\Programs\${PRODUCTNAME}"
     !endif
 
     Call RestorePreviousInstallLocation
@@ -714,8 +714,33 @@ Function RestorePreviousInstallLocation
   ${EndIf}
 
   ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
-  StrCmp $PreviousInstallDir "" +2 0
+  ; A stale directory preference (especially the Desktop) is not an upgrade.
+  ${If} $PreviousInstallDir != ""
+  ${AndIf} $PreviousInstallDir != "$DESKTOP"
+  ${AndIf} $PreviousInstallDir != "$DESKTOP\"
+  ${AndIf} ${FileExists} "$PreviousInstallDir\${MAINBINARYNAME}.exe"
+  ${AndIf} ${FileExists} "$PreviousInstallDir\uninstall.exe"
     StrCpy $INSTDIR $PreviousInstallDir
+    Return
+  ${EndIf}
+  StrCpy $PreviousInstallDir ""
+  !if "${INSTALLMODE}" == "currentUser"
+    Push $0
+    System::Call 'kernel32::GetDriveTypeW(w "D:\") i.r0'
+    ${If} $0 == 3
+      ClearErrors
+      CreateDirectory "D:\Programs"
+      ${IfNot} ${Errors}
+        GetTempFileName $0 "D:\Programs"
+        ${IfNot} ${Errors}
+          Delete "$0"
+          StrCpy $INSTDIR "D:\Programs\${PRODUCTNAME}"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    ClearErrors
+    Pop $0
+  !endif
 FunctionEnd
 
 Function Skip

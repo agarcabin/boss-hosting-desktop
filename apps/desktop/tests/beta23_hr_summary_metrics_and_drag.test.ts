@@ -477,7 +477,7 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
       const panelHtml = renderToStaticMarkup(
         createElement(BossJobMappingPanel, {
           platformStatus: makePlatformStatus(),
-          catalog: { items: [] },
+          catalog: { items: [{ company_id: 1, company_name: '合成企业', company_code: 'demo', company_color: '#60A493', jobs: [] }] },
           publishedJobs: rawFetched,
           publishedJobsMeta: {
             ok: true,
@@ -495,7 +495,9 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
         }),
       );
       assert.match(panelHtml, /待映射岗位优先显示/);
-      assert.deepEqual([...panelHtml.matchAll(/data-tint="(\d)"/g)].map(m => m[1]), ['0', '1', '2', '3']);
+      assert.deepEqual([...panelHtml.matchAll(/--company-color:(#[0-9A-F]{6})/g)].map(m => m[1]).sort(),
+        ['#60A493', '#60A493', '#60A493', '#95A6B6']);
+      assert.doesNotMatch(panelHtml, /data-tint=/);
       assert.doesNotMatch(panelHtml, /本机企业|示例公司|示例市|5-6K/);
       assert.match(panelHtml, /看过我 34，沟通过 29，感兴趣 0/);
       assert.match(panelHtml, /刷新本地岗位.*刷新云端岗位.*手动添加岗位/s);

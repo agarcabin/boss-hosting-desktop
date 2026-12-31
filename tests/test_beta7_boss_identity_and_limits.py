@@ -62,8 +62,8 @@ class PublishedJobsTests(unittest.TestCase):
     def test_saved_alias_syncs_once_and_duplicate_names_are_not_sent_to_title_only_api(self):
         platform = Mock(is_authenticated=True, offline_mode=False, is_guest=False)
         platform.daily_mappings_list.return_value = [
-            {"boss_published_title": "合成设备维护...", "company_id": 11, "job_id": 21},
-            {"boss_published_title": "合成同名岗", "company_id": 12, "job_id": 22},
+            {"boss_published_title": "合成设备维护...", "company_id": 11, "job_id": 21, "boss_account_label": "合成账号"},
+            {"boss_published_title": "合成同名岗", "company_id": 12, "job_id": 22, "boss_account_label": "合成账号"},
         ]
         service = SidecarServer.__new__(SidecarServer)
         service.platform_client = platform
@@ -73,12 +73,39 @@ class PublishedJobsTests(unittest.TestCase):
             {"title": "合成同名岗", "boss_job_id": "demoC"},
         ], [{"title": "合成设备维护技术岗", "boss_job_id": "demoA"}])
         service._sync_mapped_job_metrics_batch(rows, account_label="合成账号")
+        platform.sync_daily_mappings_batch.assert_not_called()
+        for row in rows:
+            row.update(viewed_me_count=row.get("viewed_me_count") or 1, chatted_count=1, interested_count=0)
+        service._sync_mapped_job_metrics_batch(rows, account_label="合成账号")
         records = platform.sync_daily_mappings_batch.call_args.args[0]
         self.assertEqual([(r["boss_published_title"], r["job_id"], r["viewed_me_count"]) for r in records],
                          [("合成设备维护...", 21, 4)])
 
 
 class CoworkerHistoryTests(unittest.TestCase):
+    def test_late_first_record_requires_same_candidate_and_explicit_evidence(self):
+        def panel(entries, identity="sample-A"):
+            return be.ResumeOverlay(None, "合成浮层", {}, native_geek_id=identity,
+                                    coworker_tab=Node(be.CT_TAB_ITEM, name="同事沟通进度"),
+                                    coworker_records_raw=entries, coworker_texts=[], sidebar_texts=[])
+        loop = egl.ElectronGreetingLoop.__new__(egl.ElectronGreetingLoop)
+        loop.rules, loop.job_cfg, loop._coworker_reader = {}, {}, None
+        loop._clock = lambda: datetime(2026, 12, 12, 3, tzinfo=timezone.utc)
+        loop._monotonic = lambda: 0.
+        loop._interruptible_sleep, loop._pre_action_gate = Mock(), Mock()
+        loop.config = SimpleNamespace(strict_coworker_require_tab=False)
+        loop.boss = Mock()
+        old = [["向Ta发起沟通", "2026-12-01 09:02"]]
+        empty = panel([])
+        empty.coworker_texts = ["暂无同事沟通记录"]
+        for fresh, expected in ((panel(old), "continue"), (panel(old, "sample-B"), "review"),
+                                (panel([["向Ta发起沟通", "2026-12-11 08:00"]]), "skip"),
+                                (empty, "review"), (None, "review")):
+            loop.boss.extract_resume_overlay.return_value = fresh
+            result = loop._evaluate_coworker(panel([["向Ta发起沟通"]]))
+            self.assertEqual(result["action"], expected, result)
+        loop.boss.dispatch_action.assert_not_called()
+
     def test_first_record_only_judges_without_clicking_more_or_requiring_full_scroll(self):
         now = datetime(2026, 12, 12, 3, tzinfo=timezone.utc)
         old, older, boundary = "2026-12-02 09:26", "2026-12-01 10:30", "2026-12-05 11:00"
@@ -175,6 +202,7 @@ class ChatLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             platform = _FakePlatformForReply()
+            platform.candidate_name_scope = lambda: "synthetic-platform-owner"
             controller = ear.ElectronAutoReplyController(
                 boss_adapter=adapter, anomaly_monitor=am.AnomalyMonitor(boss_adapter=adapter),
                 platform_client=platform, config_provider=_make_test_provider(root),
@@ -291,7 +319,8 @@ class ChatLayoutTests(unittest.TestCase):
                 on_log=lambda _level, message: logs.append(message),
             )
             result = controller.process_unread_round()
-            self.assertEqual([(r["action"], r["reason"]) for r in result["outcomes"]], [("manual", "missing_job_title")])
+            self.assertEqual([(r["action"], r["reason"]) for r in result["outcomes"]], [("skipped", "missing_job_title")])
+            self.assertTrue(result["outcomes"][0]["technical_skip"])
             self.assertEqual(platform.kb_queries, [])
             self.assertEqual(state["submit_clicks"], 0)
             diagnostics = [
@@ -325,7 +354,8 @@ class ChatLayoutTests(unittest.TestCase):
                 on_log=lambda _level, message: logs.append(message),
             )
             result = controller.force_reply_current_dialog()
-            self.assertEqual((result["action"], result["reason"]), ("manual", "ambiguous_job_title"))
+            self.assertEqual((result["action"], result["reason"]), ("skipped", "ambiguous_job_title"))
+            self.assertFalse(result["ok"])
             self.assertEqual(platform.kb_queries, [])
             self.assertEqual(state["submit_clicks"], 0)
             dialog_log, mapping = [

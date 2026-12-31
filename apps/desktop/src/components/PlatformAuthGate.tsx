@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Check,
   ChevronDown,
   Cloud,
   ExternalLink,
@@ -60,7 +61,7 @@ export function PlatformAuthGate({
   status,
   standalone = false,
   connectionPending = false,
-  appVersion = '1.6.115',
+  appVersion = '1.6.116',
   releaseChannel = appVersion.includes('-beta') ? 'beta' : 'stable',
   onAuthenticated,
   onEnterOffline,
@@ -133,10 +134,23 @@ export function PlatformAuthGate({
   ]);
 
   const [forgotten, setForgotten] = useState<string[]>([]);
+  const [accountsOpen, setAccountsOpen] = useState(false);
+  const pickerRef = useRef<HTMLDivElement>(null);
+  const pickerButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!accountsOpen) return;
+    if (formDisabled) { setAccountsOpen(false); return; }
+    const dismiss = (event: PointerEvent) => {
+      if (!pickerRef.current?.contains(event.target as Node)) setAccountsOpen(false);
+    };
+    document.addEventListener('pointerdown', dismiss);
+    return () => document.removeEventListener('pointerdown', dismiss);
+  }, [accountsOpen, formDisabled]);
   const recentAccounts = prefs?.recent_accounts ?? (prefs?.saved_username ? [prefs] : []).map(p => ({
     username: p.saved_username, has_saved_password: p.has_saved_password,
   }));
   const selectAccount = (name: string, fromMenu = false) => {
+    setAccountsOpen(false);
     const saved = recentAccounts.find(a => a.username === name);
     setUsername(name);
     setPassword('');
@@ -517,7 +531,26 @@ export function PlatformAuthGate({
                   <span className="field-req">*</span>
                 </span>
               </label>
-              <div className="account-picker">
+              <div className="account-picker" ref={pickerRef}
+                onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setAccountsOpen(false); }}
+                onKeyDown={e => {
+                  if (e.key === 'Escape' && accountsOpen) {
+                    e.preventDefault();
+                    setAccountsOpen(false);
+                    pickerButton.current?.focus();
+                  } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setAccountsOpen(true);
+                    const direction = e.key === 'ArrowDown' ? 1 : -1;
+                    requestAnimationFrame(() => {
+                      const options = Array.from(pickerRef.current?.querySelectorAll<HTMLButtonElement>('.account-picker__option') ?? []);
+                      if (!options.length) return;
+                      const index = options.findIndex(option => option === document.activeElement);
+                      options[index < 0 ? (direction > 0 ? 0 : options.length - 1)
+                        : (index + direction + options.length) % options.length].focus();
+                    });
+                  }
+                }}>
               <FocusSafeInput
                 id="platform-username"
                 type="text"
@@ -528,15 +561,25 @@ export function PlatformAuthGate({
                 autoComplete="username"
                 onChange={(e) => selectAccount(e.target.value)}
               />
-              <div className="account-picker__arrow">
+              <button type="button" ref={pickerButton} className="account-picker__arrow"
+                aria-label="切换登录账号" title="切换登录账号" disabled={formDisabled}
+                aria-expanded={accountsOpen} aria-controls={accountsOpen ? 'recent-accounts' : undefined}
+                onClick={() => setAccountsOpen(open => !open)}>
                 <ChevronDown size={17} aria-hidden />
-                <select aria-label="切换登录账号" title="切换登录账号" disabled={formDisabled}
-                  value="" onChange={e => selectAccount(recentAccounts[Number(e.target.value)]?.username ?? '', true)}>
-                  <option value="" disabled>切换登录账号</option>
-                  {recentAccounts.map((a, i) => <option key={a.username} value={i}>{a.username}</option>)}
-                  <option value="-1">使用其他账号</option>
-                </select>
-              </div>
+              </button>
+              {accountsOpen && !formDisabled && (
+                <div id="recent-accounts" className="account-picker__menu" role="group" aria-label="最近登录账号">
+                  {recentAccounts.map(a => (
+                    <button type="button" className="account-picker__option" key={a.username}
+                      aria-current={a.username === username} onClick={() => selectAccount(a.username, true)}>
+                      <span title={a.username}>{a.username}</span>
+                      {a.username === username && <Check size={15} aria-hidden />}
+                    </button>
+                  ))}
+                  <button type="button" className="account-picker__option account-picker__other"
+                    onClick={() => selectAccount('', true)}>使用其他账号</button>
+                </div>
+              )}
               </div>
             </div>
 

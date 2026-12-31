@@ -4967,7 +4967,7 @@ class ElectronAutoReplyController:
 
             return be._find_clickable_node_matching(
                 root, matches, walker=walker, max_nodes=200,
-                control_types=(be.CT_TAB_ITEM, be.CT_BUTTON, be.CT_GROUP, be.CT_LIST_ITEM))
+                control_types=(be.CT_TAB_ITEM, be.CT_BUTTON, be.CT_GROUP, be.CT_LIST_ITEM, be.CT_TEXT))
         except Exception:
             return None
 
@@ -5463,7 +5463,10 @@ class ElectronAutoReplyController:
             name_account = self._read_name_account()
             standalone = trigger == "standalone_poll"
             scan_start = self._monotonic()
-            conversations, pane = self._observe_inbox(known_titles, watch=standalone or not navigated_chat)
+            # Opening Chat can clear the badge before UIA exposes a selected row.
+            # Capture both halves before filtering or scrolling detaches the pane.
+            conversations, pane = self._observe_inbox(
+                known_titles, watch=standalone or not navigated_chat or bool(badge_count))
             if pane.get("reason") == "conversation_account_mismatch":
                 return {"ok": False, "reason": "conversation_account_mismatch", "replied_count": 0}
             pane_row, pane_reason = self._resolve_pane(conversations, pane, name_account)
@@ -5490,6 +5493,25 @@ class ElectronAutoReplyController:
                     conversations, badge_count, known_titles, name_account, platform_session, cancel_check_fn)
                 if failure:
                     return {"ok": False, "replied_count": 0, "navigated_chat": navigated_chat, **failure}
+            if (badge_count and not standalone and not pane_pending and not earlier_skips
+                    and not any(r.get("is_unread") for r in conversations)):
+                # One fresh observation after the list/filter settles. The badge
+                # is a reason to look again, never evidence for a particular row.
+                self._sleep(.35)
+                if cancel_check_fn and (cancel := cancel_check_fn()):
+                    return {"ok": False, "reason": f"cancelled:{cancel}", "replied_count": 0,
+                            "navigated_chat": navigated_chat}
+                alert = self._safety_check()
+                if alert is not None:
+                    return {"ok": False, "reason": f"anomaly:{alert.get('code')}", "active_alert": alert,
+                            "replied_count": 0, "navigated_chat": navigated_chat}
+                if name_account != self._read_name_account() or platform_session != self._platform_reply_session():
+                    return {"ok": False, "reason": "conversation_account_mismatch", "replied_count": 0}
+                conversations, pane = self._observe_inbox(known_titles, watch=True)
+                if pane.get("reason") == "conversation_account_mismatch":
+                    return {"ok": False, "reason": "conversation_account_mismatch", "replied_count": 0}
+                pane_row, pane_reason = self._resolve_pane(conversations, pane, name_account)
+                pane_pending = self._pane_pending(pane_row, pane, platform_session)
             if name_account != self._read_name_account() or platform_session != self._platform_reply_session():
                 return {"ok": False, "reason": "conversation_account_mismatch", "replied_count": 0}
             if name_account:

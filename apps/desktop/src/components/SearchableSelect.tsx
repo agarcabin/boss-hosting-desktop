@@ -3,7 +3,17 @@ import { Check, ChevronDown, Search, X } from 'lucide-react';
 import { filterPinyinItems } from '../lib/pinyin';
 import { ipc } from '../lib/ipc';
 
+// Only accept plain RGB from the catalog. Older cached entries stay neutral.
+export function companyColor(value?: string): string {
+  return value && /^#[0-9a-f]{6}$/i.test(value) ? value : '#95A6B6';
+}
+
+export function CompanyDot({ color }: { color: string }) {
+  return <span className="company-dot" aria-hidden="true" style={{ backgroundColor: companyColor(color) }} />;
+}
+
 export interface SearchableSelectOption {
+  dotColor?: string;
   value: string;
   label: string;
   sublabel?: string;
@@ -239,6 +249,7 @@ export function SearchableSelect({
                 : placeholder
             }
           >
+            {selectedOption?.dotColor && <CompanyDot color={selectedOption.dotColor} />}
             {selectedOption ? selectedOption.label : placeholder}
           </span>
           {selectedOption?.badge && (!compact || selectedOption.badgeTone === 'warn') && (
@@ -337,7 +348,9 @@ export function SearchableSelect({
                     }}
                   >
                     <div className="sselect__option-main">
-                      <span className="sselect__option-label">{opt.label}</span>
+                      <span className="sselect__option-label">
+                        {opt.dotColor && <CompanyDot color={opt.dotColor} />}{opt.label}
+                      </span>
                       {opt.sublabel && (
                         <span className="sselect__option-sub">{opt.sublabel}</span>
                       )}

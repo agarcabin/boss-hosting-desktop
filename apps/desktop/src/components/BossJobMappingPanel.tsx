@@ -5,7 +5,6 @@ import {
   ChevronDown,
   BookOpen,
   Briefcase,
-  Building2,
   CheckCircle2,
   Check,
   Edit3,
@@ -30,7 +29,7 @@ import { mappingWordbookLabel, resolveWordbookVersionText } from '../lib/wordboo
 import { useJobCardSort } from './useJobCardSort';
 import { CollapsibleCard } from './CollapsibleCard';
 import { FocusSafeInput } from './FocusSafeField';
-import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
+import { SearchableSelect, companyColor, CompanyDot, type SearchableSelectOption } from './SearchableSelect';
 import { WordbookVersionNotice } from './WordbookVersionNotice';
 
 export interface FollowupTriggerSettings {
@@ -452,6 +451,7 @@ function MappingEditor({
       companies.map((comp) => ({
         value: String(comp.company_id),
         label: comp.company_name,
+        dotColor: companyColor(comp.company_color),
         sublabel: `${comp.city ? `${comp.city} · ` : ''}${comp.jobs.length} 个可选岗位`,
         keywords: [comp.company_code, comp.city].filter(Boolean),
       })),
@@ -465,6 +465,7 @@ function MappingEditor({
         comp.company_id,
         comp.jobs.map((job: SelectorJobItem) => ({
           value: String(job.job_id),
+          dotColor: companyColor(comp.company_color),
           label: job.title,
           sublabel: [job.salary_structure || job.work_location,
             job.status === 'paused' && job.wordbook && resolveWordbookVersionText(job.wordbook, ''),
@@ -1113,6 +1114,7 @@ function MappingEditor({
                 const editing = picker?.key === bJob.key ? picker : null;
                 const { company: selectedCloudComp, job: selectedCloudJob, hasBook, hasKnowledge, pending, label } = mappedJob(draft);
                 const pendingJob = editing && mappedJob(editing);
+                const tint = companyColor((editing ? pendingJob?.company : selectedCloudComp)?.company_color);
                 const jobOpts = editing?.companyId != null ? jobOptionsByCompany.get(editing.companyId) ?? [] : [];
                 const subtitleParts = ambiguous ? [bJob.city, bJob.salary].filter(Boolean) : [];
                 const hasMetrics =
@@ -1132,7 +1134,8 @@ function MappingEditor({
                 const targetInputId = `${idPrefix}-target-${encodeURIComponent(bJob.key)}`;
                 return (
                   <div key={bJob.key} id={idPrefix + '-job-' + encodeURIComponent(bJob.key)} tabIndex={-1}
-                      data-job-key={bJob.boss_job_key || bJob.key} data-tint={idx % 6}
+                      data-job-key={bJob.boss_job_key || bJob.key}
+                      style={{ '--company-color': tint } as React.CSSProperties}
                     className={`boss-map-row${mapped ? '' : ' is-pending'}${editing ? ' is-editing' : ''}`}>
                     <div className={editingTitleKey === bJob.key ? "boss-map-row__head editing-name" : "boss-map-row__head"}>
                       <div className="boss-map-row__title-line">
@@ -1176,7 +1179,7 @@ function MappingEditor({
                     {saved && (
                       <div className="boss-map-row__pair">
                         {!mapped && <span>上次映射</span>}
-                        <span title={'企业 · ' + mappedCompany}><Building2 size={12} aria-hidden="true" />
+                        <span title={'企业 · ' + mappedCompany}><CompanyDot color={companyColor(selectedCloudComp?.company_color)} />
                           <span>{mappedCompany}</span>
                         </span>
                         <span title={'岗位 · ' + mappedPosition}><Briefcase size={12} aria-hidden="true" />

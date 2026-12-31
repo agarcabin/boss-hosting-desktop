@@ -162,6 +162,9 @@ class JobAgreement(unittest.TestCase):
             nonlocal clock
             duration, outcome = next(actions)
             self.assertTrue(options["startup"])
+            if outcome == "filter_timeout":
+                options["on_trace"]("+7812ms filter ready=True changed=True selected=False open_count=None")
+                outcome = TimeoutError
             self.assertLessEqual(clock + options["timeout"], limit)
             if outcome is TimeoutError:
                 clock += options["timeout"]
@@ -173,6 +176,13 @@ class JobAgreement(unittest.TestCase):
         with patch("hosting_sidecar.server.time.monotonic", side_effect=lambda: clock):
             result, calls = harness.fetch(worker)
         return result, calls, harness.s
+
+    def test_timeout_just_after_filter_change_rechecks_same_window(self):
+        data = startup.full()
+        result, calls, _ = self.startup_plan((9, "filter_timeout"), (4, data))
+        self.assertEqual(result["job_readers"], ["uia_initial", "uia_recheck"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(calls[0]["startup_window"], calls[1]["startup_window"])
 
     def test_startup_slow_comparable_uia_uses_msaa_instead_of_ocr(self):
         result, calls, server = self.startup_plan((6.8, self.uia), (4, self.msaa))

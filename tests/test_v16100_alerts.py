@@ -33,6 +33,16 @@ class AlertTests(unittest.TestCase):
         self.ctrl._on_log = lambda level, msg: s.log(level, "auto_reply", msg)
         self.enterContext(patch.object(server, "threading", SimpleNamespace(Thread=InlineThread)))
 
+    def test_coworker_alert_carries_only_allowlisted_evidence(self):
+        for detail in ("panel_unavailable", "unknown_detail", "time_unreadable"):
+            self.s.log("warning", "electron_greeting_loop",
+                       f"已跳过当前候选人 coworker_detail={detail} skip_issue=coworker_incomplete")
+        self.assertEqual(len(self.reports), 2)
+        self.assertEqual(self.reports[0]["context_json"]["coworker_detail"], "panel_unavailable")
+        self.assertEqual(self.reports[1]["context_json"]["coworker_detail"], "time_unreadable")
+        self.assertEqual(len(self.reports[1]["context_json"]["trigger_times"]), 3)
+        self.assertNotIn("unknown_detail", str(self.reports))
+
     def test_open_failure_not_counted_twice_even_when_handoff_precedes_skip(self):
         f = self.fixture
         f.boss.open_chat_conversation = Mock(return_value={

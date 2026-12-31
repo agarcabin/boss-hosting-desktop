@@ -88,6 +88,40 @@ class NativeZoom:
             return "requested" if sent else "unconfirmed"
 
 
+def watch_resume_close(boss, *, native=None, clock=time.monotonic):
+    """Return a one-shot check for a foreground Escape restoring a maximized window."""
+    if native is None:
+        if os.name != "nt" or not isinstance(getattr(boss, "backend", None), Win32BossBackend):
+            return None
+        native = NativeZoom()
+    win = boss.bound_window
+    before = native.sample(win) if win else None
+    if not before or not before.zoomed or native.api.GetForegroundWindow() != before.hwnd:
+        return None
+
+    def input_tick():
+        info = (w.DWORD * 2)(8, 0)
+        return info[1] if native.api.GetLastInputInfo(c.byref(info)) else None
+
+    started, tick = clock(), input_tick()
+
+    def recover(permitted):
+        def unchanged():
+            current = boss.bound_window
+            return (current and (current.hwnd, current.pid) == (before.hwnd, before.pid)
+                    and boss.bound_state == "workbench_ready" and clock() - started <= 6
+                    and native.api.GetForegroundWindow() == before.hwnd
+                    and tick is not None and input_tick() == tick and permitted())
+
+        after = native.sample(win)
+        if (after and not after.zoomed and (after.monitor, after.dpi) == (before.monitor, before.dpi)
+                and unchanged()):
+            return native.restore(boss, after, unchanged)
+        return None
+
+    return recover
+
+
 class HostingZoomGuard:
     def __init__(self, log, *, native=None, clock=time.monotonic):
         self.log, self.native, self.clock = log, native, clock

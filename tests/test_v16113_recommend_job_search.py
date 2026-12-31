@@ -115,6 +115,27 @@ class RecommendationSearch(unittest.TestCase):
                 self.assertEqual(res["status"], "blocked", res)
                 self.assertEqual(a.writes, [TITLE[:7], ""])
 
+    def test_stable_single_result_clipping_only_the_company(self):
+        clipped = TARGET.replace("示例企业", "合成示例企业...")
+        a = Menu()
+        a.results = [clipped]
+        self.assertEqual(a.search()["status"], "matched")
+        self.assertEqual(a.writes, [TITLE[:7]])
+        self.assertGreaterEqual(a._sleep.call_count, 2)
+        for labels, kwargs in (([clipped], dict(company="合成示例企业")),
+                               ([clipped], dict(city="其他市")), ([clipped, TARGET], {}),
+                               ([clipped.replace("示例城", "示例城…")], {})):
+            a = Menu()
+            a.results = labels
+            self.assertEqual(a.search(**kwargs)["status"], "blocked")
+
+    def test_transient_incomplete_result_does_not_clear_query(self):
+        a = Menu()
+        a.results = [TITLE]
+        a._sleep.side_effect = lambda _: a.display([TARGET]) if a._sleep.call_count == 2 else None
+        self.assertEqual(a.search()["status"], "matched")
+        self.assertEqual(a.writes, [TITLE[:7]])
+
     def test_no_match_restores_only_owned_text_and_a_live_list(self):
         for results in ([], [TARGET.replace(TITLE, TITLE+"乙")]):
             a = Menu()

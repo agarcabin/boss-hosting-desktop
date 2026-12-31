@@ -9,7 +9,7 @@ from test_beta13_dialog_identity import _FakeClock, _MockUiaNode
 
 
 class DetachedReceiptTests(unittest.TestCase):
-    def exercise(self, *, mode="missing", history=False, delay=0, multiple=False, timeout=None):
+    def exercise(self, *, mode="missing", history=False, delay=0, multiple=False, timeout=None, read_cost=0):
         clock = _FakeClock()
         backend = SimpleNamespace(click_chat_point_direct=Mock())
         adapter = be.BossElectronAdapter(backend=backend, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic)
@@ -49,6 +49,7 @@ class DetachedReceiptTests(unittest.TestCase):
                 if mode == "before_submit" and self.writes:
                     return dict(before, selected_row_id="", draft=draft)
                 return dict(before, draft=draft)
+            clock.sleep(read_cost)
             age = clock.now - self.clicks[0][0]
             self.observations.append(age)
             i = len(self.observations)
@@ -91,6 +92,14 @@ class DetachedReceiptTests(unittest.TestCase):
         self.assertEqual(len(self.clicks), 0 if mode == "before_submit" else 1)
         self.assertEqual(self.writes, [text])
         return out
+
+    def test_two_slow_stable_reads_allow_exactly_one_more_observation(self):
+        for delay in (13, 60):
+            result = self.exercise(mode="stable", history=True, delay=delay, read_cost=6.25)
+            self.assertEqual(len(self.observations), 3, result)
+            self.assertEqual(result["ok"], delay == 13)
+            if delay == 60:
+                self.assertTrue(result["pending_verification"])
 
     def test_two_stable_samples_with_exchange_anchor_or_history(self):
         for history in (False, True):

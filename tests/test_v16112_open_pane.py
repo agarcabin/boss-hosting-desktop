@@ -47,6 +47,44 @@ class OpenPaneTests(unittest.TestCase):
         self.assertFalse(self.boss.opened_conv_ids)
         self.query.assert_not_called()
 
+    def combined_round(self):
+        self.boss.ensure_chat_page = Mock(return_value=dict(ok=True, navigated=True, previous_module="recommend"))
+        self.boss.read_unread_chat_badge = Mock(return_value=1)
+        return self.ctrl.process_unread_round(trigger="after_candidate:unread_badge=1")
+
+    def test_combined_badge_consumed_on_entry_and_long_preview(self):
+        self.incoming("您好，想了解一下这个岗位的具体工作地点和时间")
+        self.row["preview"] = self.row["preview"][:15] + "..."
+        self.assertEqual(self.combined_round()["replied_count"], 1)
+        self.assertEqual(self.combined_round()["replied_count"], 0)
+        self.assertEqual(len(self.boss.sent_batches), 1)
+
+    def test_free_vip_explanation_does_not_mask_incoming_text(self):
+        from test_beta11_auto_reply_identity import Node, Walker
+        for notice, blocked in (("使用企业VIP回复，本条消息不消耗权益", False),
+                                ("该职位是集招职位，回复需消耗沟通权益。", True),
+                                ("对方撤回了一条消息", True)):
+            doc = Node(be.CT_DOCUMENT, children=[
+                Node(be.CT_GROUP, class_name="message-item item-friend", name="想了解工作时间"),
+                Node(be.CT_GROUP, class_name="message-item item-system", name=notice),
+                Node(be.CT_EDIT, class_name="boss-chat-editor-input")])
+            walker = Walker()
+            dialog = be.extract_current_chat_dialog(walker.link(doc), walker=walker)
+            self.assertTrue(dialog["messages"])
+            self.assertEqual(be.chat_ends_with_notice(dialog), blocked, notice)
+
+    def test_combined_badge_waits_for_pane(self):
+        read = self.boss.read_current_chat_dialog
+        read.side_effect = lambda **kw: ({} if read.call_count == 1 else deepcopy(self.d))
+        result = self.combined_round()
+        self.assertEqual(result["replied_count"], 1, result)
+
+    def test_badge_alone_never_authorizes_reply(self):
+        self.boss.read_current_chat_dialog.return_value = {}
+        self.assertEqual(self.combined_round()["replied_count"], 0)
+        self.assertEqual(self.boss.read_current_chat_dialog.call_count, 2)
+        self.assert_idle()
+
     def test_unique_header_and_preview_recheck_then_reply_once(self):
         prior = deepcopy(self.d)
         read = self.boss.read_current_chat_dialog

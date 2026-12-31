@@ -79,6 +79,7 @@ import { formatRecordReason } from '../lib/recordReasons';
 import {
   acceptsCheckProgress,
   checkItemComplete,
+  refreshedJobCheck,
   createActiveVisualQueue,
   createSettledVisualQueue,
   deriveVisualSelfCheckItems,
@@ -991,6 +992,8 @@ export function HostingTab({
 
   const handleFetchPublishedJobs = async () => {
     if (isRunning) return;
+    const previous = latestBackendSelfCheckRef.current;
+    const revision = stopRevision.current;
     setBusyAction('fetch_jobs');
     try {
       const res = await ipc.bossFetchPublishedJobs({
@@ -1002,7 +1005,22 @@ export function HostingTab({
         return;
       }
       const { jobs: list, ...meta } = res;
+      if (activeCheckRef.current || previous !== latestBackendSelfCheckRef.current || revision !== stopRevision.current) return;
       onPublishedJobsChange(list || [], meta);
+      const next = refreshedJobCheck(previous, res);
+      if (next) {
+        latestBackendSelfCheckRef.current = next;
+        setSelfCheckProgress(next);
+        setVisualQueue(createSettledVisualQueue(next.items));
+        const updated = next.items.find(item => item.id === 'boss_published_jobs')!;
+        setSelfCheck(prev => prev ? {
+          ...prev, check_items: next.items, published_jobs: list, published_jobs_meta: meta,
+          items: prev.items.map(it => it.key === updated.id || it.id === updated.id
+            ? { ...it, status: checkItemComplete(updated) ? 'pass' : 'warn', light_status: updated.status,
+                detail: updated.detail, action: checkItemComplete(updated) ? undefined : it.action }
+            : it),
+        } : prev);
+      }
       if (isPlatformOnline && !isGuestOnline) {
         const cfgSnap = await ipc.platformJobConfigsGet().catch(() => null);
         if (cfgSnap?.ok && Array.isArray(cfgSnap.items)) {

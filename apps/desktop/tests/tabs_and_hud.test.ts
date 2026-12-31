@@ -2,6 +2,22 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { refreshedJobCheck, checkItemComplete } from '../src/lib/selfCheckQueue.ts';
+
+it('refresh replaces the job error alone and preserves pending scope and monthly checks', () => {
+  const job = { id: 'boss_published_jobs', status: 'failed', detail: 'timeout' };
+  const month = { id: 'monthly_data', status: 'passed', monthly_outcome: 'skipped' };
+  const prior = { running: false, ok: false, items: [job, month] };
+  const res = { ok: true, jobs: [{}, {}, {}], total_count: 3 };
+  const next = refreshedJobCheck(prior, res);
+  assert.ok(checkItemComplete(next.items[0]));
+  assert.equal(next.items[1], month);
+  assert.equal(next.complete, false);
+  for (const extra of [{ partial: true }, { scope_unverified: true }, { paging: { expected_rows: 4 } }])
+    assert.ok(!checkItemComplete(refreshedJobCheck(prior, { ...res, ...extra }).items[0]));
+  assert.equal(refreshedJobCheck(prior, { ...res, ok: false }), null);
+  assert.equal(refreshedJobCheck({ ...prior, running: true }, res), null);
+});
 
 const DESKTOP_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -69,7 +85,7 @@ describe('0.0.1-beta.3 four-tab layout and top floating HUD bar contract', () =>
     const conf = JSON.parse(
       fs.readFileSync(path.join(DESKTOP_ROOT, 'src-tauri', 'tauri.conf.json'), 'utf8'),
     );
-    assert.equal(conf.version, '1.6.115');
+    assert.equal(conf.version, '1.6.116');
     const hudWin = conf.app.windows.find((w: { label?: string }) => w.label === 'hud_bar');
     assert.ok(hudWin, 'tauri.conf.json must define hud_bar window');
     assert.equal(hudWin.alwaysOnTop, true);

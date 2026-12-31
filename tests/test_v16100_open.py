@@ -95,6 +95,22 @@ class OpenRowTests(TestCase):
         self.case.ctrl._execute_dialog_reply.assert_called_once()
         self.case.ctrl._write_skip_handoff.assert_not_called()
 
+    def test_target_selected_during_row_recheck_verifies_pane_without_click(self):
+        selected = dict(self.unread, is_selected=True)
+        self.adapter.scan_chat_conversations = Mock(side_effect=[[self.unread], [selected], [selected]])
+        self.adapter.read_current_chat_dialog.side_effect = [self.empty, self.pane]
+        result = self.adapter.open_chat_conversation(self.target)
+        self.assertTrue(result["ok"], result)
+        self.adapter.dispatch_action_once.assert_not_called()
+
+    def test_selected_during_scan_but_selection_lost_does_not_authorize_pane(self):
+        selected = dict(self.unread, is_selected=True)
+        self.adapter.scan_chat_conversations = Mock(side_effect=[[selected], [self.other], [self.other]])
+        self.adapter.read_current_chat_dialog.side_effect = [self.empty, self.pane]
+        result = self.adapter.open_chat_conversation(self.target)
+        self.assertFalse(result["ok"])
+        self.adapter.dispatch_action_once.assert_not_called()
+
     def test_unknown_badge_after_partial_scan_is_not_zero(self):
         self.adapter.read_unread_chat_badge.side_effect = be.BossElectronError("chat_badge_unavailable")
         self.adapter.scan_chat_conversations = Mock(return_value=[self.other])

@@ -55,11 +55,16 @@ def _rows(menu, walker, edit, footer):
         texts.sort(key=lambda n: be._element_bounds(n)["x"])
         label = "".join(be._element_name(n) for n in texts).strip()
         title, company, city = _parts(label)
-        complete = (bool(title and company and city) and "…" not in label and "..." not in label
+        valid = (bool(title and company and city)
                     and not be.is_closed_job_title(label) and not be.is_closed_job_title(title)
                     and not re.search("待开放|审核中|审核失败|审核未通过|已暂停", label))
+        complete = valid and "…" not in label and "..." not in label
+        clipped_company = (inside and valid and bool(re.fullmatch(r"[^….]{3,}(?:…+|\.\.\.)", company))
+                           and not re.search(r"…|\.\.\.", title + city)
+                           and bool(be._BOSS_SALARY_RE.search(label)))
         result.append(dict(element=row, label=label, bounds=box, title=title, company=company,
-                           city=city, selectable=inside and complete, source="popup_value"))
+                           city=city, selectable=inside and complete, clipped_company=clipped_company,
+                           source="popup_value"))
     return result
 
 
@@ -317,8 +322,10 @@ def search_job(adapter, target, *, guard, company="", city=""):
     owned = _OwnedQuery(_window_key(adapter), origin["owner"], term, time.monotonic() + 45)
     adapter._owned_job_query = owned
     reason = "no_result"
+    previous_clipped = None
     try:
         for _ in range(5):
+            prior, previous_clipped = previous_clipped, None
             sleep(.23)
             if not guard():
                 adapter._owned_job_query = None
@@ -333,10 +340,14 @@ def search_job(adapter, target, *, guard, company="", city=""):
                 continue
             owned.observed = True
             matches = [r for r in state["rows"] if _key(r["title"]) == _key(title)]
-            if any(not row["selectable"] and _key(be.clean_boss_job_title(row["title"])[0]) == _key(title)
+            # BOSS shortens the company even when the full job title is visible.
+            # Never infer an employer from a prefix or accept an ambiguous menu.
+            clipped = (len(state["rows"]) == len(matches) == 1 and not company
+                       and matches[0].get("clipped_company"))
+            if not clipped and any(not row["selectable"] and _key(be.clean_boss_job_title(row["title"])[0]) == _key(title)
                    for row in state["rows"]):
                 reason = "identity_conflict"
-                break
+                continue
             if len(matches) > 1:
                 reason = "ambiguous"
                 break
@@ -346,10 +357,15 @@ def search_job(adapter, target, *, guard, company="", city=""):
                 continue
             if matches:
                 row = matches[0]
-                if (not row["selectable"] or (company and _key(row["company"]) != _key(company))
+                if ((not clipped and not row["selectable"]) or (company and _key(row["company"]) != _key(company))
                         or (city and _key(row["city"]) != _key(city))):
                     reason = "identity_conflict"
-                    break
+                    continue
+                if clipped:
+                    previous_clipped = row["label"]
+                    if prior != previous_clipped:
+                        reason = "incomplete"
+                        continue
                 if not guard() or state["pattern"].CurrentValue != term:
                     adapter._owned_job_query = None
                     return blocked("input_changed")

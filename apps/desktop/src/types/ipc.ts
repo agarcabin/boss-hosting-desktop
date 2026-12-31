@@ -1302,6 +1302,7 @@ export interface SelectorJobItem {
 }
 
 export interface SelectorCompanyGroup {
+  company_color?: string;
   company_id: number;
   company_code: string;
   company_name: string;
