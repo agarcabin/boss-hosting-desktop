@@ -13,7 +13,7 @@ import {
 import type { ActiveAlert, HostingScheduleStatus, RunStatusResult } from '../types/ipc';
 import { ipc, normalizeHealthAlert, normalizeRunStatus } from '../lib/ipc';
 import { resolveAlertAfterClearEvent } from '../lib/alertProtocol';
-import { formatPauseReason, formatPhaseStep } from '../lib/phaseLabel';
+import { describeInterruption, formatPhaseStep } from '../lib/phaseLabel';
 
 const INITIAL_HUD_RUN: RunStatusResult = {
   phase: 'idle',
@@ -103,9 +103,10 @@ export function describeHud(run: RunStatusResult, alert: ActiveAlert | null, sch
     slot ? (slot.is_tomorrow ? '明日 ' : '今日 ') + slot.start_time + ' ' + verb : '';
   const next = upcoming(plan?.next_slot ?? null, '开始');
   const nextGreet = upcoming(plan?.next_greet ?? null, '打招呼');
-  if (base.isCriticalAlert) return { ...base, detail: title || '需处理', ticker: alert?.title || '请召回主屏处理异常' };
+  const interruption = describeInterruption(run);
+  if (base.isCriticalAlert) return { ...base, detail: interruption?.reason || title || '需处理', ticker: alert?.title || '请召回主屏处理异常' };
   if (run.phase === 'paused') {
-    const reason = formatPauseReason(run.pause_reason).replace(/^已暂停\s*·?\s*/, '');
+    const reason = interruption?.reason;
     return { ...base, detail: reason || title || '等待恢复', ticker: reason ? title : '' };
   }
   if (run.phase === 'stopping') return { ...base, detail: title || '正在收尾', ticker: '' };
@@ -130,6 +131,7 @@ export function describeHud(run: RunStatusResult, alert: ActiveAlert | null, sch
     if (plan.active) return { ...waiting, label: '准备启动', detail: plan.mode_label || '等待托管' };
     return { ...waiting, label: '定时待机', detail: next || '请添加时段', ticker: plan.next_slot?.mode_label || '' };
   }
+  if (interruption?.kind === 'stopped') return { ...base, label: '已终止', detail: interruption.reason, ticker: '' };
   return { ...base, detail: title || '等待开始托管', ticker: '' };
 }
 

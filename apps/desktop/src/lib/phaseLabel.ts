@@ -1,10 +1,14 @@
+import type { HostingInterruption, RunStatusResult } from '../types/ipc';
+
 const PAUSE_REASON_LABELS: Record<string, string> = {
   human_verification_required: '人机验证暂停（等待人工完成）',
   captcha_required: '已暂停 · 需完成人机验证',
   boss_app_error: 'BOSS 异常弹窗暂停（等待人工处理）',
   window_lost: '已暂停 · 窗口失联',
   login_expired: '已暂停 · 登录失效',
+  message_disconnected: '已暂停 · BOSS 消息连接已断开，请在 BOSS 顶部刷新',
   rate_limited: '已暂停 · 触发频控上限',
+  greeting_cap_dialog_stuck: '已暂停 · 请手动关闭 BOSS 充值弹窗',
   renderer_unavailable: '已暂停 · 请露出 BOSS 窗口后继续托管',
   capture_black_frame: '已暂停 · 页面画面异常',
   selector_mismatch: '已暂停 · 页面结构变化',
@@ -29,6 +33,7 @@ const EMBEDDED_CODE_LABELS: Record<string, string> = {
   captcha_required: '需完成人机验证',
   boss_app_error: 'BOSS 异常弹窗',
   login_expired: '登录失效',
+  message_disconnected: '消息连接已断开',
   rate_limited: '触发频控上限',
   renderer_unavailable: 'BOSS 后台工作台不可用',
   capture_black_frame: '页面画面异常',
@@ -65,6 +70,34 @@ export function formatAlertCodeLabel(code?: string | null): string {
   const clean = String(code || '').trim().toLowerCase();
   if (!clean) return '';
   return EMBEDDED_CODE_LABELS[clean] || '';
+}
+
+/** Prefer the reason recorded when the transition occurred, even after an alert is cleared. */
+export function describeInterruption(run: RunStatusResult): HostingInterruption | null {
+  const event = run.hosting_interruption;
+  if (event?.reason?.trim() && (run.phase === 'error'
+    || (run.phase === 'paused' && event.kind === 'paused')
+    || (run.phase === 'idle' && event.kind === 'stopped'))) return event;
+
+  const alert = run.active_alert;
+  const alertReason = alert && (!alert.run_id || !run.run_id || alert.run_id === run.run_id)
+    ? alert.detail?.trim() || alert.title?.trim() || formatAlertCodeLabel(alert.code) : '';
+  if (run.phase === 'paused') {
+    const step = formatPhaseStep(run.current_step);
+    const legacy = formatPauseReason(run.pause_reason).replace(/^已暂停\s*·?\s*/, '');
+    const detail = step.includes('暂停') ? step.replace(/^已暂停\s*·?\s*/, '') : '';
+    const reason = legacy || alertReason || detail || '暂未收到具体原因，请查看运行日志';
+    return { kind: 'paused', reason, manual: reason === '已手动暂停', at: '' };
+  }
+  if (run.phase !== 'idle' && run.phase !== 'error') return null;
+  const code = run.stop_reason?.trim() || '';
+  if (code === 'manual_stop' || code === 'user_stop') {
+    return { kind: 'stopped', reason: '手动终止托管', manual: true, at: '' };
+  }
+  if (!code || run.code === 'termination_failed') return null;
+  const reason = formatAlertCodeLabel(code) || (/\p{Script=Han}/u.test(code) ? code : '')
+    || alertReason || (run.phase === 'error' ? '托管运行异常，请查看运行日志' : '');
+  return reason ? { kind: 'stopped', reason, manual: false, at: '' } : null;
 }
 
 /**

@@ -188,7 +188,7 @@ export interface SelfCheckVisualQueueState {
 }
 
 export function checkItemComplete(item: SelfCheckProgressItem): boolean {
-  return item.status === 'passed' && !item.scope_unverified &&
+  return item.status === 'passed' && !item.scope_unverified && !item.jobs_partial &&
     (!item.monthly_outcome || item.monthly_outcome === 'cached' || item.monthly_outcome === 'complete');
 }
 

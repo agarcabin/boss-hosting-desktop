@@ -52,13 +52,13 @@ export function UpdateWindow() {
     };
   }, []);
 
-  async function proceed(useAlternate = false) {
+  async function proceed() {
     if (!info || busy || downloading) return;
     setBusy(true);
     setError('');
     try {
       if (!ready) {
-        const result = await ipc.updaterDownload(info, useAlternate);
+        const result = await ipc.updaterDownload(info);
         if (!result.ok || !result.ready_to_restart) throw new Error(result.message || '下载失败，请重试。');
         setInfo({ ...info, ...result });
       } else {
@@ -92,13 +92,10 @@ export function UpdateWindow() {
         <>{progress?.stage === 'verifying' ? '正在校验安装包' : progress?.selecting_route ? '正在选择最快线路…'
           : (progress?.switch_count ? '已换线 · ' : '') + (progress?.use_alternate ? '镜像下载中 ' : '正在下载 ') + (progress?.total_bytes ? Math.round(progress.percent) + '%' : ((progress?.downloaded_bytes || 0) / 1048576).toFixed(1) + ' MB')}
           <progress max={100} value={progress?.percent || 0} /></> :
-        ready ? '安装将关闭并重启桌面端。' : '下载完成后将校验安装包，确认后再安装。'}
+        ready ? '安装将关闭并重启桌面端。' : '自动选择下载线路并校验安装包，确认后再安装。'}
     </div>
     <footer>
       <button className="btn btn-secondary" onClick={close}>{downloading ? '后台下载' : '稍后再说'}</button>
-      {info?.alternate_download_available && !ready && !downloading && (
-        <button className="btn btn-secondary" disabled={busy} onClick={() => void proceed(true)}>备用下载链接</button>
-      )}
       <button className="btn btn-primary" disabled={!info || busy || downloading} onClick={() => void proceed()}>
         {ready ? <RefreshCw size={15} /> : <ArrowDownToLine size={15} />}
         {ready ? '重启并安装' : downloading || busy ? '正在下载' : '立即下载'}

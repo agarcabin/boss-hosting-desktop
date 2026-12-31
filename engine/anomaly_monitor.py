@@ -44,8 +44,10 @@ class AnomalyCode(str, Enum):
     HUMAN_VERIFICATION_REQUIRED = "human_verification_required"
     BOSS_APP_ERROR = "boss_app_error"
     LOGIN_EXPIRED = "login_expired"
+    MESSAGE_DISCONNECTED = "message_disconnected"
     RATE_LIMITED = "rate_limited"
     WINDOW_LOST = "window_lost"
+    WORKBENCH_UNCONFIRMED = "workbench_unconfirmed"
     CAPTURE_BLACK_FRAME = "capture_black_frame"
     SELECTOR_MISMATCH = "selector_mismatch"
 
@@ -61,6 +63,13 @@ _ANOMALY_META: dict[AnomalyCode, dict[str, Any]] = {
     AnomalyCode.LOGIN_EXPIRED: {
         "severity": "critical",
         "title": "BOSS 登录态已失效，已自动暂停托管",
+        "requires_manual_resume": True,
+        "play_sound": True,
+        "send_toast": True,
+    },
+    AnomalyCode.MESSAGE_DISCONNECTED: {
+        "severity": "critical",
+        "title": "BOSS 消息连接已断开",
         "requires_manual_resume": True,
         "play_sound": True,
         "send_toast": True,
@@ -85,6 +94,13 @@ _ANOMALY_META: dict[AnomalyCode, dict[str, Any]] = {
         "requires_manual_resume": True,
         "play_sound": True,
         "send_toast": True,
+    },
+    AnomalyCode.WORKBENCH_UNCONFIRMED: {
+        "severity": "warning",
+        "title": "暂时无法确认 BOSS 工作台",
+        "requires_manual_resume": False,
+        "play_sound": False,
+        "send_toast": False,
     },
     AnomalyCode.CAPTURE_BLACK_FRAME: {
         "severity": "error",
@@ -123,6 +139,11 @@ LOGIN_EXPIRED_TEXT_RE = re.compile(
     r"登录失效|登录已过期|登录状态已失效|请重新登录|账号已下线|"
     r"已在其他设备登录|会话已失效",
     re.I,
+)
+
+MESSAGE_DISCONNECTED_RE = re.compile(
+    r"^(?:当前)?\s*web\s*socket\s*连接(?:已)?断开[，,。！!\s]*无法收(?:到|取)(?:牛人|新)?消息"
+    r"(?:[，,。！!\s]*请刷新重试)?[。！!\s]*(?:刷新)?$", re.I,
 )
 
 RATE_LIMITED_TEXT_RE = re.compile(
@@ -414,16 +435,8 @@ def detect_anomaly_from_snapshot(
     if signature is not None:
         return _build_boss_app_error_alert(signature, secondary=secondary, detected_at=detected_at)
 
-    # Login navigation only implies expiry when a session was expected.
-    if expect_authenticated and snapshot.boss_state == "login_page":
-        return build_alert(
-            AnomalyCode.LOGIN_EXPIRED,
-            "BOSS 客户端已回退至登录页（#/login），请重新扫码登录后再恢复托管。",
-            boss_on_secondary_display=secondary,
-            source="window_state",
-            matched_signal="#/login",
-            detected_at=detected_at,
-        )
+    # The legacy login_page state also covers unreadable/hidden documents.
+    # Only a visible login route or explicit logout text proves expiry.
     if expect_authenticated:
         m = snapshot.login_route_match()
         if m:
@@ -460,6 +473,14 @@ def detect_anomaly_from_snapshot(
                 matched_signal=m.group(0),
                 detected_at=detected_at,
             )
+
+    if any(MESSAGE_DISCONNECTED_RE.fullmatch(text.strip()) for text in snapshot.platform_notice_texts):
+        return build_alert(
+            AnomalyCode.MESSAGE_DISCONNECTED,
+            "BOSS 提示无法收到牛人消息。请点击 BOSS 顶部的「刷新」，连接恢复后再继续。",
+            boss_on_secondary_display=secondary, source="platform_notice",
+            matched_signal="websocket_disconnected", detected_at=detected_at,
+        )
 
     # Priority 3: Rate limiting / daily greeting cap / account restriction
     for popup in snapshot.popup_windows:
@@ -636,9 +657,11 @@ class BossElectronSignalCollector:
             if aid.startswith(be.RESUME_DIALOG_AUTOMATION_ID_PREFIX):
                 continue
             in_notice = in_notice or bool(classes & _NOTICE_CLASSES) or role in ("alert", "alertdialog", "dialog")
-            if in_notice:
+            # BOSS also renders the disconnect strip as plain text outside the
+            # conversation/list tree, with no ARIA alert role or toast class.
+            if in_notice or ct == be.CT_TEXT:
                 name = be._element_name(node).strip()
-                if name and len(name) <= MAX_TEXT_ITEM_CHARS:
+                if name and len(name) <= MAX_TEXT_ITEM_CHARS and (in_notice or MESSAGE_DISCONNECTED_RE.fullmatch(name)):
                     samples.append(name)
             # The FIFO already contains all nodes reachable in this pass.
             if index + 1 + len(pending) < MAX_WEBVIEW_NODES_PER_DOC:
@@ -667,6 +690,8 @@ class BossElectronSignalCollector:
         if startup_timings is not None:
             startup_timings["detect"] = round((detected - started) * 1000)
         boss_state = str(state_info.get("state") or "not_running")
+        if state_info.get("visible_document_state") == "unknown":
+            boss_state = "unknown"
         win_dict = state_info.get("window")
         secondary = False
         if isinstance(win_dict, dict) and "is_on_primary_monitor" in win_dict:
@@ -795,6 +820,7 @@ class BossElectronSignalCollector:
             popup_start = time.monotonic()
         backend = getattr(self.boss, "backend", None)
         windows_checked = False
+        main_confirmed = False
         if backend is not None and bound_win is not None and win_dict and bound_win.hwnd == win_dict.get("hwnd"):
             try:
                 same_pid_windows = backend.list_top_windows({bound_win.pid})
@@ -802,6 +828,7 @@ class BossElectronSignalCollector:
                     w.hwnd == bound_win.hwnd and w.pid == bound_win.pid and w.is_visible and not w.is_iconic
                     for w in same_pid_windows
                 )
+                main_confirmed = windows_checked and bound_win.pid == win_dict.get("pid")
             except Exception:
                 same_pid_windows = []
             for w in same_pid_windows:
@@ -865,6 +892,9 @@ class BossElectronSignalCollector:
         if startup_timings is not None:
             review_start = time.monotonic()
             startup_timings["popups"] = round((review_start - popup_start) * 1000)
+        if state_info.get("visible_document_state") == "workbench_ready" and not main_confirmed:
+            # The main handle disappeared or changed during the existing popup scan.
+            boss_state = "unknown"
         review_ready = business_page_read and windows_checked
         # Only suppress a stale route in both representations of the *same*
         # collapsed document. All visible URLs, independent text and popups win.
@@ -1319,6 +1349,23 @@ class AnomalyMonitor:
                 return result
         if alert is not None:
             return self._apply_detected_alert(alert, resolved_run_id)
+
+        if (snapshot.boss_state in ("unknown", "loading")
+                or (snapshot.boss_state == "login_page" and not snapshot.login_route_match())):
+            # No proof of logout, but also no safe basis for a send or a resume.
+            # A passive tick must neither publish a freeze nor clear an old latch.
+            code = AnomalyCode.WORKBENCH_UNCONFIRMED
+            current = self.active_alert
+            if current is not None:
+                return InspectionResult(True, current, deduplicated=True, review_code=code.value)
+            if _background or not (preflight or active_at_start):
+                return InspectionResult(False, None, review_code=code.value)
+            pending = build_alert(
+                code, "BOSS 窗口或页面正在变化，待工作台可读后再试。",
+                boss_on_secondary_display=snapshot.boss_on_secondary_display,
+                source="window_state", detected_at=now_iso, run_id=resolved_run_id,
+            )
+            return InspectionResult(True, pending, review_code=code.value)
 
         cleared_payload: dict[str, Any] | None = None
         with self._lock:

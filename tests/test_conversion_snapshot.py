@@ -67,10 +67,37 @@ class ConversionSnapshot(unittest.TestCase):
             self.assertEqual(wp._obj.showCmd,3)
             return True
         user.SetWindowPlacement.side_effect=placement
-        with patch.object(ctypes,'WinDLL',return_value=user),patch('virtual_display.is_virtual_device',return_value=False):
-            result=be.Win32BossBackend.move_window_to_monitor(Mock(),1,dict(
+        from contextlib import nullcontext
+        backend = be.Win32BossBackend()
+        backend._enable_dpi = lambda: None
+        backend._display_owner_pid = lambda *_: 42
+        backend.get_window_rect = lambda _: (-2568, -8, 8, 1408)
+        backend.protect_job_window = lambda *_: nullcontext(lambda: True)
+        backend.sync_chromium_window_frame = Mock()
+        user.IsHungAppWindow.return_value = False
+        with patch.object(ctypes,'WinDLL',return_value=user), patch('virtual_display.is_virtual_device',return_value=False):
+            result = backend.move_window_to_monitor(1, dict(
                 device="test-monitor",work_rect=[-2560,0,0,1400],is_primary=False))
         self.assertTrue(result['ok'])
-        user.ShowWindow.assert_called_once_with(1,3)
+        self.assertTrue(result['inside_work_area'])
+        user.SetWindowPlacement.assert_called_once()
+        user.ShowWindow.assert_not_called()
+        backend.sync_chromium_window_frame.assert_not_called()
         user.SetWindowPos.assert_not_called()
         user.ChangeDisplaySettingsExW.assert_not_called()
+
+    def test_dpi_resize_cannot_land_past_target_screen(self):
+        from adapters import boss_electron as be
+        from unittest.mock import patch
+        backend = be.Win32BossBackend()
+        with patch.object(be.ctypes, "windll", create=True) as dlls:
+            dlls.dwmapi.DwmGetWindowAttribute.return_value = 1
+            dlls.user32.GetDpiForWindow.return_value = 96
+            for work in [(2560, 0, 3840, 674), (-4096, 0, 0, 2114)]:
+                left, top, right, bottom = work
+                backend.get_window_rect = lambda _: (left, top, right + 70, bottom)
+                self.assertFalse(backend._inside_work_area(1, work))
+                backend.get_window_rect = lambda _: (left - 8, top - 8, right + 8, bottom + 8)
+                self.assertTrue(backend._inside_work_area(1, work))
+                backend.get_window_rect = lambda _: None
+                self.assertFalse(backend._inside_work_area(1, work))

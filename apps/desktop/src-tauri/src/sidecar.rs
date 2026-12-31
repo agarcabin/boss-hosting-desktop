@@ -2,7 +2,7 @@
 //!
 //! Security properties:
 //! - Child process is bound to a Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-//!   so crashing or exiting leaves zero orphan Python processes.
+//!   so normal workers exit with the host. Update helpers explicitly request breakaway.
 //! - Named Pipe (`\\.\pipe\BossHostingDesktop_<pid>_<nonce>`) enforces current-user SID DACL
 //!   and `PIPE_REJECT_REMOTE_CLIENTS`.
 //! - 32-byte CSPRNG hex token is passed once via child `stdin` (never via command-line args)
@@ -402,7 +402,7 @@ mod win_pipe {
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -438,7 +438,10 @@ mod win_pipe {
                     .map_err(|e| format!("CreateJobObjectW failed: {e}"))?;
 
                 let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                // Keep ordinary children in the job. The verified updater must survive
+                // safe_exit to replace the old installation and restart the host.
+                info.BasicLimitInformation.LimitFlags =
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 
                 if let Err(e) = SetInformationJobObject(
                     job,

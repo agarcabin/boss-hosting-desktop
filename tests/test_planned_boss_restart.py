@@ -124,7 +124,10 @@ class PlannedRestartTests(unittest.TestCase):
         s._active_run_id = "active"
         self.assertTrue(s._monitor_window_lost_enabled())
         s._active_run_id = None
-        self.assertEqual(self.sample("login_page").alert.code, am.AnomalyCode.LOGIN_EXPIRED)
+        # The state alone can also mean an unreadable window. Simulate the
+        # visible login document that confirms an actual expired session.
+        login = self.sample("login_page", login_document_urls=["file:///fixture/index.html#/login"])
+        self.assertEqual(login.alert.code, am.AnomalyCode.LOGIN_EXPIRED)
         self.assertEqual(self.sample("tray_hidden", popup_windows=[{"title": "安全验证"}]).alert.code,
                          am.AnomalyCode.HUMAN_VERIFICATION_REQUIRED)
         self.assertFalse(s._request_render_launch(self.path))

@@ -126,6 +126,7 @@ const DEFAULT_ALERT_TITLES: Record<string, string> = {
   human_verification_required: '检测到人机验证，已自动暂停托管',
   boss_app_error: '检测到 BOSS 客户端自身错误弹窗，已自动暂停托管',
   login_expired: 'BOSS 登录态已失效，已自动暂停托管',
+  message_disconnected: 'BOSS 消息连接已断开',
   rate_limited: '触发 BOSS 频控或上限限制，已自动暂停托管',
   window_lost: 'BOSS 客户端窗口已关闭或失联，已自动暂停托管',
   capture_black_frame: '检测到 BOSS 截图异常，已自动暂停托管',
@@ -221,6 +222,18 @@ export function normalizeRunStatus(
   fallback: RunStatusResult,
 ): RunStatusResult {
   const rawPhase = (raw.phase ?? raw.state ?? fallback.phase) as RunPhase;
+  // Display-only events omit interruption details. Never carry a previous
+  // pause through a resume, a different run or a change of account.
+  const samePhase = rawPhase === fallback.phase
+    && (!raw.run_id || raw.run_id === fallback.run_id)
+    && (!raw.records_account || !fallback.records_account || raw.records_account === fallback.records_account);
+  const previous = samePhase && raw.hosting_interruption !== null ? fallback : undefined;
+  const changedReason = (raw.pause_reason && raw.pause_reason !== fallback.pause_reason)
+    || (raw.stop_reason && raw.stop_reason !== fallback.stop_reason);
+  const interruption = raw.hosting_interruption === undefined
+    ? (changedReason ? null : previous?.hosting_interruption) : raw.hosting_interruption;
+  const canPause = rawPhase === 'paused' || rawPhase === 'error';
+  const canStop = rawPhase === 'idle' || rawPhase === 'error';
   const displayTargetStr =
     typeof raw.display_target === 'string'
       ? raw.display_target
@@ -368,8 +381,10 @@ export function normalizeRunStatus(
       (raw.background_hidden ?? fallback.background_hidden ?? false),
     display_target: onSecondary ? 'secondary' : 'primary',
     display_revision: staleDisplay ? fallback.display_revision : raw.display_revision ?? fallback.display_revision,
-    pause_reason:
-      raw.pause_reason !== undefined ? (raw.pause_reason as string | null) : fallback.pause_reason ?? null,
+    pause_reason: canPause ? (raw.pause_reason === undefined ? previous?.pause_reason ?? null : raw.pause_reason) : null,
+    stop_reason: canStop ? (raw.stop_reason === undefined ? previous?.stop_reason ?? null : raw.stop_reason) : null,
+    hosting_interruption: interruption && ((canPause && interruption.kind === 'paused')
+      || (canStop && interruption.kind === 'stopped')) ? interruption : null,
     active_alert: activeAlert,
     pending_receipts: pendingReceipts,
     pending_receipt_count:
@@ -887,9 +902,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '1.6.112',
+        app_version: '1.6.115',
         release_channel: 'stable',
-        sidecar_version: '1.6.112',
+        sidecar_version: '1.6.115',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -1504,6 +1519,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'run.force_start_from_current_resume': {
       if (params.continue_active) {
         previewState.runStatus.phase = 'running';
+        previewState.runStatus.hosting_interruption = null;
         previewState.runStatus.pause_reason = null;
         return structuredClone(previewState.runStatus) as T;
       }
@@ -1531,6 +1547,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         }
         const totalTarget = greetItems.reduce((sum, it) => sum + it.greet_target, 0);
         previewState.runStatus.phase = 'running';
+        previewState.runStatus.hosting_interruption = null;
+        previewState.runStatus.pause_reason = null;
         previewState.runStatus.state = 'running';
         previewState.runStatus.hosting_mode = greetItems.length > 0 ? 'combined' : 'reply_only';
         previewState.runStatus.active_job_id = greetItems[0]
@@ -1570,6 +1588,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         previewState.runStatus.pause_reason = null;
       }
       previewState.runStatus.phase = 'running';
+      previewState.runStatus.hosting_interruption = null;
+      previewState.runStatus.pause_reason = null;
       previewState.runStatus.active_job_id = jobId;
       previewState.runStatus.active_job_title = resolvedTitle;
       previewState.runStatus.target_count = Number(params.target_count ?? 25);
@@ -1582,7 +1602,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 
     case 'run.pause':
       previewState.runStatus.phase = 'paused';
+      previewState.runStatus.pause_reason = 'manual_pause';
+      previewState.runStatus.hosting_interruption = {
+        kind: 'paused', reason: '你点击了暂停托管', manual: true, at: new Date().toISOString(),
+      };
       previewState.runStatus.current_step = '已暂停';
+      emitPreviewEvent('onRunState', structuredClone(previewState.runStatus));
       return structuredClone(previewState.runStatus) as T;
 
     case 'run.resume': {
@@ -1606,6 +1631,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       previewState.previewResumeRejectOnce = false;
       previewState.runStatus.phase = 'running';
       previewState.runStatus.state = 'running';
+      previewState.runStatus.hosting_interruption = null;
       previewState.runStatus.pause_reason = null;
       previewState.runStatus.active_alert = null;
       previewState.runStatus.current_step = '继续托管中';
@@ -1614,9 +1640,16 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     }
 
     case 'run.stop':
+      if (previewState.runStatus.phase !== 'idle') {
+        previewState.runStatus.hosting_interruption = {
+          kind: 'stopped', reason: '你点击了终止', manual: true, at: new Date().toISOString(),
+        };
+      }
       previewState.runStatus.phase = 'idle';
+      previewState.runStatus.pause_reason = null;
       previewState.runStatus.background_hidden = false;
       previewState.runStatus.current_step = '已安全终止';
+      emitPreviewEvent('onRunState', structuredClone(previewState.runStatus));
       return structuredClone(previewState.runStatus) as T;
 
     case 'run.switch_display': {
@@ -2169,7 +2202,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '1.6.112',
+        current_version: '1.6.115',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -2193,18 +2226,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '1.6.112',
+        current_version: '1.6.115',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '1.6.112',
+        latest_version: '1.6.115',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v1.6.112（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v1.6.115（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -2212,12 +2245,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '1.6.112',
+        current_version: '1.6.115',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '1.6.112',
+        latest_version: '1.6.115',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -2227,7 +2260,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '1.6.112',
+        version: '1.6.115',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -2245,7 +2278,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '1.6.112',
+        app_version: '1.6.115',
         release_channel: 'stable',
         pending_count: 0,
         online_ready: true,
@@ -2937,12 +2970,11 @@ export const ipc = {
         : {}),
       ...(options?.auto_download !== undefined ? { auto_download: options.auto_download } : {}),
     }),
-  updaterDownload: (updateInfo?: UpdateCheckResult, useAlternate = false) =>
+  updaterDownload: (updateInfo?: UpdateCheckResult) =>
     rpcCall<UpdateCheckResult>(
       'updater.download',
       {
         ...(updateInfo ? { update_info: updateInfo as unknown as Record<string, unknown> } : {}),
-        ...(useAlternate ? { use_alternate: true } : {}),
       },
     ),
   updaterApply: (options?: { launch?: boolean }) =>
@@ -3364,7 +3396,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '1.6.112',
+      app_version: '1.6.115',
       release_channel: 'stable',
       sidecar_connected: true,
       legacy_conflicts: [],
@@ -3442,6 +3474,9 @@ export const ipc = {
       previewState.runStatus.phase = 'paused';
       previewState.runStatus.state = 'paused';
       previewState.runStatus.pause_reason = 'human_verification_required';
+      previewState.runStatus.hosting_interruption = {
+        kind: 'paused', reason: 'BOSS 要求完成人机验证', manual: false, at: alert.detected_at,
+      };
       previewState.runStatus.on_secondary_display = onSecondary;
       previewState.runStatus.display = onSecondary ? 'secondary' : 'primary';
       previewState.runStatus.current_step = '人机验证暂停（等待人工完成）';

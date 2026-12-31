@@ -319,10 +319,58 @@ def _confirmed_job_set(result):
 FAST_READS = (("uia_initial", 12, 32), ("uia_recheck", 12, 22), ("msaa", 14, 12), ("ocr", 32, 0))
 
 
+def _open_job_evidence(result, scope, expected):
+    """Compare clean no-footer observations without certifying list completeness."""
+    paging = result["paging"]
+    jobs = result["jobs"]
+    if (not scope or not jobs or paging.get("reason") != "no_footer"
+            or paging.get("complete") is not False or paging.get("filter_mismatch")
+            or result.get("closed_count") or any(
+                count not in (None, 0, len(jobs)) for count in
+                (expected, paging.get("expected_rows"), paging.get("open_filter_count"), paging.get("footer_total"))
+            )):
+        return None
+    # MSAA usually lacks publication IDs. Exact row metadata must still
+    # distinguish every job, including same-name jobs at different companies.
+    rows = {}
+    ids = set()
+    for job in jobs:
+        if (job.get("status") != "active" or not complete_title(job)
+                or job.get("status_label") not in ("开放中", "", None)):
+            return None
+        key = tuple(" ".join(str(job.get(k) or "").split())
+                    for k in ("title", "raw_title", "company", "city", "salary", "experience"))
+        publication = str(job.get("boss_job_id") or "").strip()
+        if key in rows or (publication and publication in ids):
+            return None
+        rows[key] = publication
+        ids.add(publication)
+    context = (scope, result.get("boss_account_id") or "", result.get("observed_account_label") or "")
+    return context, rows
+
+
+def _same_open_jobs(uia, msaa):
+    if not uia or not msaa or uia[0] != msaa[0]:
+        return False
+    left, right = uia[1], msaa[1]
+    if left.keys() != right.keys():
+        return False
+    for key, publication in left.items():
+        if publication and right[key]:
+            if publication != right[key]:
+                return False
+        elif not any(key[2:]) or key[0].endswith(("…", "...", "．．．")):
+            # A bare or clipped title does not prove a publication identity.
+            return False
+    return True
+
+
 def fetch_with_retries(fetch, *, confirm=False, on_retry=None, on_snapshot=None, fast=False, last_reader=None):
     """Verify independent snapshots, ignoring order and volatile counters. Never union accounts."""
     retries = 0
     previous = account = best = None
+    uia = None
+    conflicting = False
     expected = 0
     attempts = len(FAST_READS) if fast else 4
     for attempt in range(attempts):
@@ -358,6 +406,13 @@ def fetch_with_retries(fetch, *, confirm=False, on_retry=None, on_snapshot=None,
             account = tuple(a or b for a, b in zip(account or identity, identity))
         if fast and result.get("ok"):
             paging = dict(result.get("paging") or {})
+            scope = paging.pop("_open_page", None)
+            result["paging"] = paging
+            if uia and not result.get("jobs"):
+                # A newer empty observation invalidates the earlier comparison.
+                conflicting = True
+            if paging.get("filter_mismatch") and not (paging.get("filter_transition") and not result.get("jobs")):
+                conflicting = True
             # During a tab change the All list's footer is stale. Only retain a
             # count from the specifically identified Open tab in that case.
             expected = max(expected, int(paging.get("open_filter_count") or 0))
@@ -376,6 +431,21 @@ def fetch_with_retries(fetch, *, confirm=False, on_retry=None, on_snapshot=None,
                                  paging=dict(paging, complete=not partial, expected_rows=expected))
                 if not partial:
                     return candidate
+                if confirm and not conflicting and not timed_out:
+                    evidence = _open_job_evidence(result, scope, expected)
+                    if paging.get("method") == "uia3":
+                        if not evidence or (uia and uia != evidence):
+                            conflicting = True
+                        else:
+                            uia = evidence
+                    elif (paging.get("method") == "msaa" and best
+                          and best["paging"].get("method") == "uia3" and _same_open_jobs(uia, evidence)):
+                        # Retain one UIA snapshot, including its richer IDs. Agreement
+                        # with MSAA does not imply full coverage or a verified account.
+                        best["paging"]["ocr_skipped"] = "uia_msaa_agree"
+                        if not best.get("boss_account_id"):
+                            best["scope_unverified"] = True
+                        return best
                 # Keep one snapshot only. On equal coverage prefer the first structured read.
                 if not best or len(rows) > best["total_count"]:
                     best = candidate

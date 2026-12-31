@@ -40,10 +40,10 @@ from zipfile import ZipFile
 
 import state_paths
 
-APP_VERSION = "1.6.112"
+APP_VERSION = "1.6.115"
 DEFAULT_RELEASE_CHANNEL = "stable"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
-INSTALLER_MIRRORS = ("gh-proxy.com", "gh-proxy.org")
+INSTALLER_MIRRORS = ("gh-proxy.com", "gh-proxy.org", "ghproxy.net", "v4.gh-proxy.org")
 DEFAULT_UPDATE_TIMEOUT_SECONDS = 8.0
 DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 120.0
 PAIR_PREFLIGHT_MIN_VERSION = "0.0.2-beta.21"
@@ -1103,12 +1103,17 @@ class DesktopUpdater:
             "close_fds": True,
         }
         if os.name == "nt":
-            creation_flags = (
-                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            )
-            kwargs["creationflags"] = creation_flags
+            # A detached console alone does not escape the sidecar's kill-on-close job.
+            # If Windows refuses breakaway, surface the launch error and keep the host open.
+            flags = subprocess.CREATE_BREAKAWAY_FROM_JOB | subprocess.CREATE_NEW_PROCESS_GROUP
+            if Path(cmd[0]).name.lower() == "cmd.exe":
+                flags |= subprocess.CREATE_NO_WINDOW
+            else:
+                startup = subprocess.STARTUPINFO()
+                startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startup.wShowWindow = 1  # SW_SHOWNORMAL for the NSIS progress window
+                kwargs["startupinfo"] = startup
+            kwargs["creationflags"] = flags
         return subprocess.Popen(cmd, **kwargs)
 
     # ------------------------------------------------------------------ Query Sources
@@ -1455,27 +1460,72 @@ class DesktopUpdater:
             return ""
         return f"https://gh-proxy.com/https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/v{version}/{name}"
 
+    def _read_mirror(self):
+        # Never use a cached URL. Only choose among this release's public URLs.
+        path = self.updates_dir / "preferred-mirror.json"
+        try:
+            with path.open("rb") as f:
+                data = json.loads(f.read(512))
+            host, rate = data["host"], data["bytes_per_second"]
+            if host in INSTALLER_MIRRORS and type(rate) is int and 0 < rate < 2**40:
+                return host, rate
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            pass
+        return None, 0
+
+    def _save_mirror(self, host, rate=0):
+        path = self.updates_dir / "preferred-mirror.json"
+        tmp = None
+        try:
+            if host is None:
+                path.unlink(missing_ok=True)
+            elif host in INSTALLER_MIRRORS:
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+                    tmp = Path(f.name)
+                    f.write(json.dumps({"host": host, "bytes_per_second": max(1, int(rate))}).encode())
+                os.replace(tmp, path)
+        except OSError:
+            # Preference storage is optional, even on read-only or locked state.
+            if tmp:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def _download_installer(self, urls, dest, expected_sha, progress):
         """Race trusted public asset paths. Only the selected stream writes to .part."""
         timeout = min(8., self.download_timeout_seconds)
         remaining = list(urls)
         part = dest.with_suffix(dest.suffix + ".part")
+        preferred, previous_rate = self._read_mirror()
+        first = next((u for u in remaining if urllib.parse.urlsplit(u).hostname == preferred), None)
         active = None
+        if first:
+            active = _InstallerRace([first], self._ssl_context, timeout).take()
+            if not active:
+                self._save_mirror(None)
+                remaining.remove(first)
         while remaining or active:
             if not active:
-                active = _InstallerRace(remaining, self._ssl_context, timeout).take()
+                mirrors = [u for u in remaining if urllib.parse.urlsplit(u).hostname in INSTALLER_MIRRORS]
+                batch = mirrors or remaining
+                active = _InstallerRace(batch, self._ssl_context, timeout).take()
                 if not active:
-                    break
+                    remaining = [u for u in remaining if u not in batch]
+                    continue
             stream, active = active, None
             remaining.remove(stream.url)
+            host = urllib.parse.urlsplit(stream.url).hostname
+            slow_rate = max(_SLOW_RATE, previous_rate / 3) if host == preferred else _SLOW_RATE
             challenge = None
+            completed = False
             try:
                 with stream.response as response, part.open("wb") as fh:
                     total = stream.total
                     progress(stream.url, "downloading", 0, total)
                     fh.write(stream.prefix)
                     downloaded = checkpoint = len(stream.prefix)
-                    since = retry_after = time.monotonic()
+                    since = retry_after = transfer_start = time.monotonic()
                     while True:
                         chunk = response.read1(65536)
                         if not chunk:
@@ -1492,7 +1542,7 @@ class DesktopUpdater:
                             rate = (downloaded - checkpoint) / max(.001, now - since)
                             if candidate:
                                 if (_worth_switching(rate, candidate.rate, downloaded, total)
-                                        and rate < _SLOW_RATE):
+                                        and rate < slow_rate):
                                     active = candidate
                                     break
                                 candidate.response.close()
@@ -1500,7 +1550,7 @@ class DesktopUpdater:
                             since, checkpoint = now, downloaded
                         elif not challenge and now - since >= _SLOW_WINDOW:
                             rate = (downloaded - checkpoint) / (now - since)
-                            if (remaining and now >= retry_after and rate < _SLOW_RATE
+                            if (remaining and now >= retry_after and rate < slow_rate
                                     and (not total or total - downloaded > 3 * rate)):
                                 challenge = _InstallerRace(remaining, self._ssl_context, timeout)
                             else:
@@ -1509,9 +1559,12 @@ class DesktopUpdater:
                     continue
                 if total and downloaded != total:
                     continue
+                duration = time.monotonic() - transfer_start + len(stream.prefix) / max(1., stream.rate)
                 progress(stream.url, "verifying", downloaded, downloaded)
                 verified = verify_file_sha256(part, expected_sha)
                 os.replace(part, dest)
+                completed = True
+                self._save_mirror(host, downloaded / max(.001, duration))
                 return verified
             except (urllib.error.URLError, ConnectionError, TimeoutError, ssl.SSLError,
                     http.client.HTTPException):
@@ -1520,6 +1573,8 @@ class DesktopUpdater:
                 if exc.code != "sha256_mismatch":
                     raise
             finally:
+                if not completed and host == preferred:
+                    self._save_mirror(None)
                 if challenge:
                     challenge.cancel()
                 part.unlink(missing_ok=True)
@@ -1674,15 +1729,16 @@ class DesktopUpdater:
             _emit_prog(stage, downloaded, total)
 
         urls = [artifact_url]
-        alternate = "" if is_portable_pkg or use_alternate else self._alternate_installer_url(info)
+        alternate = "" if is_portable_pkg else self._alternate_installer_url(info)
         public = alternate.removeprefix("https://gh-proxy.com/")
         from platform_client import DEFAULT_PLATFORM_BASE_URL
         official = (f"{DEFAULT_PLATFORM_BASE_URL}/api/v1/desktop/updates/files/"
                     f"BossHostingDesktop-Setup-{target_version}-x64.exe")
-        if (alternate and self._use_stream_race and (artifact_url == public or
+        if (alternate and self._use_stream_race and (use_alternate or artifact_url == public or
                 (artifact_url == official and info.get("source") in ("database", "platform_api")))):
             candidates = [f"https://{host}/{public}" for host in INSTALLER_MIRRORS]
-            candidates.extend(dict.fromkeys([public, artifact_url]))
+            if not use_alternate:
+                candidates.extend(dict.fromkeys([public, artifact_url]))
             _emit_prog("downloading", 0, 0)
             try:
                 verified_sha = self._download_installer(candidates, dest_file, expected_sha, record)
@@ -1693,9 +1749,12 @@ class DesktopUpdater:
                 raise UpdateError(f"下载或保存安装包失败（{type(exc).__name__}）", code="download_failed") from exc
             if verified_sha:
                 urls = []
+            elif use_alternate:
+                _emit_prog("error", 0, 0)
+                raise UpdateError("备用镜像均不可用，请使用原下载按钮", code="download_failed")
         elif artifact_url.startswith(f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/") and not parsed_url.query:
             urls.extend(prefix + artifact_url for prefix in ("https://gh-proxy.com/", "https://ghfast.top/"))
-        elif alternate and info.get("source") in ("database", "platform_api"):
+        elif alternate and not use_alternate and info.get("source") in ("database", "platform_api"):
             urls.append(alternate)
         for index, url in enumerate(urls):
             record(url, "downloading", 0, 0)
@@ -1786,6 +1845,8 @@ class DesktopUpdater:
             installer_path = str(prepared.get("artifact_path") or "")
             if not installer_path or not Path(installer_path).is_file():
                 raise UpdateError("安装包文件缺失，请重新下载更新", code="missing_installer")
+            if launch:
+                verify_file_sha256(Path(installer_path), prepared.get("sha256", ""))
             cmd = [installer_path, "/UPDATE", "/P", "/R"]
 
         launched = False

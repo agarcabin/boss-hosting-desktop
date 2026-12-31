@@ -83,8 +83,9 @@ export function SearchableSelect({
     if (rootRef.current) {
       const rect = rootRef.current.getBoundingClientRect();
       const panel = rootRef.current.closest('.collapsible-card');
-      const viewport = rootRef.current.closest('.drawer-body')?.getBoundingClientRect();
-      const footer = panel?.querySelector('.step2-start-footer')?.getBoundingClientRect();
+      const drawer = rootRef.current.closest('.drawer-body');
+      const viewport = drawer?.getBoundingClientRect();
+      const footer = drawer?.querySelector(':scope[data-active-tab="hosting"] .hosting-actions')?.getBoundingClientRect();
       const top = Math.max(0, viewport?.top ?? 0, panel?.getBoundingClientRect().top ?? 0);
       const bottom = Math.min(window.innerHeight, viewport?.bottom ?? Infinity, footer?.top ?? Infinity,
         panel?.classList.contains('boss-mapping-card') ? panel.getBoundingClientRect().bottom : Infinity);

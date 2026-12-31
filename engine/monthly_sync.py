@@ -9,6 +9,19 @@ import platform_client
 from adapters.boss_electron import MONTHLY_METRIC_COLUMNS
 
 
+def usable_scope(meta):
+    """A verified subset is sufficient for a delta, never for replacing all jobs."""
+    if not meta.get("ok") or meta.get("scope_unverified"):
+        return False
+    if not meta.get("partial"):
+        return True
+    page = meta.get("paging") or {}
+    return bool(meta.get("account_rechecked") and meta.get("rows_verified")
+                and meta.get("source") == "job_management"
+                and page.get("ocr_skipped") == "uia_msaa_agree"
+                and page.get("reason") == "no_footer" and not page.get("filter_mismatch"))
+
+
 def _scope(job):
     title = str(job.get("title") or job.get("boss_published_title") or "").strip()
     job_id = str(job.get("boss_job_id") or "").strip()
@@ -109,8 +122,12 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
         meta = dict(server._published_jobs_meta or {})
         live = server._published_jobs_date == today
         jobs = [dict(j) for j in server._published_jobs] if live and collect_jobs else []
-    if not live or not meta.get("ok") or meta.get("partial") or meta.get("scope_unverified"):
+    if not live or not usable_scope(meta):
         return finish("jobs_unverified")
+    if meta.get("partial"):
+        result["verified_subset"] = True
+        if not in_check or not key or not jobs or meta.get("total_count") != len(jobs):
+            return finish("jobs_unverified")
     if stale():
         return finish("scope_changed")
     if not key:
@@ -206,7 +223,13 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
                                   "scopes_skipped", "dates_requested", "dates_read", "page_reads",
                                   "table_scrolls", "row_reads_saved", "menu_cache_hits", "tab_cache_hits", "observation_reuses",
                                   "initial_docs_reused", "nav_host_hits", "menu_opens", "menu_reads", "menu_scrolls", "wait_ms",
-                                  "menu_wheels", "menu_pages", "menu_stagnant", "menu_jump_hits")}
+                                  "menu_wheels", "menu_pages", "menu_stagnant", "menu_jump_hits",
+                                  "menu_unverified", "wheel_unverified")}
+            for reason, count in (raw.get("skip_reasons") or {}).items():
+                if reason in ("option_scroll_unverified", "option_click_unavailable", "option_not_found",
+                              "option_menu_empty", "missing_dates", "budget", "unverified_table",
+                              "ambiguous_title", "ambiguous_id", "read_error") and type(count) is int:
+                    observations["skipped_" + reason] = count
             for name, value in observations.items():
                 stats["uia_stats"][name] = stats["uia_stats"].get(name, 0) + value
             if not raw.get("scopes") and time.monotonic() >= deadline:

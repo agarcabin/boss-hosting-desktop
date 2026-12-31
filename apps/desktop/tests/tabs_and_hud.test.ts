@@ -6,6 +6,15 @@ import { describe, it } from 'node:test';
 const DESKTOP_ROOT = path.resolve(import.meta.dirname, '..');
 
 describe('0.0.1-beta.3 four-tab layout and top floating HUD bar contract', () => {
+  it('uses one automatic download action in all three update surfaces', () => {
+    for (const file of ['UpdateWindow', 'HostingTab', 'SettingsTab']) {
+      const source = fs.readFileSync(path.join(DESKTOP_ROOT, 'src/components', file + '.tsx'), 'utf8');
+      assert.doesNotMatch(source, /备用下载|alternate_download_available|useAlternate/);
+      assert.equal(source.match(/ipc\.updaterDownload\(/g)?.length, 1);
+      assert.equal(source.match(/onClick=\{\(\) => void (?:proceed|handleDownloadUpdate)\(\)\}/g)?.length, 1);
+    }
+  });
+
   it('defaults the scheduling card to the loaded switch while preserving manual expansion', () => {
     const tab = fs.readFileSync(path.join(DESKTOP_ROOT, 'src/components/HostingTab.tsx'), 'utf8');
     assert.match(tab, /const \[scheduleOpen, setScheduleOpen\] = useState<boolean \| undefined>\(undefined\)/);
@@ -60,7 +69,7 @@ describe('0.0.1-beta.3 four-tab layout and top floating HUD bar contract', () =>
     const conf = JSON.parse(
       fs.readFileSync(path.join(DESKTOP_ROOT, 'src-tauri', 'tauri.conf.json'), 'utf8'),
     );
-    assert.equal(conf.version, '1.6.112');
+    assert.equal(conf.version, '1.6.115');
     const hudWin = conf.app.windows.find((w: { label?: string }) => w.label === 'hud_bar');
     assert.ok(hudWin, 'tauri.conf.json must define hud_bar window');
     assert.equal(hudWin.alwaysOnTop, true);

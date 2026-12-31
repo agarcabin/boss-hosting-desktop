@@ -174,7 +174,9 @@ export function App(): React.JSX.Element {
     'jobs'
   > | null>(null);
   const [runStatus, setRunStatus] = useState<RunStatusResult>(DEFAULT_RUN_STATUS);
+  const runRevision = useRef(0);
   const applyRunStatus = useCallback((next: RunStatusResult) => {
+    runRevision.current++;
     setRunStatus(prev => normalizeRunStatus({ ...next }, prev));
   }, []);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
@@ -374,6 +376,7 @@ export function App(): React.JSX.Element {
       }
       if (!active) return;
       const platPromise = ipc.platformStatus().catch(() => null);
+      const statusRevision = runRevision.current;
       const otherPromises = Promise.allSettled([
         ipc.jobsList(),
         ipc.runStatus(),
@@ -423,7 +426,7 @@ export function App(): React.JSX.Element {
         }
       }
       let hydratedAlert: ActiveAlert | null = null;
-      if (statusRes.status === 'fulfilled') {
+      if (statusRes.status === 'fulfilled' && statusRevision === runRevision.current) {
         const normalized = normalizeRunStatus(
           statusRes.value as unknown as Partial<RunStatusResult> & Record<string, unknown>,
           DEFAULT_RUN_STATUS,
@@ -474,6 +477,7 @@ export function App(): React.JSX.Element {
         },
         onRunState: (st) => {
           if (!active) return;
+          if (st.phase || st.state) runRevision.current++;
           setRunStatus((prev) => {
             const normalized = normalizeRunStatus(
               st as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -679,6 +683,7 @@ export function App(): React.JSX.Element {
         human_verification_required: '页面仍存在人机验证，请完成验证后再试',
         window_lost: '仍未检测到可见的 BOSS 窗口，请先唤起或打开 BOSS 客户端后再试',
         login_expired: '请先登录 BOSS，进入工作台后再试',
+        message_disconnected: '消息连接尚未恢复，请在 BOSS 顶部刷新后再试',
         boss_app_error: 'BOSS 客户端仍有异常弹窗，请处理后再试',
 
         workbench_unconfirmed: '还没读到完整的 BOSS 工作台，请等推荐或聊天页加载完成后再试',
@@ -689,6 +694,7 @@ export function App(): React.JSX.Element {
     setResumeRejectedMessage(null);
     try {
       const nextRaw = await ipc.runResume();
+      runRevision.current++;
       setRunStatus((prev) =>
         normalizeRunStatus(
           nextRaw as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -1044,7 +1050,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '1.6.112';
+  const appVersion = hostInfo?.app_version ?? '1.6.115';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1080,6 +1086,7 @@ export function App(): React.JSX.Element {
           ? prev : { platform: recordsPlatform, account, takeoverCount: 0 });
       }
       if (account && (changed || Date.now() >= nextCountRefresh)) {
+        const statusRevision = runRevision.current;
         const [status, rows] = await Promise.all([
           changed ? ipc.runStatus().catch(() => null) : null,
           ipc.replyTakeoversList(account).catch(() => null),
@@ -1089,7 +1096,7 @@ export function App(): React.JSX.Element {
         if (confirmed === account) {
           if (rows) setRecordAccess({ platform: recordsPlatform, account, takeoverCount: rows.length });
           nextCountRefresh = Date.now() + 5000;
-          if (status?.records_account === account) {
+          if (status?.records_account === account && statusRevision === runRevision.current) {
             setRunStatus((current) => normalizeRunStatus({ ...status }, current));
           }
         } else {

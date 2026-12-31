@@ -97,6 +97,82 @@ class _FakeBossBackendForMonitor:
         return b"", 0, 0
 
 
+class LoginEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.backend = _FakeBossBackendForMonitor()
+        self.backend.list_display_monitors = lambda: []
+        self.win = self.backend.windows[0] = replace(self.backend.windows[0], width=1280, height=720)
+        self.business = be.DocumentInfo((1,), "https://www.zhipin.com/web/client/recommend", self.win.hwnd)
+        self.login = be.DocumentInfo((2,), "file:///fixture/index.html#/login", self.win.hwnd)
+        self.docs = self.backend.docs_by_hwnd[self.win.hwnd] = [self.business]
+        self.boss = be.BossElectronAdapter(backend=self.backend)
+        self.alerts, self.freezes = [], []
+        self.monitor = am.AnomalyMonitor(
+            boss_adapter=self.boss, is_hosting_active=lambda: True, on_alert=self.alerts.append,
+            on_freeze=lambda alert, run_id: self.freezes.append(alert),
+        )
+
+    def test_720p_all_offscreen_is_not_logout_and_cannot_authorize_actions(self):
+        self.docs[:] = [replace(d, is_offscreen=True) for d in (self.business, self.login)]
+        state = self.boss.detect_state(ax_timeout_s=0)
+        self.assertEqual(state["state"], "login_page")  # existing action gate remains closed
+        self.assertEqual(state["visible_document_state"], "unknown")
+        poll = self.monitor.inspect_once(_background=True)
+        self.assertFalse(poll.screen_clear)
+        self.assertIsNone(poll.alert)
+        self.assertEqual(poll.review_code, "workbench_unconfirmed")
+        gate = self.monitor.inspect_once()
+        self.assertTrue(gate.anomaly_detected)
+        self.assertFalse(gate.screen_clear)
+        self.assertEqual(gate.alert.code, am.AnomalyCode.WORKBENCH_UNCONFIRMED)
+        self.assertFalse(gate.alert.send_toast or gate.alert.play_sound)
+        self.assertFalse(self.monitor.check_before_resume()["can_resume"])
+        self.assertFalse(self.monitor.clear_if_resolved()["resolved"])
+        self.assertIsNone(self.monitor.active_alert)
+        self.assertEqual((self.alerts, self.freezes), ([], []))
+        self.docs[:] = [self.business]
+        self.assertTrue(self.monitor.inspect_once().screen_clear)
+
+    def test_legacy_or_loading_state_without_route_cannot_invent_a_login_signal(self):
+        for state in ("login_page", "loading", "unknown"):
+            snapshot = am.BossSignalSnapshot(boss_state=state, document_urls=[self.login.url],
+                                             login_document_urls=[])
+            self.assertIsNone(am.detect_anomaly_from_snapshot(snapshot))
+            monitor = am.AnomalyMonitor(collector=_StubCollector(snapshot))
+            self.assertEqual(monitor.check_before_resume()["review_code"], "workbench_unconfirmed")
+            self.assertIsNone(monitor.active_alert)
+
+    def test_window_replaced_during_popup_scan_blocks_without_expiry(self):
+        windows = iter([[self.win], [replace(self.win, hwnd=self.win.hwnd + 1)]])
+        self.backend.list_top_windows = lambda pids: next(windows)
+        result = self.monitor.inspect_once()
+        self.assertEqual(result.alert.code, am.AnomalyCode.WORKBENCH_UNCONFIRMED)
+        self.assertFalse(result.screen_clear)
+        self.assertEqual((self.alerts, self.freezes), ([], []))
+
+    def test_visible_login_freezes_and_unknown_does_not_clear_latch(self):
+        self.docs[:] = [self.login]
+        result = self.monitor.inspect_once()
+        self.assertEqual(result.alert.code, am.AnomalyCode.LOGIN_EXPIRED)
+        self.assertEqual(result.alert.source, "webview_url")
+        self.assertEqual((len(self.alerts), len(self.freezes)), (1, 1))
+        self.docs[:] = [replace(self.business, url="about:blank")]
+        self.assertFalse(self.monitor.clear_if_resolved()["resolved"])
+        self.assertIs(self.monitor.active_alert, result.alert)
+        self.docs[:] = [self.business]
+        self.assertTrue(self.monitor.check_before_resume()["can_resume"])
+
+    def test_unknown_with_explicit_logout_or_verification_still_freezes(self):
+        for text, code in (("账号已下线", am.AnomalyCode.LOGIN_EXPIRED),
+                           ("拖动滑块", am.AnomalyCode.HUMAN_VERIFICATION_REQUIRED)):
+            snapshot = am.BossSignalSnapshot(boss_state="unknown", webview_texts=[text])
+            monitor = am.AnomalyMonitor(collector=_StubCollector(snapshot),
+                                        on_freeze=lambda alert, run_id: self.freezes.append(alert))
+            self.assertEqual(monitor.inspect_once(_background=True).alert.code, code)
+            self.assertEqual(monitor.active_alert.code, code)
+        self.assertEqual(len(self.freezes), 2)
+
+
 class AnomalyMonitorTests(unittest.TestCase):
     def test_hidden_login_document_does_not_expire_visible_workbench(self):
         backend = _FakeBossBackendForMonitor()

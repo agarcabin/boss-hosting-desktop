@@ -1078,6 +1078,8 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         all_events.extend(ev)
         self.assertEqual(res["result"]["state"], "paused")
         self.assertTrue(paused_seen.wait(timeout=3.0), "loop did not suspend on run.pause")
+        self.assertEqual(res["result"]["pause_reason"], "manual_pause")
+        self.assertTrue(res["result"]["hosting_interruption"]["manual"])
         self.assertGreaterEqual(len(pause_calls), 1)
 
         # Resume -> loop wakes up and processes candidate 3
@@ -1085,6 +1087,7 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         all_events.extend(ev)
         self.assertEqual(res["result"]["state"], "running")
         self.assertTrue(resumed_seen.wait(timeout=3.0), "loop did not wake on run.resume")
+        self.assertIsNone(res["result"]["hosting_interruption"])
         self.assertTrue(step3_done.wait(timeout=3.0), "loop did not advance after resume")
         self.assertGreaterEqual(len(resume_calls), 1)
 
@@ -1094,6 +1097,9 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         self.assertEqual(res["result"]["state"], "stopped")
         self.assertEqual(res["result"]["phase"], "idle")
         self.assertTrue(loop_exited.is_set(), "run.stop returned before loop exited")
+        stopped = res["result"]["hosting_interruption"]
+        self.assertTrue(stopped["manual"])
+        self.assertEqual(stopped["kind"], "stopped")
         self.assertFalse(server.has_active_loop())
         self.assertGreaterEqual(len(stop_calls), 1)
 
@@ -1101,6 +1107,7 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         res, ev = _rpc_call(cli, "run.status", {}, req_id=8)
         all_events.extend(ev)
         self.assertEqual(res["result"]["phase"], "idle")
+        self.assertEqual(res["result"]["hosting_interruption"], stopped)
 
         run_state_events = [e["params"] for e in all_events if e.get("method") == "event.run_state"]
         log_events = [e["params"] for e in all_events if e.get("method") == "event.log"]
@@ -1199,6 +1206,8 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         self.assertEqual(res["result"]["state"], "paused")
         self.assertEqual(res["result"]["pause_reason"], "human_verification_required")
         self.assertEqual(res["result"]["active_alert"]["code"], "human_verification_required")
+        self.assertFalse(res["result"]["hosting_interruption"]["manual"])
+        self.assertIn("人机验证", res["result"]["hosting_interruption"]["reason"])
 
         hv_alerts = [
             e["params"]

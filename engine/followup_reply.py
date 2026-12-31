@@ -667,7 +667,10 @@ class FollowUpController:
         with self._state_lock:
             return bool(
                 self._state in ("running", "stopping")
-                or (self._thread is not None and self._thread.is_alive())
+                # The final progress callback must publish the terminal status.
+                # Other callers still need to wait for that callback to drain.
+                or (self._thread is not None and self._thread is not threading.current_thread()
+                    and self._thread.is_alive())
             )
 
     def status(self) -> dict[str, Any]:
@@ -1967,8 +1970,6 @@ class FollowUpController:
             self._stop_reason = stop_reason
             self._active_alert = active_alert
             st_copy = dict(self._stats)
-            if self._thread is threading.current_thread():
-                self._thread = None
         note_suffix = f"（{boundary_note}）" if boundary_note else ""
         summary_msg = {
             "completed": (
@@ -2001,4 +2002,9 @@ class FollowUpController:
         result["active_seconds"] = elapsed
         result["ok"] = final_state == "completed"
         result["outcomes"] = outcomes
+        # Keep stop() able to join while the last event reads the ledger.
+        # Release before on_finished, which can start the next hosting phase.
+        with self._state_lock:
+            if self._thread is threading.current_thread():
+                self._thread = None
         return result

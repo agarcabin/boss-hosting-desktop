@@ -46,6 +46,8 @@ function resolveBadgeLabel(alert: ActiveAlert): string {
       return 'BOSS 自身异常';
     case 'login_expired':
       return '登录态失效';
+    case 'message_disconnected':
+      return '消息连接断开';
     case 'rate_limited':
       return '频控上限';
     case 'window_lost':
@@ -163,7 +165,9 @@ export function AnomalyAlertBanner({
       {alert.detail && <div className="anomaly-banner__detail">{alert.detail}</div>}
 
       <div className="anomaly-banner__policy">
-        {alert.code === 'boss_app_error'
+        {alert.code === 'message_disconnected'
+          ? '请确认消息已经恢复接收，再点击下方按钮复查。'
+          : alert.code === 'boss_app_error'
           ? '请手动关闭 BOSS 错误弹窗或重启 BOSS；系统不会自动操作该弹窗'
           : alert.code === 'window_lost'
             ? '已自动暂停托管，请唤起或重新打开 BOSS 客户端窗口后再继续'
@@ -203,6 +207,8 @@ export function AnomalyAlertBanner({
           {busyAction === 'resume' ? <Play size={14} /> : <CheckCircle2 size={14} />}
           {busyAction === 'resume'
             ? '正在复查页面状态...'
+            : alert.code === 'message_disconnected'
+              ? '已刷新，复查连接'
             : alert.code === 'boss_app_error'
               ? '已处理，继续托管'
               : alert.code === 'window_lost'

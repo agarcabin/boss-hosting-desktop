@@ -5470,6 +5470,7 @@ class ElectronGreetingLoop:
                         f"already={sw_res.get('already_selected')} target={target_boss_job!r} "
                         f"current={sw_res.get('current_job_title')!r} cards={sw_res.get('cards_count')} "
                         f"options={sw_res.get('options_count', 0)} open_route={sw_res.get('open_route') or '-'} "
+                        f"search={sw_res.get('popup_search', '-')} search_ms={sw_res.get('popup_search_ms', 0)} "
                         f"option_route={sw_res.get('option_route') or '-'} elapsed={sw_res.get('elapsed_s', 0)}s "
                         f"reason={sw_res.get('reason')}{opt_labels_suffix}"
                     ),

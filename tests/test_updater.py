@@ -136,11 +136,11 @@ class TestUpdaterLogic(unittest.TestCase):
         self.assertTrue(ok_beta)
         self.assertEqual(reason_beta, "update_available")
 
-    def _race_fixture(self, tmp):
+    def _race_fixture(self, tmp, version="1.6.65"):
         body = b"MZ" + bytes(updater._PROBE_BYTES * 2)
         primary = (platform_client.DEFAULT_PLATFORM_BASE_URL +
-                   "/api/v1/desktop/updates/files/BossHostingDesktop-Setup-1.6.65-x64.exe")
-        feed = dict(source="database", latest_version="1.6.65", channel="stable",
+                   f"/api/v1/desktop/updates/files/BossHostingDesktop-Setup-{version}-x64.exe")
+        feed = dict(source="database", latest_version=version, channel="stable",
                     download_url=primary, sha256=hashlib.sha256(body).hexdigest())
         upd = updater.DesktopUpdater(platform_base_url_getter=lambda: platform_client.DEFAULT_PLATFORM_BASE_URL,
             platform_token_getter=lambda: "synthetic", updates_dir=Path(tmp) / "updates",
@@ -183,6 +183,81 @@ class TestUpdaterLogic(unittest.TestCase):
                 self.assertFalse(req.has_header("Authorization") or req.has_header("Range"))
                 if req.full_url != info["download_url"]:
                     self.assertNotIn(platform_client.DEFAULT_PLATFORM_BASE_URL, req.full_url)
+
+    def test_verified_mirror_survives_restart_and_version_change_only_on_this_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upd, info, body = self._race_fixture(tmp)
+            chosen = "v4.gh-proxy.org"
+            def fetch(req, **kwargs):
+                if req.host != chosen:
+                    raise TimeoutError()
+                return self._stream(req, body)
+            with patch.object(updater.urllib.request, "urlopen", side_effect=fetch):
+                upd.download_and_prepare_update(info)
+            other, _, _ = self._race_fixture(Path(tmp) / "other")
+            self.assertEqual(other._read_mirror(), (None, 0))
+            restarted, info, _ = self._race_fixture(tmp, "1.6.66")
+            host, rate = restarted._read_mirror()
+            self.assertEqual(host, chosen)
+            self.assertGreater(rate, 0)
+            for alternate in (False, True):
+                with patch.object(updater.urllib.request, "urlopen", side_effect=fetch) as http:
+                    restarted.download_and_prepare_update(info, use_alternate=alternate)
+                self.assertEqual(http.call_count, 1)
+                self.assertIn("https://" + chosen + "/https://github.com/", http.call_args.args[0].full_url)
+                self.assertIn("/v1.6.66/", http.call_args.args[0].full_url)
+
+    def test_blocked_or_corrupt_preference_switches_and_relearns(self):
+        for fault in ("timeout", "bad_digest", "truncated", "disconnect"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                upd, info, body = self._race_fixture(tmp)
+                upd.updates_dir.mkdir(parents=True, exist_ok=True)
+                upd._save_mirror("gh-proxy.org", 5000000)
+                calls = []
+                def fetch(req, **kwargs):
+                    calls.append(req.host)
+                    if req.host == "ghproxy.net":
+                        return self._stream(req, body)
+                    if req.host != "gh-proxy.org" or fault == "timeout":
+                        raise TimeoutError()
+                    if fault == "bad_digest":
+                        return self._stream(req, body[:-1] + b"x")
+                    resp = self._stream(req, body[:updater._PROBE_BYTES])
+                    resp.headers["Content-Length"] = str(len(body))
+                    if fault == "disconnect":
+                        read = resp.read1
+                        def fail_after_probe(n):
+                            if resp.tell() == updater._PROBE_BYTES:
+                                raise ConnectionResetError()
+                            return read(n)
+                        resp.read1 = fail_after_probe
+                    return resp
+                with patch.object(updater.urllib.request, "urlopen", side_effect=fetch):
+                    result = upd.download_and_prepare_update(info)
+                self.assertEqual(calls[0], "gh-proxy.org")
+                self.assertEqual(calls.count("gh-proxy.org"), 1)
+                self.assertEqual(upd._read_mirror()[0], "ghproxy.net")
+                self.assertEqual(result["sha256"], info["sha256"])
+                self.assertFalse(list(upd.updates_dir.rglob("*.part")))
+
+    def test_untrusted_or_unwritable_preference_cannot_redirect_or_block_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upd, info, body = self._race_fixture(tmp)
+            upd.updates_dir.mkdir(parents=True, exist_ok=True)
+            path = upd.updates_dir / "preferred-mirror.json"
+            for invalid in (b"{", b"null", b"[]", b'{"host":"other.test","bytes_per_second":40}'):
+                path.write_bytes(invalid)
+                self.assertEqual(upd._read_mirror(), (None, 0))
+            path.unlink()
+            path.mkdir()
+            def fetch(req, **kwargs):
+                if req.host != "ghproxy.net":
+                    raise TimeoutError()
+                return self._stream(req, body)
+            with patch.object(updater.urllib.request, "urlopen", side_effect=fetch) as http:
+                result = upd.download_and_prepare_update(info)
+            self.assertTrue(all(c.args[0].host in updater.INSTALLER_MIRRORS for c in http.call_args_list))
+            self.assertEqual(result["sha256"], info["sha256"])
 
     def test_race_reuses_stream_and_rejects_invalid_responses(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -235,6 +310,47 @@ class TestUpdaterLogic(unittest.TestCase):
             self.assertTrue(old.response.closed and new.response.closed)
             self.assertEqual(Path(result["artifact_path"]).read_bytes(), body)
 
+    def test_slow_remembered_mirror_replaced_after_verified_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upd, info, body = self._race_fixture(tmp)
+            upd.updates_dir.mkdir(parents=True, exist_ok=True)
+            upd._save_mirror("gh-proxy.org", 12000000)
+            calls = []
+            def fetch(req, **kwargs):
+                calls.append(req.host)
+                if req.host == "ghproxy.net":
+                    return self._stream(req, body)
+                if req.host != "gh-proxy.org":
+                    raise TimeoutError()
+                resp = self._stream(req, body)
+                read = resp.read1
+                def limited(n):
+                    if resp.tell() >= updater._PROBE_BYTES:
+                        updater.time.sleep(.015)
+                        return read(1024)
+                    return read(n)
+                resp.read1 = limited
+                return resp
+            with patch.object(updater, "_SLOW_WINDOW", .01), patch.object(
+                    updater.urllib.request, "urlopen", side_effect=fetch):
+                result = upd.download_and_prepare_update(info)
+            self.assertEqual(calls[0], "gh-proxy.org")
+            self.assertEqual(result["route_history"], ["gh-proxy.org", "ghproxy.net"])
+            self.assertEqual(upd._read_mirror()[0], "ghproxy.net")
+            self.assertEqual(Path(result["artifact_path"]).read_bytes(), body)
+
+    def test_manual_mirrors_fail_closed_and_clear_unreachable_preference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upd, info, _ = self._race_fixture(tmp)
+            upd.updates_dir.mkdir(parents=True, exist_ok=True)
+            upd._save_mirror("ghproxy.net", 1000000)
+            with patch.object(updater.urllib.request, "urlopen", side_effect=TimeoutError) as http:
+                with self.assertRaises(updater.UpdateError) as err:
+                    upd.download_and_prepare_update(info, use_alternate=True)
+            self.assertEqual(err.exception.code, "download_failed")
+            self.assertCountEqual([c.args[0].host for c in http.call_args_list], updater.INSTALLER_MIRRORS)
+            self.assertEqual(upd._read_mirror(), (None, 0))
+
     def test_race_all_unavailable_retries_original_with_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             upd, info, body = self._race_fixture(tmp)
@@ -286,6 +402,39 @@ class TestUpdaterLogic(unittest.TestCase):
             with upd._download_lock, self.assertRaises(updater.UpdateError) as err:
                 upd.download_and_prepare_update(info)
             self.assertEqual(err.exception.code, "download_in_progress")
+
+    @unittest.skipUnless(os.name == "nt", "Windows process flags")
+    def test_installer_survives_host_exit_and_only_script_console_is_hidden(self):
+        with patch.object(subprocess, "Popen") as launch:
+            updater.DesktopUpdater._default_launch_detached(["installer.exe", "/UPDATE", "/P", "/R"])
+            kw = launch.call_args.kwargs
+            self.assertTrue(kw["creationflags"] & subprocess.CREATE_BREAKAWAY_FROM_JOB)
+            self.assertFalse(kw["creationflags"] & subprocess.CREATE_NO_WINDOW)
+            self.assertTrue(kw["startupinfo"].dwFlags & subprocess.STARTF_USESHOWWINDOW)
+            self.assertEqual(kw["startupinfo"].wShowWindow, 1)
+            updater.DesktopUpdater._default_launch_detached(["cmd.exe", "/c", "update.cmd"])
+            flags = launch.call_args.kwargs["creationflags"]
+            self.assertTrue(flags & subprocess.CREATE_BREAKAWAY_FROM_JOB)
+            self.assertTrue(flags & subprocess.CREATE_NO_WINDOW)
+
+    def test_tampered_installer_and_failed_launch_do_not_request_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upd, info, body = self._race_fixture(tmp)
+            with patch.object(updater.urllib.request, "urlopen", side_effect=TimeoutError), \
+                    patch.object(upd, "_http_download", side_effect=lambda url, dest, *a: dest.write_bytes(body)):
+                ready = upd.download_and_prepare_update(info)
+            path = Path(ready["artifact_path"])
+            with patch.object(upd, "_process_launcher", side_effect=PermissionError()) as launch:
+                path.write_bytes(b"tampered")
+                with self.assertRaises(updater.UpdateError) as err:
+                    upd.apply_prepared_update()
+                self.assertEqual(err.exception.code, "sha256_mismatch")
+                launch.assert_not_called()
+                path.write_bytes(body)
+                with self.assertRaises(updater.UpdateError) as err:
+                    upd.apply_prepared_update()
+                self.assertEqual(err.exception.code, "launch_update_failed")
+                launch.assert_called_once_with([str(path), "/UPDATE", "/P", "/R"])
 
     def test_stable_never_probes_github_after_platform_response(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

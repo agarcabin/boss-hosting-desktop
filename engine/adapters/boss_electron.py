@@ -337,10 +337,10 @@ BOSS_CHAT_URL_RE = re.compile(
 CLIENT_MODULE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("recommend", BOSS_RECOMMEND_HOST_URL_RE),
     ("chat", BOSS_CHAT_URL_RE),
-    ("jobs", re.compile(r"^https://www\.zhipin\.com/web/client/job/list(?:[/?#]|$)", re.I)),
+    ("jobs", BOSS_JOB_LIST_URL_RE),
     ("interaction", re.compile(r"^https://www\.zhipin\.com/web/client/interaction(?:[/?#]|$)", re.I)),
     ("mall", re.compile(r"^https://www\.zhipin\.com/web/client/business/mall(?:[/?#]|$)", re.I)),
-    ("data", re.compile(r"^https://www\.zhipin\.com/web/client/data-recruit(?:[/?#]|$)", re.I)),
+    ("data", BOSS_DATA_RECRUIT_URL_RE),
     ("interview", re.compile(r"^https://www\.zhipin\.com/web/client/report/interview(?:[/?#]|$)", re.I)),
 )
 
@@ -1717,6 +1717,13 @@ def scroll_element_into_view(
 
 # ------------------------------------------------------------------ Gate 0.5 Three-Layer & RawViewWalker Semantics
 
+def _is_workbench_host(url: str) -> bool:
+    return bool(
+        BOSS_CLIENT_HOST_URL_RE.match(url) or BOSS_RECOMMEND_HOST_URL_RE.match(url) or BOSS_CHAT_URL_RE.match(url)
+        or ("/web/chat/" in url and (BOSS_JOB_LIST_URL_RE.match(url) or BOSS_DATA_RECRUIT_URL_RE.match(url)))
+    )
+
+
 def classify_document_layers(docs: list[DocumentInfo]) -> DocumentLayers:
     """Classify discovered UIA3 Documents into Gate 0.5 Layer 0 / Layer 1 / Layer 2."""
     layers = DocumentLayers()
@@ -1732,11 +1739,7 @@ def classify_document_layers(docs: list[DocumentInfo]) -> DocumentLayers:
         if BOSS_RECOMMEND_FRAME_URL_RE.match(url):
             layers.recommend_frame = doc
             continue
-        if (
-            BOSS_CLIENT_HOST_URL_RE.match(url)
-            or BOSS_RECOMMEND_HOST_URL_RE.match(url)
-            or BOSS_CHAT_URL_RE.match(url)
-        ):
+        if _is_workbench_host(url):
             layers.client_host = doc
             continue
         if BOSS_BUSINESS_URL_RE.match(url):
@@ -4677,8 +4680,7 @@ def _daily_workbench_scope(window, docs, surface):
     # sign-in document or app process invalidates the fallback across restarts.
     visible = [d for d in docs if not d.is_offscreen]
     shells = [d for d in visible if d.url.startswith("file:") and WORKBENCH_SHELL_RE.search(d.url)]
-    hosts = [d for d in visible if BOSS_CLIENT_HOST_URL_RE.match(d.url) or BOSS_CHAT_URL_RE.match(d.url)
-             or BOSS_RECOMMEND_HOST_URL_RE.match(d.url)]
+    hosts = [d for d in visible if _is_workbench_host(d.url)]
     if len(shells) != 1 or len(hosts) != 1 or not window.pid or not window.hwnd:
         return ""
     if any(not d.runtime_id for d in (shells[0], hosts[0])):
@@ -4688,6 +4690,25 @@ def _daily_workbench_scope(window, docs, surface):
         return ""
     parts = (window.pid, born, window.hwnd, shells[0].runtime_id, hosts[0].runtime_id, surface)
     return "workbench:" + hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def _restored_job_visit_scope(window, original_window, url, *observations):
+    """A manual refresh remounts the job renderer on each independent visit."""
+    if not window or not original_window or not BOSS_JOB_LIST_URL_RE.match(url):
+        return ""
+    shell = None
+    for docs in observations:
+        ids = [d.runtime_id for d in docs if not d.is_offscreen and d.url.startswith("file:")
+               and WORKBENCH_SHELL_RE.search(d.url)]
+        if len(ids) != 1 or not ids[0] or (shell and ids[0] != shell):
+            return ""
+        shell = ids[0]
+    pid, hwnd, born = original_window
+    if not shell or not born or (pid, hwnd) != (window.pid, window.hwnd) or born != _process_birth(pid):
+        return ""
+    # Account observations are checked separately by the retry coordinator.
+    parts = (pid, born, hwnd, shell, url)
+    return "job-visit:" + hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
 def _performance_account(adapter, docs, walker):
@@ -6385,6 +6406,27 @@ class Win32BossBackend:
                     current = int(api.GetWindowLongW(h, gwl_exstyle) or 0)
                     api.SetWindowLongW(h, gwl_exstyle, current & ~ws_ex_noactivate)
 
+    @contextlib.contextmanager
+    def protect_job_window(self, hwnd: int, pid: int):
+        """Keep the top-level window and Chromium renderers nonactivating until readback."""
+        api = ctypes.WinDLL("user32", use_last_error=True)
+        handle = wintypes.HWND(hwnd)
+        def same_window():
+            owner = wintypes.DWORD()
+            return bool(hwnd and pid and api.GetWindowThreadProcessId(handle, ctypes.byref(owner))
+                        and owner.value == pid and api.IsWindowVisible(handle) and not api.IsIconic(handle))
+        if not same_window():
+            yield lambda: False
+            return
+        with self.noactivate_window_scope(hwnd, user32=api):
+            def protected():
+                if not same_window():
+                    return False
+                # A remounted renderer may not be covered by the original scope.
+                return all(api.GetWindowLongW(wintypes.HWND(h), -20) & 0x08000000
+                           for h in (hwnd, *self.list_render_child_hwnds(hwnd)))
+            yield protected
+
     def click_chat_point_direct(
         self, hwnd: int, element: Any, point: tuple[int, int] | None = None,
     ) -> bool:
@@ -6414,13 +6456,28 @@ class Win32BossBackend:
             uia = self._get_uia()
             walker = uia.RawViewWalker
             px, py = self.map_uia_point_to_physical_screen(int(hwnd), x, y)
-            hit = uia.ElementFromPoint(U.tagPOINT(int(px), int(py)))
-            for _ in range(12):
-                if not hit or _element_control_type(hit) == CT_DOCUMENT:
-                    break
-                if uia.CompareElements(hit, row):
-                    return True
-                hit = walker.GetParentElement(hit)
+            point = U.tagPOINT(int(px), int(py))
+            # Chromium can answer the first hit test from the old AX cache
+            # (the document/table underneath the popup). Retry only this point,
+            # never click, wheel or move the pointer to refresh the cache.
+            for attempt in range(2):
+                hit = uia.ElementFromPoint(point)
+                if not hit or hit.CurrentProcessId != row.CurrentProcessId:
+                    return False
+                for _ in range(12):
+                    if not hit or _element_control_type(hit) == CT_DOCUMENT:
+                        break
+                    if uia.CompareElements(hit, row):
+                        return True
+                    hit = walker.GetParentElement(hit)
+                if not attempt:
+                    time.sleep(0.030)
+                    if _element_is_offscreen(row):
+                        return False
+                    box = _element_bounds(row)
+                    if not (_bounds_available(box) and box["x"] <= x < box["x"] + box["width"]
+                            and box["y"] <= y < box["y"] + box["height"]):
+                        return False
         except Exception:
             pass
         return False
@@ -7530,6 +7587,66 @@ class Win32BossBackend:
             "nudged_swapchain": nudged,
         }
 
+    def _display_owner_pid(self, user32, hwnd):
+        """Reject stale handles and dialogs before moving or recalling a client."""
+        pid = wintypes.DWORD()
+        cls = ctypes.create_unicode_buffer(256)
+        user32.GetAncestor.restype = wintypes.HWND
+        if (not hwnd or not user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                or not pid.value or user32.GetAncestor(hwnd, 2) != hwnd
+                or not user32.GetClassNameW(hwnd, cls, len(cls)) or cls.value not in ALLOWED_WINDOW_CLASSES
+                or not user32.IsWindowEnabled(hwnd) or user32.IsHungAppWindow(hwnd)):
+            return 0
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        image = self._query_image(kernel, pid.value)
+        return pid.value if os.path.basename(image).casefold() == BOSS_MAIN_EXE else 0
+
+    @staticmethod
+    def _display_for_hwnd(user32, hwnd):
+        class MONITORINFOEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD),
+                ("szDevice", wintypes.WCHAR * 32),
+            ]
+
+        # A missing/offscreen window or failed native read must not inherit the requested target.
+        user32.MonitorFromWindow.restype = wintypes.HANDLE
+        monitor = user32.MonitorFromWindow(hwnd, 0)  # MONITOR_DEFAULTTONULL
+        info = MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(info)
+        if monitor and user32.GetMonitorInfoW(wintypes.HANDLE(monitor), ctypes.byref(info)) and info.szDevice:
+            return bool(info.dwFlags & MONITORINFOF_PRIMARY), str(info.szDevice)
+        return None, ""
+
+    def _inside_work_area(self, hwnd: int, work_rect) -> bool:
+        # MonitorFromWindow only checks the largest intersection. A DPI resize
+        # can leave the lower/right part on another screen, even with WS_MAXIMIZE.
+        rect = wintypes.RECT()
+        try:
+            visible = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                wintypes.HWND(hwnd), 9, ctypes.byref(rect), ctypes.sizeof(rect)
+            ) == 0
+        except (AttributeError, OSError):
+            visible = False
+        if visible:
+            frame = (rect.left, rect.top, rect.right, rect.bottom)
+            margin = 4
+        else:
+            frame = self.get_window_rect(hwnd)
+            try:
+                dpi = ctypes.windll.user32.GetDpiForWindow(wintypes.HWND(hwnd))
+            except (AttributeError, OSError):
+                dpi = 96
+            margin = max(12, round((dpi or 96) / 8))  # Invisible resize borders.
+        if not frame:
+            return False
+        l, t, r, b = map(int, work_rect)
+        x, y, end_x, end_y = frame
+        return l - margin <= x < end_x <= r + margin and t - margin <= y < end_y <= b + margin
+
     def move_window_to_monitor(
         self,
         hwnd: int,
@@ -7537,239 +7654,155 @@ class Win32BossBackend:
         *,
         activate_on_primary: bool = False,
     ) -> dict[str, Any]:
-        """Move BOSS window onto the target monitor work area without requiring an active run."""
+        """Move the visible BOSS window, keeping native maximization across DPI changes."""
         if os.name != "nt":
             raise BossElectronError("switch_display_requires_windows")
         self._enable_dpi()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
-
-        class RECT(ctypes.Structure):
-            _fields_ = [
-                ("left", wintypes.LONG),
-                ("top", wintypes.LONG),
-                ("right", wintypes.LONG),
-                ("bottom", wintypes.LONG),
-            ]
-
-        class MONITORINFOEXW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.DWORD),
-                ("rcMonitor", RECT),
-                ("rcWork", RECT),
-                ("dwFlags", wintypes.DWORD),
-                ("szDevice", wintypes.WCHAR * 32),
-            ]
-
-        class POINT(ctypes.Structure):
-            _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
-
-        class WINDOWPLACEMENT(ctypes.Structure):
-            _fields_ = [
-                ("length", wintypes.UINT),
-                ("flags", wintypes.UINT),
-                ("showCmd", wintypes.UINT),
-                ("ptMinPosition", POINT),
-                ("ptMaxPosition", POINT),
-                ("rcNormalPosition", RECT),
-            ]
-
-        sw_show_normal = 1
-        sw_maximize = 3
-        swp_no_zorder = 0x0004
-        swp_no_activate = 0x0010
-        swp_frame_changed = 0x0020
-        swp_flags = swp_no_zorder | swp_no_activate | swp_frame_changed | SWP_SHOWWINDOW
-
+        hwnd = int(hwnd)
         work_rect = target_monitor.get("work_rect") or target_monitor.get("rect")
         if not work_rect or len(work_rect) != 4:
             raise BossElectronError("invalid_target_monitor_rect")
-        w_left, w_top, w_right, w_bottom = (int(work_rect[0]), int(work_rect[1]), int(work_rect[2]), int(work_rect[3]))
-        work_w = max(MIN_MAIN_WINDOW_WIDTH, w_right - w_left)
-        work_h = max(MIN_MAIN_WINDOW_HEIGHT, w_bottom - w_top)
-        target_is_primary = bool(target_monitor.get("is_primary"))
-        target_device = str(target_monitor.get("device") or "")
+        left, top, right, bottom = map(int, work_rect)
+        width, height = right - left, bottom - top
+        primary = bool(target_monitor.get("is_primary"))
+        device = str(target_monitor.get("device") or "")
+        if not device or min(width, height) <= 0:
+            return {"ok": False, "code": "invalid_target_monitor", "target_device": device}
 
-        def _query_monitor_state() -> tuple[bool, str]:
-            hmon = user32.MonitorFromWindow(int(hwnd), MONITOR_DEFAULTTONEAREST)
-            cur_pri = target_is_primary
-            cur_dev = target_device
-            if hmon:
-                mi_q = MONITORINFOEXW()
-                mi_q.cbSize = ctypes.sizeof(MONITORINFOEXW)
-                if user32.GetMonitorInfoW(wintypes.HANDLE(hmon), ctypes.byref(mi_q)):
-                    cur_pri = bool(mi_q.dwFlags & MONITORINFOF_PRIMARY)
-                    cur_dev = str(mi_q.szDevice or cur_dev)
-            return cur_pri, cur_dev
-
-        def _wait_unzoomed(timeout_s: float = 0.5) -> None:
-            deadline = time.monotonic() + timeout_s
-            while time.monotonic() < deadline:
-                if not user32.IsZoomed(int(hwnd)) and not user32.IsIconic(int(hwnd)):
-                    return
-                time.sleep(0.025)
-
-        # Physical display: leave display modes, scaling and Chromium child surfaces alone.
-        # Move via a maximized placement instead of restoring to a smaller window first.
-        if not target_is_primary and target_device:
-            import virtual_display
-            if not virtual_display.is_virtual_device(target_device):
-                was_zoomed = bool(user32.IsZoomed(int(hwnd)))
-                wp = WINDOWPLACEMENT()
-                wp.length = ctypes.sizeof(WINDOWPLACEMENT)
-                wp.showCmd = sw_maximize
-                wp.rcNormalPosition = RECT(w_left, w_top, w_right, w_bottom)
-                user32.SetWindowPlacement(int(hwnd), ctypes.byref(wp))
-                user32.ShowWindow(int(hwnd), sw_maximize)
-                for attempt in range(12):
-                    time.sleep(0.05)
-                    on_primary, actual_device = _query_monitor_state()
-                    if actual_device == target_device and not on_primary and user32.IsZoomed(int(hwnd)):
-                        return {"ok": True, "state": "moved", "hwnd": int(hwnd), "was_zoomed": was_zoomed,
-                                "display_target": "secondary", "display": "副屏", "on_secondary_display": True,
-                                "device": actual_device, "target_device": target_device, "frame_sync": {},
-                                "rect": [w_left, w_top, w_right, w_bottom]}
-                    if attempt == 4:
-                        user32.SetWindowPos(int(hwnd), None, w_left, w_top, w_right - w_left,
-                                            w_bottom - w_top, swp_flags)
-                        user32.ShowWindow(int(hwnd), sw_maximize)
-                return {"ok": False, "code": "monitor_move_unconfirmed", "device": actual_device,
-                        "target_device": target_device, "message": "未能确认 BOSS 已在真实副屏最大化"}
-
-        if user32.IsIconic(int(hwnd)):
-            user32.ShowWindow(int(hwnd), SW_RESTORE)
-            _wait_unzoomed(0.4)
-        was_zoomed = bool(user32.IsZoomed(int(hwnd)))
-        if was_zoomed:
-            # Cross-process ShowWindow(SW_RESTORE) on Electron windows is asynchronous;
-            # wait briefly until WS_MAXIMIZE clears so SetWindowPos actually crosses monitors
-            # instead of snapping back to primary's rcNormalPosition.
-            user32.ShowWindow(int(hwnd), SW_RESTORE)
-            _wait_unzoomed(0.5)
-
-        cur_rect = RECT()
-        if was_zoomed or not user32.GetWindowRect(int(hwnd), ctypes.byref(cur_rect)):
-            # Anchor directly at (w_left, w_top) without positive margin offsets so frameless Electron
-            # WM_NCCALCSIZE normal->maximized transitions never shift WS_CHILD origins negative.
-            new_x = w_left
-            new_y = w_top
-            target_w = work_w
-            target_h = work_h
-        else:
-            cur_w = max(MIN_MAIN_WINDOW_WIDTH, int(cur_rect.right - cur_rect.left))
-            cur_h = max(MIN_MAIN_WINDOW_HEIGHT, int(cur_rect.bottom - cur_rect.top))
-            target_w = min(cur_w, work_w)
-            target_h = min(cur_h, work_h)
-            new_x = w_left + max(0, (work_w - target_w) // 2)
-            new_y = w_top + max(0, (work_h - target_h) // 2)
-
-        def _apply_placement_fallback() -> None:
-            if not hasattr(user32, "SetWindowPlacement"):
-                return
-            wp = WINDOWPLACEMENT()
-            wp.length = ctypes.sizeof(WINDOWPLACEMENT)
-            wp.flags = 0
-            wp.showCmd = sw_maximize if was_zoomed else sw_show_normal
-            wp.rcNormalPosition = RECT(int(new_x), int(new_y), int(new_x + target_w), int(new_y + target_h))
-            with contextlib.suppress(Exception):
-                user32.SetWindowPlacement(int(hwnd), ctypes.byref(wp))
-
-        try:
-            moved_ok = bool(
-                user32.SetWindowPos(
-                    int(hwnd),
-                    None,
-                    int(new_x),
-                    int(new_y),
-                    int(target_w),
-                    int(target_h),
-                    swp_flags,
-                )
-            )
-            # Second pass after crossing DPI boundary if WM_DPICHANGED shifted coordinates.
-            after_rect = RECT()
-            if moved_ok and user32.GetWindowRect(int(hwnd), ctypes.byref(after_rect)):
-                if (
-                    after_rect.left < w_left - 32
-                    or after_rect.left >= w_right
-                    or after_rect.top < w_top - 32
-                    or after_rect.top >= w_bottom
-                ):
-                    user32.SetWindowPos(
-                        int(hwnd),
-                        None,
-                        int(new_x),
-                        int(new_y),
-                        int(target_w),
-                        int(target_h),
-                        swp_flags,
-                    )
-        finally:
-            if was_zoomed:
-                user32.ShowWindow(int(hwnd), sw_maximize)
-
-        on_primary, actual_device = _query_monitor_state()
-        if on_primary != target_is_primary:
-            # Retry via SetWindowPlacement (atomically updates rcNormalPosition + showCmd on target monitor)
-            _apply_placement_fallback()
-            if not was_zoomed:
-                user32.SetWindowPos(
-                    int(hwnd),
-                    None,
-                    int(new_x),
-                    int(new_y),
-                    int(target_w),
-                    int(target_h),
-                    swp_flags,
-                )
-            time.sleep(0.06)
-            on_primary, actual_device = _query_monitor_state()
-
-        if was_zoomed:
-            time.sleep(0.04)
-        frame_sync = self.sync_chromium_window_frame(int(hwnd))
-
-        fg_ok = False
-        if on_primary == target_is_primary and target_is_primary and activate_on_primary:
-            import focus_guard
-
-            fg_ok = bool(focus_guard.restore_foreground(int(hwnd), timeout_seconds=0.35))
-
-        final_rect_struct = RECT()
-        final_rect: list[int] | None = None
-        if user32.GetWindowRect(int(hwnd), ctypes.byref(final_rect_struct)):
-            final_rect = [
-                int(final_rect_struct.left),
-                int(final_rect_struct.top),
-                int(final_rect_struct.right),
-                int(final_rect_struct.bottom),
+        class WINDOWPLACEMENT(ctypes.Structure):
+            _fields_ = [
+                ("length", wintypes.UINT), ("flags", wintypes.UINT), ("showCmd", wintypes.UINT),
+                ("ptMinPosition", wintypes.POINT), ("ptMaxPosition", wintypes.POINT),
+                ("rcNormalPosition", wintypes.RECT),
             ]
 
-        landed_ok = (on_primary == target_is_primary)
-        display_target = "primary" if on_primary else "secondary"
-        out: dict[str, Any] = {
-            "ok": landed_ok,
-            "state": "moved" if landed_ok else "move_unconfirmed",
-            "hwnd": int(hwnd),
-            "was_zoomed": was_zoomed,
-            "display_target": display_target,
-            "display": "主屏" if on_primary else "副屏",
-            "on_secondary_display": not on_primary,
-            "device": actual_device,
-            "target_device": target_device,
-            "frame_sync": frame_sync,
-        }
-        if target_is_primary and activate_on_primary:
-            out["brought_to_foreground"] = fg_ok
-        if not landed_ok:
-            out["code"] = "monitor_move_unconfirmed"
-            out["message"] = (
-                "未能将 BOSS 窗口移至副屏，请确认系统显示模式为「扩展」后重试"
-                if not target_is_primary
-                else "未能将 BOSS 窗口拉回主屏，请手动切换或重试"
-            )
-        if final_rect is not None:
-            out["rect"] = final_rect
-        return out
+        physical_secondary = False
+        if not primary:
+            import virtual_display
+            physical_secondary = not virtual_display.is_virtual_device(device)
+
+        pid = self._display_owner_pid(user32, hwnd)
+        unavailable = {"ok": False, "code": "boss_window_unavailable", "target_device": device,
+                       "message": "BOSS 窗口已变化或不可用，未继续切屏"}
+        if not pid:
+            return unavailable
+        # Never show a tray/minimized window as a side effect of background placement.
+        flags = 0x0004 | 0x0010 | 0x0020 | 0x0200  # NOZORDER | NOACTIVATE | FRAMECHANGED | NOOWNERZORDER
+        with self.protect_job_window(hwnd, pid) as protected:
+            def safe():
+                return protected() and user32.IsWindowEnabled(hwnd) and not user32.IsHungAppWindow(hwnd)
+
+            if not safe():
+                return unavailable
+            was_zoomed = bool(user32.IsZoomed(hwnd))
+            maximize = was_zoomed or physical_secondary
+            route = "placement" if maximize else "windowed"
+
+            def landed():
+                return (self._display_for_hwnd(user32, hwnd) == (primary, device)
+                        and (not maximize or user32.IsZoomed(hwnd))
+                        and self._inside_work_area(hwnd, work_rect))
+
+            def confirmed(samples=10):
+                # An Electron DPI change can queue a second placement after the first frame.
+                previous = False
+                for _ in range(samples):
+                    if not safe():
+                        return False
+                    current = landed()
+                    if previous and current:
+                        return True
+                    previous = current
+                    time.sleep(0.04)
+                return False
+
+            def place(rect, show):
+                wp = WINDOWPLACEMENT()
+                wp.length = ctypes.sizeof(wp)
+                wp.showCmd = show
+                wp.ptMaxPosition = wintypes.POINT(-1, -1)
+                wp.rcNormalPosition = wintypes.RECT(*rect)
+                return bool(user32.SetWindowPlacement(hwnd, ctypes.byref(wp)))
+
+            moved = False
+            if maximize:
+                # Let Windows keep WS_MAXIMIZE during the move. Some Chromium builds
+                # update only rcNormalPosition, so try a passive move before any restore.
+                if place(work_rect, 3) and safe():
+                    if not user32.IsZoomed(hwnd):
+                        user32.ShowWindow(hwnd, 3)
+                    moved = confirmed(6)
+                if not moved and safe():
+                    route = "position_maximized"
+                    user32.SetWindowPos(hwnd, None, left, top, width, height, flags)
+                    if safe() and not user32.IsZoomed(hwnd):
+                        user32.ShowWindow(hwnd, 3)
+                    moved = confirmed()
+
+            # Physical secondary outputs never need an unzoom or a renderer resize.
+            # Retain the guarded legacy restore/move/remaximize route for older VDDs.
+            if not moved and not physical_secondary and safe():
+                if maximize:
+                    route = "restore_fallback"
+                    x, y, w, h = left, top, width, height
+                else:
+                    current = self.get_window_rect(hwnd)
+                    if not current:
+                        return unavailable
+                    w = min(width, max(MIN_MAIN_WINDOW_WIDTH, current[2] - current[0]))
+                    h = min(height, max(MIN_MAIN_WINDOW_HEIGHT, current[3] - current[1]))
+                    x, y = left + (width - w) // 2, top + (height - h) // 2
+                try:
+                    if maximize and user32.IsZoomed(hwnd):
+                        user32.ShowWindow(hwnd, SW_RESTORE)
+                        for _ in range(20):
+                            if not safe() or not user32.IsZoomed(hwnd):
+                                break
+                            time.sleep(0.025)
+                    if safe() and not user32.IsZoomed(hwnd):
+                        user32.SetWindowPos(hwnd, None, x, y, w, h, flags)
+                        if safe() and (self._display_for_hwnd(user32, hwnd) != (primary, device)
+                                       or not self._inside_work_area(hwnd, work_rect)):
+                            # Reapply after WM_DPICHANGED or fall back to workspace placement.
+                            user32.SetWindowPos(hwnd, None, x, y, w, h, flags)
+                            if safe() and self._display_for_hwnd(user32, hwnd) != (primary, device):
+                                place((x, y, x + w, y + h), 3 if maximize else 4)
+                finally:
+                    if maximize and safe() and not user32.IsZoomed(hwnd):
+                        user32.ShowWindow(hwnd, 3)
+                moved = confirmed()
+
+            if not safe():
+                return unavailable
+            frame_sync = self.sync_chromium_window_frame(hwnd) if moved and not physical_secondary else {}
+            if not safe():
+                return unavailable
+            on_primary, actual_device = self._display_for_hwnd(user32, hwnd)
+            zoomed = bool(user32.IsZoomed(hwnd))
+            inside = self._inside_work_area(hwnd, work_rect)
+            ok = bool(moved and inside and (on_primary, actual_device) == (primary, device)
+                      and (not maximize or zoomed))
+            result = {
+                "inside_work_area": inside,
+                "ok": ok, "state": "moved" if ok else "move_unconfirmed", "hwnd": hwnd,
+                "was_zoomed": was_zoomed, "is_zoomed": zoomed, "move_route": route,
+                "display_target": ("primary" if on_primary else "secondary") if actual_device else "unknown",
+                "display": ("主屏" if on_primary else "副屏") if actual_device else "未知",
+                "on_secondary_display": on_primary is False, "device": actual_device,
+                "target_device": device, "frame_sync": frame_sync,
+            }
+            final_rect = self.get_window_rect(hwnd)
+            if final_rect:
+                result["rect"] = list(final_rect)
+            if not ok:
+                result.update(code="monitor_move_unconfirmed", message="未能确认 BOSS 已按原窗口状态移至目标屏幕")
+                return result
+
+        if primary and activate_on_primary and self._display_owner_pid(user32, hwnd) == pid:
+            import focus_guard
+            result["brought_to_foreground"] = bool(focus_guard.restore_foreground(hwnd, timeout_seconds=0.35))
+        return result
 
     def get_window_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
         """Query live virtual-desktop window bounds (supporting negative/offset secondary monitors)."""
@@ -7923,128 +7956,58 @@ class Win32BossBackend:
         return queued
 
     def recall_window_to_primary(self, hwnd: int) -> dict[str, Any]:
-        """Move BOSS window onto primary monitor work area, restore if iconic, and bring forward."""
+        """Explicit recall may wake an iconic window. Use the same verified migration as switch_display."""
         if os.name != "nt":
             raise BossElectronError("recall_requires_windows")
         self._enable_dpi()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
+        hwnd = int(hwnd)
+        primary = next((monitor for monitor in self.list_display_monitors() if monitor.get("is_primary")), None)
+        if not primary or not primary.get("device") or not primary.get("work_rect"):
+            return {"ok": False, "code": "primary_monitor_unavailable", "hwnd": hwnd}
+        pid = self._display_owner_pid(user32, hwnd)
+        if not pid:
+            return {"ok": False, "code": "boss_window_unavailable", "hwnd": hwnd}
 
-        class RECT(ctypes.Structure):
-            _fields_ = [
-                ("left", wintypes.LONG),
-                ("top", wintypes.LONG),
-                ("right", wintypes.LONG),
-                ("bottom", wintypes.LONG),
-            ]
+        on_primary, device = self._display_for_hwnd(user32, hwnd)
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        elif not user32.IsWindowVisible(hwnd):
+            user32.ShowWindow(hwnd, SW_SHOW)
+        if (not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd)
+                or self._display_owner_pid(user32, hwnd) != pid):
+            return {"ok": False, "code": "boss_window_unavailable", "hwnd": hwnd}
 
-        class MONITORINFOEXW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.DWORD),
-                ("rcMonitor", RECT),
-                ("rcWork", RECT),
-                ("dwFlags", wintypes.DWORD),
-                ("szDevice", wintypes.WCHAR * 32),
-            ]
-
-        cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE, wintypes.HDC, ctypes.POINTER(RECT), wintypes.LPARAM)
-        primary_work: tuple[int, int, int, int] | None = None
-        primary_device = ""
-
-        def _mon_cb(hmon: int, _hdc: int, _lprect: Any, _data: int) -> bool:
-            nonlocal primary_work, primary_device
-            mi = MONITORINFOEXW()
-            mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
-            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)) and (mi.dwFlags & MONITORINFOF_PRIMARY):
-                primary_work = (
-                    int(mi.rcWork.left),
-                    int(mi.rcWork.top),
-                    int(mi.rcWork.right),
-                    int(mi.rcWork.bottom),
-                )
-                primary_device = str(mi.szDevice or "")
-                return False
-            return True
-
-        cb = cb_type(_mon_cb)
-        user32.EnumDisplayMonitors(None, None, cb, 0)
-
-        hmon_cur = user32.MonitorFromWindow(int(hwnd), MONITOR_DEFAULTTONEAREST)
-        was_on_secondary = False
-        if hmon_cur:
-            mi_cur = MONITORINFOEXW()
-            mi_cur.cbSize = ctypes.sizeof(MONITORINFOEXW)
-            if user32.GetMonitorInfoW(hmon_cur, ctypes.byref(mi_cur)):
-                was_on_secondary = not bool(mi_cur.dwFlags & MONITORINFOF_PRIMARY)
-
-        if user32.IsIconic(int(hwnd)):
-            user32.ShowWindow(int(hwnd), SW_RESTORE)
+        rect = self.get_window_rect(hwnd)
+        if not rect:
+            return {"ok": False, "code": "window_rect_unavailable", "hwnd": hwnd}
+        left, top, right, bottom = primary["work_rect"]
+        offscreen = (min(rect[2], right) - max(rect[0], left) < min(200, max(100, (rect[2]-rect[0]) // 3))
+                     or min(rect[3], bottom) - max(rect[1], top) < min(150, max(80, (rect[3]-rect[1]) // 3)))
+        move = not on_primary or device != primary["device"] or offscreen
+        if move:
+            result = self.move_window_to_monitor(hwnd, primary)
         else:
-            user32.ShowWindow(int(hwnd), SW_SHOW)
+            frame_sync = self.sync_chromium_window_frame(hwnd)
+            confirmed = self._display_for_hwnd(user32, hwnd) == (True, primary["device"])
+            result = {"ok": confirmed, "hwnd": hwnd, "display": "主屏" if confirmed else "未知",
+                      "device": device, "frame_sync": frame_sync}
 
-        was_zoomed = bool(user32.IsZoomed(int(hwnd)))
-        cur_rect = RECT()
-        has_cur_rect = bool(user32.GetWindowRect(int(hwnd), ctypes.byref(cur_rect)))
-        is_offscreen_from_primary = False
-        if primary_work is not None and has_cur_rect:
-            pl, pt, pr, pb = primary_work
-            cw = max(1, int(cur_rect.right - cur_rect.left))
-            ch = max(1, int(cur_rect.bottom - cur_rect.top))
-            inter_w = max(0, min(int(cur_rect.right), pr) - max(int(cur_rect.left), pl))
-            inter_h = max(0, min(int(cur_rect.bottom), pb) - max(int(cur_rect.top), pt))
-            is_offscreen_from_primary = inter_w < min(200, max(100, cw // 3)) or inter_h < min(150, max(80, ch // 3))
-
-        moved = False
-        if (was_on_secondary or is_offscreen_from_primary) and primary_work is not None:
-            left, top, right, bottom = primary_work
-            work_w = max(MIN_MAIN_WINDOW_WIDTH, right - left)
-            work_h = max(MIN_MAIN_WINDOW_HEIGHT, bottom - top)
-            if was_zoomed:
-                user32.ShowWindow(int(hwnd), SW_RESTORE)
-                deadline_u = time.monotonic() + 0.5
-                while time.monotonic() < deadline_u and user32.IsZoomed(int(hwnd)):
-                    time.sleep(0.025)
-                target_w, target_h, new_x, new_y = work_w, work_h, left, top
-            elif has_cur_rect:
-                cur_w = max(MIN_MAIN_WINDOW_WIDTH, int(cur_rect.right - cur_rect.left))
-                cur_h = max(MIN_MAIN_WINDOW_HEIGHT, int(cur_rect.bottom - cur_rect.top))
-                target_w = min(cur_w, work_w)
-                target_h = min(cur_h, work_h)
-                new_x = left + max(0, (work_w - target_w) // 2)
-                new_y = top + max(0, (work_h - target_h) // 2)
-            else:
-                target_w, target_h, new_x, new_y = work_w, work_h, left, top
-            user32.SetWindowPos(
-                int(hwnd),
-                None,
-                int(new_x),
-                int(new_y),
-                int(target_w),
-                int(target_h),
-                SWP_SHOWWINDOW | 0x0020,  # SWP_FRAMECHANGED
-            )
-            if was_zoomed:
-                user32.ShowWindow(int(hwnd), 3)  # SW_MAXIMIZE
-                time.sleep(0.04)
-            moved = True
-
-        frame_sync = self.sync_chromium_window_frame(int(hwnd))
+        result.update(was_on_secondary_display=on_primary is False, was_offscreen=offscreen,
+                      moved_to_primary=bool(move and result["ok"]), brought_to_foreground=False)
+        if not result["ok"]:
+            result.setdefault("code", "monitor_move_unconfirmed")
+            return result
+        if (self._display_owner_pid(user32, hwnd) != pid or not user32.IsWindowVisible(hwnd)
+                or user32.IsIconic(hwnd)):
+            result.update(ok=False, code="boss_window_unavailable", moved_to_primary=False)
+            return result
         import focus_guard
-
-        fg_ok = bool(focus_guard.restore_foreground(int(hwnd), timeout_seconds=0.35))
-        if not fg_ok:
-            user32.BringWindowToTop(int(hwnd))
-            fg_ok = bool(user32.SetForegroundWindow(int(hwnd)))
-        return {
-            "ok": True,
-            "hwnd": int(hwnd),
-            "was_on_secondary_display": was_on_secondary,
-            "was_offscreen": is_offscreen_from_primary,
-            "moved_to_primary": moved,
-            "display": "主屏",
-            "device": primary_device,
-            "brought_to_foreground": fg_ok,
-            "frame_sync": frame_sync,
-        }
+        result["brought_to_foreground"] = bool(focus_guard.restore_foreground(hwnd, timeout_seconds=0.35))
+        if not result["brought_to_foreground"]:
+            user32.BringWindowToTop(hwnd)
+            result["brought_to_foreground"] = bool(user32.SetForegroundWindow(hwnd))
+        return result
 
     def launch_exe(self, exe_path: Path) -> None:
         exe = Path(exe_path)
@@ -8415,12 +8378,180 @@ class BossElectronAdapter:
             uia_metrics.record("documents", windows=len(handles), docs=len(dedup),
                                elapsed_ms=(time.perf_counter()-sample_started)*1000)
             if dedup:
-                return list(dedup.values())
+                docs = list(dedup.values())
+                # The job and report readers rediscover documents after each
+                # navigation. Never reuse the previous tab's visibility verdict.
+                if len(docs) in (2, 3) and all(d.is_offscreen for d in docs):
+                    try:
+                        dpi = self._system_dpi()
+                        windows = self.find_main_windows() if dpi else []
+                        if len(windows) == 1 and windows[0].hwnd == hwnd:
+                            return self._dpi_workbench_documents(windows[0], docs, dpi)
+                    except Exception:
+                        pass  # Keep the provider's unconfirmed observation.
+                return docs
 
             remaining = deadline - self._monotonic()
             if remaining <= 0:
                 return []
             self._sleep(min(poll_interval_s, remaining))
+
+    @staticmethod
+    def _system_dpi():
+        return ctypes.windll.user32.GetDpiForSystem() if os.name == "nt" else 0
+
+    def _dpi_recommend_documents(self, win, docs, system_dpi):
+        """Compatibility entry point for recommendation-only diagnostics."""
+        if len(docs) != 3 or not any(BOSS_RECOMMEND_FRAME_URL_RE.match(d.url or "") for d in docs):
+            return docs
+        return self._dpi_workbench_documents(win, docs, system_dpi)
+
+    def _dpi_page_anchors(self, module, document, page, pid):
+        """Corroborate a projected document with its own toolbar, never message or card text."""
+        labels = {
+            "jobs": {"待开放", "审核未通过", "已关闭", "全部职位类型", "搜索职位名称", "发布职位"},
+            "data": {"月报", "日报", "周报", "明细数据", "今日数据", "昨日数据", "全部职位", "数据概览"},
+            "chat": {"新招呼", "沟通中", "已约面", "未读", "全部职位", "批量"},
+        }[module]
+        def skip(_, node):
+            return (_element_control_type(node) == CT_DOCUMENT or
+                    bool({"chat-message-list", "message-item", "job-item-container", "user-list"}
+                         .intersection(_element_class_name(node).split())))
+
+        # Only performed for the all-offscreen, geometrically verified case.
+        # Stop as soon as two independent labels agree. Avoid scanning the
+        # usually much larger mounted lists on chat and management pages.
+        found = set()
+        walker = self._resolve_walker()
+        for node in _walk_raw_descendants(document, walker, 140, skip):
+            label = re.sub(r"\s*[（(]?\s*\d+\s*[)）]?$", "", _element_name(node).strip())
+            if label not in labels and not (module == "jobs" and label == "开放中"):
+                continue
+            if int(node.CurrentProcessId) != pid:
+                return False
+            box = _element_bounds(node)
+            if (not _bounds_available(box) or not 0 <= box["y"] - page["y"] <= min(400, page["height"] / 2)
+                    or not page["x"] <= box["x"] <= page["x"] + page["width"] - box["width"] + 4):
+                continue
+            found.add(label)
+            if len(found) >= 2 and (
+                (module == "jobs" and "开放中" in found)
+                or (module == "chat" and found.intersection(("新招呼", "沟通中", "已约面")))
+                or (module == "data" and "月报" in found)
+            ):
+                return True
+        return False
+
+    def _monthly_data_element(self, win, docs):
+        """A data tab may expose both its navigation host and its report frame."""
+        matches = [d for d in docs if not d.is_offscreen and BOSS_DATA_RECRUIT_URL_RE.match(d.url or "")]
+        if len(matches) == 1:
+            return matches[0].element
+        if len(matches) != 2 or not win or not win.hwnd or not win.pid:
+            return None
+        hosts = [d for d in matches if _is_workbench_host(d.url)]
+        frames = [d for d in matches if d.url.startswith("https://www.zhipin.com/web/frame/")]
+        if len(hosts) != 1 or len(frames) != 1 or matches[0].runtime_id == matches[1].runtime_id:
+            return None
+        try:
+            if any(not d.runtime_id or d.source_hwnd != win.hwnd or _element_control_type(d.element) != CT_DOCUMENT
+                   or int(d.element.CurrentProcessId) != win.pid for d in matches):
+                return None
+            host, page = _element_bounds(hosts[0].element), _element_bounds(frames[0].element)
+            if (not _bounds_available(host) or not _bounds_available(page)
+                    or abs(host["y"] - page["y"]) > 6 or abs(host["height"] - page["height"]) > 6
+                    or not 0 <= page["x"] - host["x"] <= 200
+                    or abs(page["x"] + page["width"] - host["x"] - host["width"]) > 8):
+                return None
+            frame = frames[0].element
+            return frame if self._dpi_page_anchors("data", frame, page, win.pid) else None
+        except Exception:
+            return None
+
+    def _dpi_workbench_documents(self, win, docs, system_dpi):
+        """Confirm the specific mixed-DPI projection of a maximized Electron workbench.
+
+        Chromium may scale the desktop origin of its web contents without scaling
+        their size. Only correct a complete, live, same-window business stack.
+        Never use hidden documents alone as evidence of a logged-in account.
+        """
+        from dataclasses import replace
+
+        try:
+            if (len(docs) not in (2, 3) or not win.is_visible or win.is_iconic or win.is_on_primary_monitor
+                    or not win.dpi or not system_dpi or win.dpi == system_dpi
+                    or not win.pid or not win.hwnd or len(set(d.runtime_id for d in docs)) != len(docs)
+                    or _detect_state_chat_abort_reason({"documents": docs})):
+                return docs
+            for d in docs:
+                if (not d.is_offscreen or not d.runtime_id or d.source_hwnd != win.hwnd
+                        or LOGIN_ROUTE_RE.search(d.url) or WEB_LOGIN_ROUTE_RE.search(d.url)
+                        or _element_control_type(d.element) != CT_DOCUMENT
+                        or int(d.element.CurrentProcessId) != win.pid):
+                    return docs
+            # Tabs may render directly in the client (chat and data), or in a
+            # nested frame (job_v2, data and recommendation). Reject mixed tabs.
+            shells = [d for d in docs if d.url.startswith("file:") and WORKBENCH_SHELL_RE.search(d.url)]
+            hosts = [d for d in docs if _is_workbench_host(d.url)]
+            if len(shells) != 1 or len(hosts) != 1:
+                return docs
+            shell, host = shells[0], hosts[0]
+            frame = next((d for d in docs if d is not shell and d is not host), None)
+            if frame and not frame.url.startswith("https://www.zhipin.com/web/frame/"):
+                return docs
+            if BOSS_RECOMMEND_HOST_URL_RE.match(host.url) and frame and BOSS_RECOMMEND_FRAME_URL_RE.match(frame.url):
+                module = "recommend"
+            elif BOSS_JOB_LIST_URL_RE.match(host.url) and (not frame or BOSS_JOB_LIST_URL_RE.match(frame.url)):
+                module = "jobs"
+            elif BOSS_DATA_RECRUIT_URL_RE.match(host.url) and (not frame or BOSS_DATA_RECRUIT_URL_RE.match(frame.url)):
+                module = "data"
+            elif BOSS_CHAT_URL_RE.match(host.url) and not frame:
+                module = "chat"
+            else:
+                return docs
+            left, top, right, bottom = win.monitor_work
+            w, h = right - left, bottom - top
+            # The dock reserves space on the right while IsZoomed remains true.
+            x0, y0, x1, y1 = win.rect
+            content = frame or host
+            shell_box, host_box, page = [_element_bounds(d.element) for d in (shell, host, content)]
+            if (w <= 0 or h <= 0 or abs(x0-left) > 24 or abs(y0-top) > 24 or abs(y1-bottom) > 24
+                    or not left + .5*w <= x1 <= right + 24
+                    or abs(shell_box["x"] + shell_box["width"] - x1) > 24):
+                return docs
+            w = shell_box["width"]
+            if any(abs(shell_box[k]-v) > 6 for k, v in zip(("x","y","height"), (left,top,h))):
+                return docs
+            scale = win.dpi / system_dpi
+            # Require a substantial, explainable origin shift. Normal hidden tabs
+            # and small coordinate rounding errors must never opt into this path.
+            if (max(abs(left), abs(top)) * abs(scale-1) < 64
+                    or abs(host_box["x"] - left * scale) > 6
+                    or not 0 <= host_box["y"] - top * scale <= 100
+                    or abs(host_box["width"]-w) > 6
+                    or abs(host_box["height"] + host_box["y"] - top * scale - h) > 8
+                    or abs(host_box["y"] - page["y"]) > 6
+                    or abs(host_box["height"] - page["height"]) > 6
+                    or not 0 <= page["x"] - host_box["x"] <= 200
+                    or not .65*w <= page["width"] <= 1.5*w):
+                return docs
+            if module != "recommend":
+                if not self._dpi_page_anchors(module, content.element, page, win.pid):
+                    return docs
+                return [replace(d, is_offscreen=False) for d in docs]
+            header = self._extract_live_recommend_header(content)
+            el = header.get("job_selector")
+            if (not str(header.get("current_job_title") or "").strip()
+                    or _element_control_type(el) != CT_GROUP or int(el.CurrentProcessId) != win.pid):
+                return docs
+            box = _element_bounds(el)
+            if (not 0 <= box["y"] - page["y"] <= 160 or box["height"] < 10
+                    or not 100 <= box["width"] <= page["width"]
+                    or not page["x"] <= box["x"] <= page["x"] + page["width"] - box["width"] + 4):
+                return docs
+            return [replace(d, is_offscreen=False) for d in docs]
+        except Exception:
+            return docs
 
     @staticmethod
     def _visible_document_state(docs: list[DocumentInfo]) -> str:
@@ -8561,6 +8692,9 @@ class BossElectronAdapter:
         self.bound_layers = layers
         return {
             "state": chosen_state,
+            # The legacy action gate maps an unreadable page to login_page.
+            # Report the observed route separately without another UIA walk.
+            "visible_document_state": self._visible_document_state(chosen_docs),
             "main_process_count": len(main_procs),
             "daemon_process_count": len(daemon_procs),
             "window": chosen_win.to_dict(),
@@ -9034,8 +9168,7 @@ class BossElectronAdapter:
             trusted = [
                 doc for doc in docs if not doc.is_offscreen and (
                     (doc.url.startswith("file:") and WORKBENCH_SHELL_RE.search(doc.url))
-                    or BOSS_CLIENT_HOST_URL_RE.match(doc.url) or BOSS_RECOMMEND_HOST_URL_RE.match(doc.url)
-                    or BOSS_CHAT_URL_RE.match(doc.url)
+                    or _is_workbench_host(doc.url)
                 )
             ]
             try:
@@ -10730,7 +10863,47 @@ class BossElectronAdapter:
         poll_interval_s: float = 0.35,
         max_attempts: int = 3,
     ) -> dict[str, Any]:
-        """Switch the BOSS「推荐」page top job selector to match ``target_job_title``."""
+        """Switch jobs without giving the selector or the search box keyboard focus."""
+        from recommend_job_search import cleanup_search
+
+        started = time.monotonic()
+        backend = getattr(self, "backend", None)
+        protect = getattr(type(backend), "protect_job_window", None)
+        win = getattr(self, "bound_window", None)
+        if callable(protect) and win is None and str(target_job_title or "").strip():
+            self.detect_state(ax_timeout_s=.4)
+            win = self.bound_window
+        scope = (protect(backend, win.hwnd, win.pid) if win and callable(protect)
+                 else contextlib.nullcontext(None))
+        with scope as is_protected:
+            def safe():
+                if is_protected is None:
+                    return True
+                current = getattr(self, "bound_window", None)
+                return bool(current and (current.hwnd, current.pid) == (win.hwnd, win.pid)
+                            and is_protected())
+            if not safe():
+                return {"ok": False, "switched": False, "reason": "job_window_unavailable",
+                        "cards_count": 0, "attempts": 0}
+            try:
+                result = self._select_recommend_job_guarded(
+                    target_job_title, wait_cards_timeout_s=wait_cards_timeout_s,
+                    poll_interval_s=poll_interval_s, max_attempts=max_attempts, safe=safe,
+                )
+            finally:
+                # Keep the window protection until the edit is settled, including
+                # dispatch exceptions, timeout, and delayed rendering after fallback.
+                cleanup = cleanup_search(self, safe, final=True)
+            if cleanup != "none":
+                result["popup_cleanup"] = cleanup
+        result["elapsed_s"] = max(result.get("elapsed_s", 0), round(time.monotonic() - started, 3))
+        return result
+
+    def _select_recommend_job_guarded(
+        self, target_job_title, *, wait_cards_timeout_s, poll_interval_s, max_attempts, safe,
+    ):
+        from recommend_job_search import cleanup_search, inspect_job_popup, search_job
+
         target = " ".join(str(target_job_title or "").split()).strip()
         if not target:
             return {
@@ -10746,6 +10919,18 @@ class BossElectronAdapter:
         sleep_fn = getattr(self, "_sleep", time.sleep)
         overall_started = monotonic_fn()
         total_attempts = max(1, int(max_attempts))
+        split = r"\s+_\s+|\s+_|_\s+"
+        expected = re.split(split, target, maxsplit=2)
+
+        def identity_matches(label):
+            # A qualified target must retain its employer and location too.
+            if match_recommend_job_title(label, target) < 3:
+                return False
+            actual = re.split(split, str(label or ""), maxsplit=2)
+            return all(i < len(actual) and _normalize_recommend_job_match_text(actual[i])[1]
+                       == _normalize_recommend_job_match_text(value)[1]
+                       for i, value in enumerate(expected[1:], 1) if value)
+
         last_reason = "recommend_frame_missing"
         last_current_title = ""
         last_open_route = ""
@@ -10763,15 +10948,21 @@ class BossElectronAdapter:
             try:
                 yield
             finally:
-                if (was_max and getattr(self.bound_window, "hwnd", 0) == hwnd
+                if (was_max and safe() and getattr(self.bound_window, "hwnd", 0) == hwnd
                         and zoomed(hwnd) is False):
-                    backend.maximize_window(hwnd)
+                    # SW_MAXIMIZE may bring a background window to the front.
+                    if not isinstance(backend, Win32BossBackend) or ctypes.windll.user32.GetForegroundWindow() == hwnd:
+                        backend.maximize_window(hwnd)
 
         def _job_dispatch(element):
+            if not safe():
+                raise BossElectronError("window_changed")
             with _keep_maximized():
                 return self.dispatch_action(element)
 
         def _job_click(element, *, walker):
+            if not safe():
+                return False, "window_changed"
             with _keep_maximized():
                 return self._click_element_bounds_safe(element, walker=walker, renderer_only=True)
 
@@ -10821,13 +11012,19 @@ class BossElectronAdapter:
             """Time-bounded "is the dropdown popover mounted?" probe (search box / 调整顺序 footer)."""
             roots = [cur_rec_doc.element, *_collect_extra_roots(cur_rec_doc)]
             try:
-                return detect_recommend_job_dropdown_open(
+                hint = detect_recommend_job_dropdown_open(
                     roots, walker=self._resolve_walker(), deadline=time.monotonic() + budget_s
                 )
+                # On mixed DPI displays Chromium can mark every node offscreen.
+                if not hint.get("open") and safe():
+                    return inspect_job_popup(self) or hint
+                return hint
             except Exception:
                 return {"open": False, "search": None, "order": None}
 
         def _anchor_options(cur_rec_doc: Any, hint: dict[str, Any], sel_el: Any) -> list[dict[str, Any]]:
+            if hint.get("options"):
+                return hint["options"]
             roots = [cur_rec_doc.element, *_collect_extra_roots(cur_rec_doc)]
             try:
                 return extract_open_dropdown_options_by_anchor(
@@ -10844,7 +11041,7 @@ class BossElectronAdapter:
 
         def _same_job_window():
             current = getattr(self, "bound_window", None)
-            return (current is not None and popup_window is not None
+            return (safe() and current is not None and popup_window is not None
                     and (getattr(current, "hwnd", None), getattr(current, "pid", None)) == popup_window)
 
         def _close_dropdown_safely() -> None:
@@ -10903,6 +11100,11 @@ class BossElectronAdapter:
                     ),
                     active_noise,
                 )
+                if not opts and _same_job_window():
+                    popup = inspect_job_popup(self)
+                    if popup:
+                        dd_state.update(open=True, hint=popup)
+                        opts = _filter_pre_open_noise(popup["options"], active_noise)
                 if not opts:
                     try:
                         self.detect_state(ax_timeout_s=0.3)
@@ -11029,7 +11231,7 @@ class BossElectronAdapter:
             current_title = str(hdr.get("current_job_title") or "")
             if current_title:
                 last_current_title = current_title
-            if current_title and match_recommend_job_title(current_title, target) >= 3:
+            if current_title and identity_matches(current_title):
                 cards = self.extract_recommend_cards(rec_doc, walker=walker)
                 return {
                     "ok": True,
@@ -11071,17 +11273,33 @@ class BossElectronAdapter:
             owner = getattr(self, "bound_window", None)
             popup_window = (getattr(owner, "hwnd", None), getattr(owner, "pid", None))
 
+            def _restore_pending_query():
+                status = cleanup_search(self, _same_job_window, final=True)
+                if status in ("input_changed", "guard_changed", "unconfirmed"):
+                    return {"ok": False, "switched": False, "reason": "job_search_blocked",
+                            "popup_search": status, "cards_count": 0, "attempts": attempt}
+                return None
+
+            blocked = _restore_pending_query()
+            if blocked:
+                return blocked
+
             def _pick_best_option(opts: list[dict[str, Any]]) -> dict[str, Any] | None:
                 chosen: dict[str, Any] | None = None
                 chosen_rank: tuple[int, int, int] = (0, 0, 0)
                 for opt in opts:
                     score = match_recommend_job_title(opt["label"], target)
-                    if score < 3 or opt.get("is_closed") or opt.get("is_pending"):
+                    if score < 3 or not identity_matches(opt["label"]) or opt.get("is_closed") or opt.get("is_pending"):
                         continue
                     rank = (score, 0 if opt.get("is_closed") else 1, 0 if opt.get("is_pending") else 1)
                     if rank > chosen_rank:
                         chosen_rank = rank
                         chosen = opt
+                    elif rank == chosen_rank and chosen and _option_sig(opt) != _option_sig(chosen):
+                        # A tied job title is not a safe identity. Let the search
+                        # path disambiguate it with company/location if available.
+                        chosen = None
+                        dd_state["ambiguous"] = True
                 return chosen
 
             def _fresh_option(doc):
@@ -11121,96 +11339,174 @@ class BossElectronAdapter:
                 merged_opts = list(opts)
                 cur_opts = list(opts)
                 from_top = False
+                wheel_only = False
+                upward = False
+                hit_retried = False
+                recovery = ""
+                hint_pg = _open_state(cur_rec_doc, 1.0)
+
+                def _active_frame():
+                    if not _same_job_window():
+                        return None
+                    layers = getattr(self, "bound_layers", None)
+                    if getattr(layers, "resume_frame", None) is not None:
+                        return None
+                    return getattr(layers, "recommend_frame", None)
+
+                def _read_page(*, recheck=False):
+                    # Read the current popover, never merge clickable handles from old pages.
+                    nonlocal cur_rec_doc, cur_walker, sel_el, hint_pg
+                    live = _active_frame()
+                    if live is None or not _is_live_element(live.element):
+                        return []
+                    if recheck or live is not cur_rec_doc:
+                        try:
+                            cur_walker = self._resolve_walker()
+                            header = self._extract_live_recommend_header(live, walker=cur_walker)
+                        except Exception:
+                            return []
+                        sel_el = header.get("job_selector")
+                        if (not _is_live_element(sel_el)
+                                or str(header.get("current_job_title") or "") != current_title):
+                            return []
+                    cur_rec_doc = live
+                    hint_pg = _open_state(live, 1.0)
+                    if not hint_pg.get("search") or not hint_pg.get("order"):
+                        return []
+                    rows = extract_recommend_job_dropdown_options(
+                        live.element, job_selector=sel_el, walker=cur_walker,
+                        extra_roots=_collect_extra_roots(live), deadline=time.monotonic() + 2.5,
+                    )
+                    rows = _filter_pre_open_noise(rows, pre_open_noise_sigs)
+                    if not rows:
+                        rows = _filter_pre_open_noise(_anchor_options(live, hint_pg, sel_el), pre_open_noise_sigs)
+                    return rows if _active_frame() is live else []
+
+                def _viewport(rows):
+                    return [(_key(o), (o.get("bounds") or {}).get("y")) for o in rows]
+
+                # Opening the selector may have replaced the frame during the option poll.
+                if _active_frame() is not cur_rec_doc:
+                    cur_opts = _read_page(recheck=True)
+                    picked = _pick_best_option(cur_opts)
+                    if picked is not None:
+                        return cur_opts, cur_rec_doc, picked
+
                 for page_no in range(24):
                     dd_state["page_count"] = page_no + 1
-                    hint_pg = _open_state(cur_rec_doc, 1.0)
+                    if monotonic_fn() >= attempt_budget_deadline:
+                        dd_state["page"] = "page_timeout"
+                        break
                     target_row = _job_popup_scroll_target(cur_opts, hint_pg, cur_walker)
-                    if not target_row or getattr(self.bound_window, "hwnd", None) != win_dd.hwnd:
-                        dd_state["page"] = "unverified_popup"
+                    if not target_row or _active_frame() is not cur_rec_doc:
+                        dd_state["page"] = "unverified_popup" if _same_job_window() else "window_changed"
                         break
                     row, cx, cy, pattern = target_row
-                    try:
-                        if pattern is not None:
+                    before_page = _viewport(cur_opts)
+                    use_pattern = pattern is not None and not wheel_only
+                    retry_hit = False
+                    pattern_failed = False
+                    if use_pattern:
+                        try:
                             pos = float(pattern.CurrentVerticalScrollPercent)
                             step = max(1.0, min(50.0, float(pattern.CurrentVerticalViewSize) * .75))
                             move_to = 0.0 if page_no == 0 and pos > 0 else min(100.0, pos + step)
                             if pos == 0:
                                 from_top = True
-                            if not 0 <= pos <= 100 or move_to == pos:
-                                # Equal wheel viewports or an unknown UIA position do
-                                # not prove that all entries have been visited.
-                                dd_state["page"] = "list_end" if from_top and pos == 100 else "position_unverified"
+                            if from_top and pos == 100:
+                                dd_state["page"] = "list_end"
                                 break
-                            if not _same_job_window():
+                            if not 0 <= pos <= 100 or move_to == pos:
+                                pattern_failed = True
+                            elif _active_frame() is not cur_rec_doc:
                                 dd_state["page"] = "window_changed"
                                 break
-                            pattern.SetScrollPercent(-1.0, move_to)
-                            dd_state["page"] = "popup_scroll_pattern"
-                        elif callable(wheel):
+                            else:
+                                pattern.SetScrollPercent(-1.0, move_to)
+                                dd_state["page"] = "popup_scroll_pattern"
+                        except Exception as exc:
+                            if self._is_uia_stale_or_dispatch_error(exc) or "stale" in str(exc).lower():
+                                dd_state["page"] = "popup_changed"
+                                break
+                            pattern_failed = True
+                    elif callable(wheel):
+                        wheel_only = True
+                        try:
                             verify = getattr(self.backend, "verify_popup_row", None)
-                            if callable(verify) and not verify(win_dd.hwnd, row, cx, cy):
+                            native = isinstance(self.backend, Win32BossBackend)
+                            if native and not callable(verify):
                                 dd_state["page"] = "hit_unverified"
                                 break
-                            if not _same_job_window():
+                            if callable(verify) and not verify(win_dd.hwnd, row, cx, cy):
+                                if hit_retried:
+                                    dd_state["page"] = "hit_unverified"
+                                    break
+                                # A repaint can transiently invalidate ElementFromPoint.
+                                # Reacquire and verify once, without posting to the failed point.
+                                retry_hit = hit_retried = True
+                                recovery = "hit_retry"
+                            if not _same_job_window() or (not retry_hit and _active_frame() is not cur_rec_doc):
                                 dd_state["page"] = "window_changed"
                                 break
-                            guard = {"popup_only": True} if isinstance(self.backend, Win32BossBackend) else {}
-                            w_res = wheel(win_dd.hwnd, cx, cy, delta=-120, notches=1, **guard)
-                            if not isinstance(w_res, dict) or not w_res.get("ok"):
-                                dd_state["page"] = "wheel_rejected"
-                                break
-                            dd_state["page"] = "popup_wheel"
-                        else:
+                            if not retry_hit:
+                                guard = {"popup_only": True} if native else {}
+                                w_res = wheel(win_dd.hwnd, cx, cy, delta=120 if upward else -120, notches=1, **guard)
+                                if not isinstance(w_res, dict) or not w_res.get("ok") or not w_res.get("posted", 1):
+                                    dd_state["page"] = "wheel_rejected"
+                                    break
+                                hit_retried = False
+                                dd_state["page"] = "popup_wheel_up" if upward else "popup_wheel_down"
+                                if recovery:
+                                    dd_state["page"] += "_" + recovery
+                        except Exception:
+                            dd_state["page"] = "popup_changed"
                             break
-                    except Exception:
-                        dd_state["page"] = "popup_changed"
+                    else:
+                        dd_state["page"] = "wheel_unavailable"
                         break
-                    before_page = [(_key(o), (o.get("bounds") or {}).get("y")) for o in cur_opts]
+
                     sleep_fn(min(0.35, 0.14 + 0.01 * page_no))
-                    cur_opts = _filter_pre_open_noise(
-                        extract_recommend_job_dropdown_options(
-                            cur_rec_doc.element,
-                            job_selector=sel_el,
-                            walker=cur_walker,
-                            extra_roots=_collect_extra_roots(cur_rec_doc),
-                            deadline=time.monotonic() + 2.5,
-                        ),
-                        pre_open_noise_sigs,
-                    )
-                    fresh = [o for o in cur_opts if _key(o) and _key(o) not in seen]
-                    if not fresh:
-                        # Re-bind live handles once (the list re-renders while it scrolls) before
-                        # concluding the page added nothing.
-                        with contextlib.suppress(Exception):
-                            self.detect_state(ax_timeout_s=0.3)
-                            layers_pg = getattr(self, "bound_layers", None)
-                            if layers_pg is not None and layers_pg.recommend_frame is not None:
-                                cur_rec_doc = layers_pg.recommend_frame
-                        hint_pg = _open_state(cur_rec_doc, 1.0)
-                        if hint_pg.get("open"):
-                            cur_opts = _filter_pre_open_noise(
-                                extract_recommend_job_dropdown_options(
-                                    cur_rec_doc.element,
-                                    job_selector=sel_el,
-                                    walker=cur_walker,
-                                    extra_roots=_collect_extra_roots(cur_rec_doc),
-                                    deadline=time.monotonic() + 2.5,
-                                ),
-                                pre_open_noise_sigs,
-                            ) or _anchor_options(cur_rec_doc, hint_pg, sel_el)
+                    cur_opts = _read_page(recheck=retry_hit or pattern_failed)
+                    if not retry_hit and not pattern_failed and (not cur_opts or before_page == _viewport(cur_opts)):
+                        # Allow a late render to settle before treating this as a boundary.
+                        sleep_fn(.12)
+                        cur_opts = _read_page(recheck=True)
                     if not cur_opts:
+                        dd_state["page"] = "popup_changed" if _same_job_window() else "window_changed"
                         break
-                    fresh = [o for o in cur_opts if _key(o) and _key(o) not in seen]
-                    for o in fresh:
-                        seen.add(_key(o))
-                        merged_opts.append(o)
+                    for o in cur_opts:
+                        key = _key(o)
+                        if key and key not in seen:
+                            seen.add(key)
+                            merged_opts.append(o)
                     picked = _pick_best_option(cur_opts)
                     if picked is not None:
+                        if retry_hit:
+                            # A target revealed while the hit was blocked can still be covered.
+                            point = _job_popup_scroll_target([picked], hint_pg, cur_walker)
+                            try:
+                                confirmed = point and verify(win_dd.hwnd, *point[:3])
+                            except Exception:
+                                confirmed = False
+                            if not confirmed or _active_frame() is not cur_rec_doc:
+                                dd_state["page"] = "hit_unverified"
+                                break
+                            dd_state["page"] = "target_hit_retry"
                         return merged_opts, cur_rec_doc, picked
-                    after_page = [(_key(o), (o.get("bounds") or {}).get("y")) for o in cur_opts]
-                    if before_page == after_page:
-                        dd_state["page"] = "unchanged"
-                        break
+                    if retry_hit:
+                        continue
+                    unchanged = before_page == _viewport(cur_opts)
+                    if use_pattern and (pattern_failed or unchanged):
+                        wheel_only = True
+                        recovery = "pattern_error" if pattern_failed else "pattern_stalled"
+                    elif unchanged:
+                        # BOSS can reopen at the last selected job. Search back once,
+                        # even when UIA reuses every row. No proof of completeness.
+                        if upward:
+                            dd_state["page"] = "unchanged"
+                            break
+                        upward = True
+                        recovery = recovery or "boundary"
                 return merged_opts, cur_rec_doc, None
             # Snapshot pre-open candidates BEFORE clicking selector_el so pre-existing page widgets
             # (banners/notices/drawers) can never masquerade as an opened dropdown and skip open_route.
@@ -11223,7 +11519,7 @@ class BossElectronAdapter:
             )
             attempt_budget_deadline = monotonic_fn() + 20.0
             dd_state["open"] = False
-            dd_state.update(page="not_attempted", page_count=1)
+            dd_state.update(page="not_attempted", page_count=1, ambiguous=False)
             pre_open_noise_sigs: set[tuple[str, int, int, int, int]] = set()
             open_ok = False
             open_route = "uia"
@@ -11314,7 +11610,7 @@ class BossElectronAdapter:
                             if fresh_title:
                                 current_title = fresh_title
                                 last_current_title = fresh_title
-                                if match_recommend_job_title(fresh_title, target) >= 3:
+                                if identity_matches(fresh_title):
                                     cards = self.extract_recommend_cards(rec_doc, walker=walker)
                                     return {
                                         "ok": True,
@@ -11418,6 +11714,15 @@ class BossElectronAdapter:
                                 break
 
             last_open_route = open_route
+            if getattr(self, "_owned_job_query", None) is not None:
+                # BOSS can hide, then reuse the same filtered menu. Discard all
+                # option handles captured before restoring its unfiltered list.
+                blocked = _restore_pending_query()
+                if blocked:
+                    return blocked
+                restored = inspect_job_popup(self)
+                if restored and restored.get("order") is not None:
+                    options = restored["options"]
             if not options:
                 last_reason = "job_selector_dropdown_empty"
                 continue
@@ -11435,21 +11740,63 @@ class BossElectronAdapter:
                     if anchored:
                         options = anchored
                         best_opt = _pick_best_option(anchored)
+            if not best_opt and options and _same_job_window():
+                live = getattr(self.bound_layers, "recommend_frame", None)
+                if live is not rec_doc and live is not None:
+                    fresh_header = self._extract_live_recommend_header(live, walker=walker)
+                    if (fresh_header.get("current_job_title") == current_title
+                            and _is_live_element(fresh_header.get("job_selector"))):
+                        selector_el = fresh_header["job_selector"]
+                        rec_doc = live
+            search = {"status": "not_needed", "reason": "visible"}
+            search_ms = 0
             if best_opt is None and options:
-                # Reacquire the popover and aim only inside its verified viewport.
-                options, rec_doc, best_opt = _page_dropdown_for_target(options, rec_doc, selector_el, walker)
+                search_start = monotonic_fn()
+                def can_search():
+                    layers_now = getattr(self, "bound_layers", None)
+                    return (_same_job_window() and getattr(layers_now, "recommend_frame", None) is rec_doc
+                            and not getattr(layers_now, "resume_frame", None))
+                if can_search():
+                    search = search_job(self, target, guard=can_search)
+                else:
+                    search = {"status": "blocked", "reason": "window_changed"}
+                search_ms = round((monotonic_fn() - search_start) * 1000)
+                if search["status"] == "matched":
+                    best_opt = search["option"]
+                    options = [best_opt]
+                elif search["status"] == "fallback" and not dd_state["ambiguous"]:
+                    # Only fall back on a verified, unfiltered list. After clearing
+                    # a search the old row handles belong to the previous render.
+                    if search['reason'] not in ('no_search', 'readonly'):
+                        fresh = inspect_job_popup(self)
+                        options = fresh["options"] if fresh else []
+                    if options:
+                        options, rec_doc, best_opt = _page_dropdown_for_target(options, rec_doc, selector_el, walker)
+                else:
+                    return {"ok": False, "switched": False, "reason": "job_search_blocked",
+                            "popup_search": search["reason"], "popup_search_ms": search_ms,
+                            "current_job_title": current_title, "cards_count": 0, "attempts": attempt}
+
                 option_labels = [
                     " ".join(str(o.get("label") or "").split()).strip()[:120]
                     for o in options[:40]
                     if str(o.get("label") or "").strip()
                 ]
             if best_opt is None:
-                _close_dropdown_safely()
+                # Escape may race a delayed filter update and affect the page
+                # behind the menu. Only dismiss a verified, unfiltered popup.
+                if search["status"] != "fallback" or search["reason"] in ("no_search", "readonly"):
+                    _close_dropdown_safely()
+                elif dd_state["page"] not in ("hit_unverified", "unverified_popup", "popup_changed"):
+                    popup = inspect_job_popup(self)
+                    if popup and popup.get("order") is not None and popup.get("options"):
+                        _close_dropdown_safely()
                 return {
                     "ok": False,
                     "switched": False,
                     "already_selected": False,
                     "reason": "target_job_not_in_dropdown",
+                    "popup_search": search["reason"], "popup_search_ms": search_ms,
                     "popup_scroll": dd_state.get("page", "not_attempted"),
                     "popup_pages": dd_state["page_count"],
                     "popup_complete": dd_state["page"] == "list_end",
@@ -11474,13 +11821,29 @@ class BossElectronAdapter:
             prev_first_texts = tuple(prev_cards[0].texts[:4]) if prev_cards else ()
 
             opt_ok = False
-            option_route = "uia"
+            searched = search["status"] == "matched"
+            control_only = searched or best_opt.get("source") == "popup_value"
+            option_route = "search_uia" if searched else "uia"
             opt_err: Exception | None = None
             try:
-                _job_dispatch(best_opt["element"])
+                if control_only:
+                    if not _same_job_window() or (searched and not can_search()):
+                        return {"ok": False, "switched": False, "reason": "window_changed",
+                                "cards_count": 0, "attempts": attempt}
+                    # Use this exact result once. No bounds click, second query or
+                    # dispatch to a newly mounted row if a search result goes stale.
+                    with _keep_maximized():
+                        dispatched = self.dispatch_action_once(best_opt["element"])
+                        if not dispatched.get("ok"):
+                            raise BossElectronError("search_dispatch_failed")
+                else:
+                    _job_dispatch(best_opt["element"])
                 opt_ok = True
             except Exception as exc:
                 opt_err = exc
+                if control_only:
+                    return {"ok": False, "switched": False, "reason": "search_result_unconfirmed",
+                            "cards_count": 0, "attempts": attempt, "option_route": option_route}
                 if self._is_uia_stale_or_dispatch_error(exc):
                     with contextlib.suppress(Exception):
                         self.detect_state(ax_timeout_s=0.35)
@@ -11515,11 +11878,14 @@ class BossElectronAdapter:
             new_title = current_title
             cards_count = 0
             header_matched = False
-            tried_option_bounds_fallback = option_route.startswith("bounds_fallback")
+            tried_option_bounds_fallback = control_only or option_route.startswith("bounds_fallback")
 
             while True:
                 sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, switch_deadline - monotonic_fn())))
                 self.detect_state(ax_timeout_s=0.35)
+                if not safe():
+                    return {"ok": False, "switched": False, "reason": "window_changed",
+                            "cards_count": 0, "attempts": attempt}
                 layers = getattr(self, "bound_layers", None)
                 rec_doc = layers.recommend_frame if layers is not None else None
                 new_title = ""
@@ -11529,7 +11895,7 @@ class BossElectronAdapter:
                     new_title = str(hdr2.get("current_job_title") or "")
                     cards2 = self.extract_recommend_cards(rec_doc, walker=walker)
                     cards_count = len(cards2)
-                    header_matched = bool(new_title and match_recommend_job_title(new_title, target) >= 3)
+                    header_matched = bool(new_title and identity_matches(new_title))
                     first_changed = (
                         bool(cards2)
                         and (not prev_first_texts or tuple(cards2[0].texts[:4]) != prev_first_texts)
@@ -11562,6 +11928,9 @@ class BossElectronAdapter:
                 last_current_title = new_title
             if not new_title or not header_matched:
                 last_reason = f"job_switch_not_confirmed:current={new_title}"
+                if searched:
+                    return {"ok": False, "switched": False, "reason": last_reason,
+                            "cards_count": cards_count, "attempts": attempt, "option_route": option_route}
                 continue
 
             return {
@@ -11572,6 +11941,7 @@ class BossElectronAdapter:
                 "previous_job_title": current_title,
                 "current_job_title": new_title,
                 "selected_option": str(best_opt["label"]),
+                "popup_search": search["reason"], "popup_search_ms": search_ms,
                 "popup_scroll": dd_state["page"], "popup_pages": dd_state["page_count"],
                 "match_score": match_recommend_job_title(str(best_opt["label"]), target),
                 "options_count": len(options),
@@ -13654,11 +14024,13 @@ class BossElectronAdapter:
                 "fetched_at": time.strftime("%H:%M:%S"),
             }
         if state_name == "login_page":
+            unconfirmed = state_info.get("visible_document_state") == "unknown"
             return {
                 "ok": False,
-                "code": "boss_login_required",
-                "message": "BOSS 客户端尚未登录，请先扫码登录 BOSS 账号后再点击重新拉取",
-                "action_hint": "login_boss",
+                "code": "workbench_unconfirmed" if unconfirmed else "boss_login_required",
+                "message": ("暂时无法识别 BOSS 工作台，请检查窗口后重新拉取" if unconfirmed else
+                            "BOSS 客户端尚未登录，请先扫码登录 BOSS 账号后再点击重新拉取"),
+                "action_hint": "retry" if unconfirmed else "login_boss",
                 "source": "none",
                 "account_label": "",
                 "jobs": [],
@@ -13749,7 +14121,10 @@ class BossElectronAdapter:
                     or any(LOGIN_ROUTE_RE.search(d.url or "") or WEB_LOGIN_ROUTE_RE.search(d.url or "")
                            for d in current_docs))
 
+        read_docs = docs
+
         def fresh_job_doc(until=None):
+            nonlocal read_docs
             # The DOM can be replaced after selecting a tab. Never poll or click a
             # stale frame, and do not mistake an account switch for a list refresh.
             for attempt in range(5):
@@ -13770,10 +14145,14 @@ class BossElectronAdapter:
                 if ((initial_account_id and ident != initial_account_id)
                         or (account_label and label != account_label)):
                     raise VisualReadError("page_lost")
+            read_docs = fresh
             return current
 
         expected_rows = 0
         management_confirmed = False
+        comparison_frame = None
+        visit_window = None
+        restored_from = None
 
         def read_visual(doc):
             from job_ocr import read_visual_jobs, recognize
@@ -13830,7 +14209,7 @@ class BossElectronAdapter:
                 raise VisualReadError("reader_failed") from err
 
         def read_cards(doc):
-            nonlocal expected_rows, management_confirmed
+            nonlocal expected_rows, management_confirmed, comparison_frame
             if fast and mounted_only and not open_filter_ready:
                 # An existing Chromium wrapper can be visible before its filter group.
                 until = min(fetch_started + read_budget_s - .4, self._monotonic() + .9)
@@ -13983,6 +14362,8 @@ class BossElectronAdapter:
                     paging_meta.update(method=method, complete=False, rows_verified=False,
                                        reason="count_mismatch" if mismatch else "unstable",
                                        expected_rows=0, footer_total=0, filter_mismatch=bool(mismatch),
+                                       filter_transition=bool(filter_changed and not required and
+                                                              mismatch in ("selection_unconfirmed", "mixed_status")),
                                        open_filter_count=required,
                                        repeated_mismatch=mismatch_count > 1)
                     return []
@@ -13992,6 +14373,14 @@ class BossElectronAdapter:
                 reason = "single_page" if management_confirmed else ("count_mismatch" if total else "no_footer")
                 paging_meta.update(method=method, pages=1, rows_verified=bool(active), complete=management_confirmed,
                                    expected_rows=expected_rows, footer_total=total, reason=reason, scroll_calls=[])
+                # Only a clean open-list scan missing its independent total is
+                # eligible for comparison. A hidden footer can disprove coverage.
+                if (reason == "no_footer" and active and readable and filter_tabs.get("selected")
+                        and filter_tabs.get("open_count") is None and not scan.get("visible_totals")
+                        and scan.get("hidden_total", 0) in (0, active)
+                        and containers in ((active,) if msaa_fallback else (0, active))
+                        and doc.runtime_id and not doc.is_offscreen):
+                    comparison_frame = (doc.source_hwnd, doc.runtime_id, doc.url)
                 mark("mounted_end", method=method, active=active, parsed=len(cards), total=total,
                      containers=containers, scrolls=0, reason=reason)
                 return cards
@@ -14126,6 +14515,9 @@ class BossElectronAdapter:
                 if _is_live_element(nav_jobs):
                     try:
                         mark("enter_jobs")
+                        if fast and not startup and win.pid and win.hwnd:
+                            with contextlib.suppress(OSError, AttributeError):
+                                visit_window = (win.pid, win.hwnd, _process_birth(win.pid))
                         if reopen_jobs:
                             # No coordinate fallback or second click after a stale element.
                             self.dispatch_action(nav_jobs)
@@ -14151,6 +14543,7 @@ class BossElectronAdapter:
                                     # here until the frame mounts, without consuming a read.
                                     mark("wait_filter")
                                     continue
+                                read_docs = nav_docs
                                 found = read_cards(jdoc)
                                 if fast and not found:
                                     break
@@ -14282,7 +14675,8 @@ class BossElectronAdapter:
             # Keep the confirmed management page available for the next worker
             # when a partial startup read needs MSAA or a direct screenshot.
             restore_page = navigated and (not startup or management_confirmed)
-            if restore_page and not unsafe(self.discover_documents(win.hwnd, timeout_s=0.25)):
+            restore_docs = self.discover_documents(win.hwnd, timeout_s=0.25) if restore_page else []
+            if restore_page and not unsafe(restore_docs):
                 mark("restore", module=prev_module)
                 restore_map = {
                     "recommend": ("nav_recommend", left_nav.get("nav_recommend")),
@@ -14294,6 +14688,8 @@ class BossElectronAdapter:
                 if restore_entry and (prev_module != "jobs" or navigated_to_data) and _is_live_element(restore_entry[1]):
                     try:
                         self._dispatch_left_nav_click(restore_entry[0], initial_element=restore_entry[1], walker=walker)
+                        if not startup and not navigated_to_data:
+                            restored_from = restore_docs
                     except Exception:
                         pass
 
@@ -14356,6 +14752,21 @@ class BossElectronAdapter:
                     or (account_label and final_label and final_label != account_label)):
                 return {"ok": False, "code": "boss_account_changed", "jobs": [],
                         "message": "读取期间 BOSS 账号已切换，请重新拉取岗位。"}
+            if comparison_frame and (initial_account_id, account_label) == (final_account_id, final_label):
+                # Reuse the already collected documents. No extra UIA pass or
+                # persistent identity: the coordinator consumes this digest once.
+                # A restored recommendation/chat page no longer contains the job
+                # iframe. Verify the exact frame against the pre-click safety pass.
+                final_doc = _find_job_list_doc(restored_from if restored_from is not None else final_docs)
+                if final_doc and (final_doc.source_hwnd, final_doc.runtime_id, final_doc.url) == comparison_frame:
+                    with contextlib.suppress(OSError, AttributeError):
+                        if restored_from is not None:
+                            scope = _restored_job_visit_scope(
+                                self.bound_window, visit_window, final_doc.url, docs, read_docs, restored_from, final_docs)
+                        else:
+                            scope = _daily_workbench_scope(win, final_docs, comparison_frame)
+                        if scope:
+                            paging_meta["_open_page"] = scope
         if fast and job_list_items:
             from job_paging import complete_title
             if any(not complete_title(row) for row in extracted):
@@ -14532,9 +14943,7 @@ class BossElectronAdapter:
             )
             if blocked:
                 return None
-            matches = [doc.element for doc in docs if doc.element is not None and not doc.is_offscreen
-                       and BOSS_DATA_RECRUIT_URL_RE.match(doc.url)]
-            return matches[0] if len(matches) == 1 else None
+            return self._monthly_data_element(win, docs)
 
         def wait_for(observe, timeout=8.0):
             deadline = self._monotonic() + timeout
@@ -14690,6 +15099,10 @@ class BossElectronAdapter:
             at_top = False
             if trigger is None:
                 trigger = header()
+            # Opening the menu can replace the Chromium selector and invalidate
+            # the previous UIA element. Save its identity before dispatch.
+            selector_rect = _element_bounds(trigger)
+            selector_label = _overview_filter_label(trigger, walker) if trigger is not None else ""
             if not click(trigger):
                 return None
             stats["menu_opens"] += 1
@@ -14701,7 +15114,7 @@ class BossElectronAdapter:
                 return not jobs_expired() and not (cancel and cancel())
 
             def find_option(doc, cached=None):
-                nonlocal option_reason, pairs, at_top
+                nonlocal option_reason, pairs, at_top, menu_unsafe
                 pairs = []
                 at_top = False
                 with uia_observation(self, reuse_current=True):
@@ -14715,17 +15128,71 @@ class BossElectronAdapter:
                         return None, None
                     menu = menus[0] if menus else None
                     root = menu if menu is not None else doc
+                    pairs = _extract_data_recruit_dropdown_elements(root, walker=walker, keep_duplicates=True)
+                    if menu is None and pairs and callable(getattr(walker, "GetParentElement", None)):
+                        # Classless Chromium menus expose the *full* list including clipped
+                        # rows. Only its enclosing viewport, anchored to the selector that
+                        # we just opened, can bound a scroll or an option click.
+                        def same_node(a, b):
+                            if a is b:
+                                return True
+                            try:
+                                rid = tuple(a.GetRuntimeId() or ())
+                                if rid and rid == tuple(b.GetRuntimeId() or ()):
+                                    return True
+                            except Exception:
+                                pass
+                            try:
+                                return bool(self.backend._get_uia().CompareElements(a, b))
+                            except Exception:
+                                return False
+                        try:
+                            parent = walker.GetParentElement
+                            group = parent(pairs[0][1])
+                            if _element_control_type(group) == CT_LIST:
+                                panel = parent(group)
+                                owner = parent(panel)
+                                rect, anchor = _element_bounds(panel), _element_bounds(owner)
+                                # The opened selector can have a new runtime ID.
+                                # Only rebind to the actual list owner at the same
+                                # position with the same unique selected label.
+                                same_selector = same_node(owner, trigger)
+                                if (not same_selector and selector_label and _bounds_available(selector_rect)
+                                        and _element_control_type(owner) in (CT_GROUP, CT_BUTTON, 50003)
+                                        and not _element_is_offscreen(owner)
+                                        and all(abs(anchor[k] - selector_rect[k]) <= 3 for k in selector_rect)
+                                        and _overview_filter_label(owner, walker) == selector_label):
+                                    same_selector = True
+                                if (not _bounds_available(rect) or not _bounds_available(anchor)
+                                        or _element_control_type(panel) != CT_GROUP or _element_is_offscreen(panel)
+                                        or not same_selector
+                                        or abs(rect["x"] - anchor["x"]) > 12
+                                        or abs(rect["width"] - anchor["width"]) > 24
+                                        or min(abs(rect["y"] - anchor["y"] - anchor["height"]),
+                                               abs(anchor["y"] - rect["y"] - rect["height"])) > 20
+                                        or not all(same_node(parent(row), group) for _, row in pairs[1:])):
+                                    raise ValueError("unverified monthly popup")
+                                root = menu = panel
+                        except Exception:
+                            stats["menu_unverified"] = stats.get("menu_unverified", 0) + 1
+                            menu_unsafe = True
+                            option_reason = "option_scroll_unverified"
+                            pairs = []
+                            return None, None
+                    box = _element_bounds(menu if menu is not None else doc)
+                    if _bounds_available(box):
+                        def in_view(node):
+                            rect = _element_bounds(node)
+                            return (box["x"] <= rect["x"] + rect["width"] / 2 < box["x"] + box["width"]
+                                    and box["y"] <= rect["y"] + rect["height"] / 2 < box["y"] + box["height"])
+                        clipped = [(item, node) for item, node in pairs if in_view(node)]
+                        if menu is not None and pairs and not clipped and job is not None:
+                            option_reason = "option_click_unavailable"
+                            pairs = []
+                            return None, menu
+                        if clipped or discovery or menu is not None:
+                            pairs = clipped
                     if job is not None or discovery:
-                        pairs = _extract_data_recruit_dropdown_elements(root, walker=walker, keep_duplicates=True)
-                        box = _element_bounds(menu if menu is not None else doc)
-                        if _bounds_available(box):
-                            def in_view(node):
-                                rect = _element_bounds(node)
-                                return (box["x"] <= rect["x"] + rect["width"] / 2 < box["x"] + box["width"]
-                                        and box["y"] <= rect["y"] + rect["height"] / 2 < box["y"] + box["height"])
-                            clipped = [(item, node) for item, node in pairs if in_view(node)]
-                            if clipped or discovery:
-                                pairs = clipped
                         if discovery:
                             option_reason = "option_not_found" if pairs else "option_menu_empty"
                             pair = None
@@ -14746,11 +15213,10 @@ class BossElectronAdapter:
                         text = _element_name(desc).strip() or " ".join(
                             _element_name(ch) for ch in iter_raw_descendants(desc, walker=walker, max_nodes=12)
                             if _element_control_type(ch) in (CT_TEXT, CT_HYPERLINK) and not _element_is_offscreen(ch))
-                        if _monthly_scope_key(text) == _monthly_scope_key(scope):
+                        if (_monthly_scope_key(text) == _monthly_scope_key(scope)
+                                and (not _bounds_available(box) or in_view(desc))):
                             matches.append(desc)
                     option_reason = "option_duplicate_title" if len(matches) > 1 else "option_not_found"
-                    if not matches:
-                        pairs = _extract_data_recruit_dropdown_elements(root, walker=walker, keep_duplicates=True)
                     return (({}, matches[0]) if len(matches) == 1 else None), menu
 
             def inspect_menu():
@@ -14868,6 +15334,7 @@ class BossElectronAdapter:
                     jumped = False
                     use_wheel = True
                     if not _monthly_menu_wheel(self.backend, win.hwnd, doc, menu, trigger, pairs, direction, stopped):
+                        stats["wheel_unverified"] = stats.get("wheel_unverified", 0) + 1
                         menu_unsafe = True
                         option_reason = "option_scroll_unverified"
                         break
@@ -14964,7 +15431,9 @@ class BossElectronAdapter:
             reasons[reason] = reasons.get(reason, 0) + count
 
         try:
-            doc = next((d.element for d in initial if not d.is_offscreen and BOSS_DATA_RECRUIT_URL_RE.match(d.url)), None)
+            doc = self._monthly_data_element(win, initial)
+            if doc is None and any(not d.is_offscreen and BOSS_DATA_RECRUIT_URL_RE.match(d.url) for d in initial):
+                return result
             if doc is None and allow_navigation and not blocked and not (cancel and cancel()):
                 try:
                     self._dispatch_left_nav_click("nav_data", initial_element=nav.get("nav_data"), walker=walker)
@@ -15803,7 +16272,8 @@ class BossElectronAdapter:
         elif state_info["state"] == "tray_hidden":
             warnings.append("boss_client_in_tray_wake_required")
         elif state_info["state"] == "login_page":
-            blocking_issues.append("boss_login_required")
+            blocking_issues.append("workbench_unconfirmed" if state_info.get("visible_document_state") == "unknown"
+                                   else "boss_login_required")
         elif state_info["state"] == "workbench_ready":
             if not docs:
                 blocking_issues.append("uia3_documents_empty")

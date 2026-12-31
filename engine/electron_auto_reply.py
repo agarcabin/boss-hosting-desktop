@@ -744,6 +744,8 @@ class ElectronAutoReplyController:
         self._reply_elapsed = 0.0
         self._reply_running_since: float | None = None
         self._standalone_state: str = "idle"  # "idle" | "running" | "paused"
+        self._standalone_pause_reason: str | None = None
+        self._standalone_stop_reason: str | None = None
         self._run_cancel_event: threading.Event | None = None
         self._pause_event = threading.Event()
         self._wake_event = threading.Event()
@@ -1695,6 +1697,8 @@ class ElectronAutoReplyController:
             self._health_pending = max(0, int(pending_count))
             self._health_stage = ("打开会话" if candidate_label else "", self._monotonic())
             st = self._standalone_state
+            pause_reason = self._standalone_pause_reason
+            stop_reason = self._standalone_stop_reason
             stats_copy = dict(self._stats)
             last_act = self._last_activity
         if self._on_event is not None:
@@ -1707,6 +1711,8 @@ class ElectronAutoReplyController:
                         "silence_total_sec": 4,
                         "active_candidate_label": candidate_label,
                         "state": st,
+                        "pause_reason": pause_reason,
+                        "stop_reason": stop_reason,
                         "stats": stats_copy,
                         "last_activity": last_act,
                     },
@@ -6294,6 +6300,7 @@ class ElectronAutoReplyController:
     def note_combined_run(self, run_id: str) -> None:
         with self._state_lock:
             self._latest_run_id = run_id
+            self._standalone_stop_reason = None
 
     def _reply_active_seconds(self) -> float:
         # Called with _state_lock held. Keep fractional seconds across pauses.
@@ -6301,7 +6308,8 @@ class ElectronAutoReplyController:
             return self._reply_elapsed
         return self._reply_elapsed + max(0.0, self._monotonic() - self._reply_running_since)
 
-    def _pause_standalone_locked(self) -> None:
+    def _pause_standalone_locked(self, reason: str = "manual_pause") -> None:
+        self._standalone_pause_reason = reason
         self._reply_elapsed = self._reply_active_seconds()
         self._reply_running_since = None
         self._pause_event.set()
@@ -6319,6 +6327,8 @@ class ElectronAutoReplyController:
                 "recovery_items": self._recovery_items(session),
                 "latest_run_id": self._latest_run_id,
                 "standalone_state": st,
+                "pause_reason": self._standalone_pause_reason,
+                "stop_reason": self._standalone_stop_reason,
                 "active_seconds": int(self._reply_active_seconds()) if st != "idle" else 0,
                 "stopping": stopping,
                 "combined_active": bool(combined_active),
@@ -6350,6 +6360,7 @@ class ElectronAutoReplyController:
                     return self.status()
                 if self._standalone_state == "paused" and token_active:
                     self._pause_event.clear()
+                    self._standalone_pause_reason = self._standalone_stop_reason = None
                     self._reply_running_since = self._monotonic()
                     self._standalone_state = "running"
                     self._wake_event.set()
@@ -6373,6 +6384,7 @@ class ElectronAutoReplyController:
                 run_cancel.set()
             self._pause_event.clear()
             self._wake_event.clear()
+            self._standalone_pause_reason = self._standalone_stop_reason = None
             self._reply_elapsed = float(elapsed_before)
             self._reply_running_since = self._monotonic()
             self._standalone_state = "running"
@@ -6419,6 +6431,7 @@ class ElectronAutoReplyController:
             self._pause_event.clear()
             self._wake_event.set()
             self._standalone_state = "idle"
+            self._standalone_pause_reason = self._standalone_stop_reason = None
             t = self._thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=max(0.05, float(join_timeout)))
@@ -6463,11 +6476,19 @@ class ElectronAutoReplyController:
                         break
                     if res.get("ok") and res.get("badge_count") == 0 and res.get("unread_count") == 0 and not res.get("outcomes"):
                         self.last_empty_poll = time.monotonic()
-                    if str(res.get("reason") or "").startswith("anomaly:"):
+                    reason = str(res.get("reason") or "")
+                    if reason.startswith("anomaly:"):
+                        code = reason.removeprefix("anomaly:").partition(":")[0].strip()
+                        if code in ("", "None", "active", "anomaly_active"):
+                            alert = res.get("active_alert")
+                            code = str(alert.get("code") or "") if isinstance(alert, dict) else ""
+                        if not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", code):
+                            code = "anomaly_active"
                         with self._state_lock:
-                            if not run_cancel.is_set() and self._thread is current:
-                                self._pause_standalone_locked()
-                        self._log("warning", f"自动回复检测到异常冻结，已自动暂停：{res.get('reason')}")
+                            if run_cancel.is_set() or self._thread is not current:
+                                break
+                            self._pause_standalone_locked(code)
+                        self._log("warning", f"自动回复检测到异常冻结，已自动暂停：{code}")
                         self._emit_queue_event(pending_count=0, candidate_label=None)
                 except Exception as exc:
                     if run_cancel.is_set():
@@ -6478,8 +6499,15 @@ class ElectronAutoReplyController:
                 self._wake_event.wait(timeout=self.poll_interval_s)
                 self._wake_event.clear()
         finally:
+            # Poll errors above are recoverable. Only an actual unexpected worker exit
+            # ends the session, and an older thread cannot replace a newer session's reason.
+            unexpected = False
             with self._state_lock:
                 if self._thread is current:
                     self._thread = None
-                    if run_cancel.is_set():
-                        self._standalone_state = "idle"
+                    unexpected = not run_cancel.is_set()
+                    self._standalone_state = "idle"
+                    self._standalone_pause_reason = None
+                    self._standalone_stop_reason = "reply_worker_error" if unexpected else None
+            if unexpected:
+                self._emit_queue_event()

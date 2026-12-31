@@ -14,6 +14,7 @@ export type AnomalyCode =
   | 'human_verification_required'
   | 'boss_app_error'
   | 'login_expired'
+  | 'message_disconnected'
   | 'rate_limited'
   | 'window_lost'
   | 'capture_black_frame'
@@ -92,6 +93,7 @@ export interface SelfCheckProgressItem {
   will_navigate?: boolean;
   duration_ms?: number | null;
   scope_unverified?: boolean;
+  jobs_partial?: boolean;
   monthly_outcome?: 'complete' | 'partial' | 'cached' | 'incomplete' | 'skipped';
 }
 
@@ -883,6 +885,13 @@ export interface HrSummaryRecordItem {
 
 export type RecentHrRecordsByScope = Record<DashboardScope, HrSummaryRecordItem[]>;
 
+export interface HostingInterruption {
+  kind: 'paused' | 'stopped';
+  reason: string;
+  manual: boolean;
+  at: string;
+}
+
 export interface RunStatusResult {
   display_revision?: number;
   health?: { average: number | null; greeting_average?: number | null; rate: number | null; pending: number; errors: number; stage: string; seconds: number };
@@ -912,6 +921,8 @@ export interface RunStatusResult {
   monitor_count?: number;
   secondary_display_available?: boolean;
   pause_reason?: string | null;
+  stop_reason?: string | null;
+  hosting_interruption?: HostingInterruption | null;
   active_alert?: ActiveAlert | null;
   pending_receipts?: PendingGreetingReceipt[];
   pending_receipt_count?: number;

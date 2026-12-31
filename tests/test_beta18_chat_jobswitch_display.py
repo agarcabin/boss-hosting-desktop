@@ -10,8 +10,8 @@
    bounds/render click fallback and recovers from `job_selector_dropdown_empty`.
 5. virtual_display._session_lock is reentrant (RLock) and activate/release never
    self-deadlock when `is_virtual_device` queries `_managed_virtual_devices`.
-6. move_window_to_monitor unzooms maximized windows before moving, verifies actual
-   target monitor landing, and runs SetWindowPlacement fallback / never lies ok=True.
+6. move_window_to_monitor preserves maximized windows, verifies actual landing,
+   and keeps a guarded fallback for virtual displays ignoring placement.
 7. Manifest & version alignment (`0.3.1-beta.18` / `app.manifest` `0.3.1.18`).
 """
 from __future__ import annotations
@@ -476,96 +476,156 @@ class Beta18ChatJobSwitchDisplayTests(unittest.TestCase):
         self.assertTrue(done.wait(timeout=2.0), "Deadlock detected acquiring _session_lock reentrantly!")
         self.assertEqual(err, [])
 
-    def test_move_window_to_monitor_unzooms_verifies_landing_and_never_lies(self) -> None:
-        # Simulate a maximized window where ShowWindow(SW_RESTORE) clears IsZoomed on 2nd poll,
-        # moves to secondary, re-maximizes, and verifies actual monitor.
-        calls: list[tuple[str, tuple]] = []
-        win_state = {"zoomed": True, "restore_polls": 0, "on_primary": True, "rect": [0, 0, 2560, 1516]}
+    def test_maximized_switch_keeps_native_state_and_verifies_landing(self) -> None:
+        calls = []
+        win = dict(zoomed=True, device="primary", pid=17, visible=True, iconic=False,
+                   placement=True, allow_maximize=True, restore_polls=0, readable=True,
+                   rect=[0, 0, 2560, 1516], style=0, wrong_device=False)
+        monitors = [
+            dict(device="primary", is_primary=True, work_rect=[0, 0, 2560, 1516]),
+            dict(device="virtual", is_primary=False, work_rect=[2560, 0, 3840, 720]),
+        ]
+        api = mock.Mock()
+        api.IsWindowEnabled.return_value = True
+        api.IsWindow.return_value = True
+        api.IsHungAppWindow.return_value = False
+        api.IsWindowVisible.side_effect = lambda _: win["visible"]
+        api.IsIconic.side_effect = lambda _: win["iconic"]
+        api.GetAncestor.return_value = 12345
 
-        class _FakeUser32:
-            def IsIconic(self, _hwnd):
-                return False
+        def owner(_, ptr):
+            ptr._obj.value = win["pid"]
+            return 1
 
-            def IsZoomed(self, _hwnd):
-                if win_state["restore_polls"] > 0:
-                    win_state["restore_polls"] -= 1
-                    return True
-                return win_state["zoomed"]
+        def window_class(_, buffer, size):
+            buffer.value = "Chrome_WidgetWin_0"
+            return len(buffer.value)
 
-            def ShowWindow(self, _hwnd, cmd):
-                calls.append(("ShowWindow", (cmd,)))
-                if cmd == be.SW_RESTORE:
-                    win_state["zoomed"] = False
-                    win_state["restore_polls"] = 1
-                elif cmd == 3:
-                    win_state["zoomed"] = True
+        def zoomed(_):
+            if win["restore_polls"]:
+                win["restore_polls"] -= 1
                 return True
+            return win["zoomed"]
 
-            def GetWindowRect(self, _hwnd, ptr):
-                r = ptr._obj
-                r.left, r.top, r.right, r.bottom = win_state["rect"]
-                return True
+        def show(_, cmd):
+            self.assertTrue(win["style"] & 0x8000000)
+            calls.append(("show", cmd))
+            if cmd == be.SW_RESTORE:
+                win.update(zoomed=False, restore_polls=1)
+            elif cmd == 3 and win["allow_maximize"]:
+                win.update(zoomed=True)
+            return True
 
-            def SetWindowPos(self, _hwnd, _after, x, y, w, h, _flags):
-                calls.append(("SetWindowPos", (x, y, w, h, win_state["zoomed"])))
-                if not win_state["zoomed"]:
-                    win_state["rect"] = [x, y, x + w, y + h]
-                    win_state["on_primary"] = x < 2560
-                return True
+        def set_rect(x, y, right, bottom):
+            device = "primary" if x < 2560 else "virtual"
+            win.update(rect=[x, y, right, bottom], device="other" if win["wrong_device"] else device)
 
-            def SetWindowPlacement(self, _hwnd, _ptr):
-                calls.append(("SetWindowPlacement", ()))
-                win_state["on_primary"] = _ptr._obj.rcNormalPosition.left < 2560
-                return True
+        def place(_, ptr):
+            self.assertTrue(win["style"] & 0x8000000)
+            wp = ptr._obj
+            calls.append(("place", wp.showCmd))
+            if win["placement"]:
+                rect = wp.rcNormalPosition
+                set_rect(rect.left, rect.top, rect.right, rect.bottom)
+            return True  # API success alone is insufficient proof of a move.
 
-            def MonitorFromWindow(self, _hwnd, _flags):
-                return 1 if win_state["on_primary"] else 2
+        def position(_, after, x, y, width, height, flags):
+            self.assertTrue(flags & 0x10)
+            self.assertTrue(win["style"] & 0x8000000)
+            calls.append(("position", win["zoomed"]))
+            if not win["zoomed"]:
+                self.assertFalse(win["restore_polls"])
+                set_rect(x, y, x + width, y + height)
+            return True
 
-            def GetMonitorInfoW(self, hmon, ptr):
-                mi = ptr._obj
-                if getattr(hmon, "value", hmon) == 1:
-                    mi.dwFlags = be.MONITORINFOF_PRIMARY
-                    mi.szDevice = r"\\.\DISPLAY1"
-                else:
-                    mi.dwFlags = 0
-                    mi.szDevice = r"\\.\DISPLAY20"
-                return True
+        def get_rect(_, ptr):
+            rect = ptr._obj
+            rect.left, rect.top, rect.right, rect.bottom = win["rect"]
+            return True
 
+        def monitor(_, ptr):
+            ptr._obj.dwFlags = be.MONITORINFOF_PRIMARY if win["device"] == "primary" else 0
+            ptr._obj.szDevice = win["device"]
+            return win["readable"]
+
+        api.GetWindowThreadProcessId.side_effect = owner
+        api.GetClassNameW.side_effect = window_class
+        api.GetWindowLongW.side_effect = lambda *_: win["style"]
+        api.SetWindowLongW.side_effect = lambda _, key, style: win.update(style=style)
+        api.IsZoomed.side_effect = zoomed
+        api.ShowWindow.side_effect = show
+        api.SetWindowPlacement.side_effect = place
+        api.SetWindowPos.side_effect = position
+        api.GetWindowRect.side_effect = get_rect
+        api.MonitorFromWindow.return_value = 1
+        api.GetMonitorInfoW.side_effect = monitor
         backend = be.Win32BossBackend()
         backend._enable_dpi = lambda: None
-        target_mon = {
-            "device": r"\\.\DISPLAY20",
-            "is_primary": False,
-            "work_rect": [2560, 0, 5120, 1516],
-        }
-        with mock.patch("adapters.boss_electron.os.name", "nt"), \
-             mock.patch("adapters.boss_electron.ctypes.WinDLL", return_value=_FakeUser32()), \
-             mock.patch("adapters.boss_electron.time.sleep", return_value=None):
-            # Virtual monitors need restore before moving. Physical monitors use maximized placement.
-            with mock.patch("virtual_display.is_virtual_device", return_value=False):
-                physical = backend.move_window_to_monitor(12345, target_mon)
-                self.assertTrue(physical["ok"], physical)
-                self.assertFalse(win_state["on_primary"])
-                self.assertIn(("SetWindowPlacement", ()), calls)
-                self.assertNotIn(("ShowWindow", (be.SW_RESTORE,)), calls)
-            calls.clear()
-            win_state["on_primary"] = True
-            with mock.patch("virtual_display.is_virtual_device", return_value=True):
-                res = backend.move_window_to_monitor(12345, target_mon)
+        backend._query_image = lambda *_: be.BOSS_MAIN_EXE
+        backend.list_render_child_hwnds = lambda _: []
+        backend.list_display_monitors = lambda: monitors
+        backend.sync_chromium_window_frame = mock.Mock(return_value={"ok": True})
+        with mock.patch.object(be.os, "name", "nt"), \
+                mock.patch.object(be.ctypes, "WinDLL", return_value=api), \
+                mock.patch.object(be.time, "sleep"), \
+                mock.patch.object(vd, "is_virtual_device", return_value=True) as is_virtual, \
+                mock.patch("focus_guard.restore_foreground", return_value=True) as foreground:
+            for target in [monitors[1], monitors[0], monitors[1]]:
+                calls.clear()
+                result = backend.move_window_to_monitor(12345, target)
+                self.assertTrue(result["ok"], result)
+                self.assertTrue(result["is_zoomed"])
+                self.assertEqual(result["device"], target["device"])
+                self.assertEqual(calls, [("place", 3)])
+                self.assertEqual(win["style"], 0)
+            self.assertEqual(backend.sync_chromium_window_frame.call_count, 3)
+            foreground.assert_not_called()
 
-        self.assertTrue(res["ok"], res)
-        self.assertTrue(res["was_zoomed"])
-        self.assertTrue(res["on_secondary_display"])
-        self.assertEqual(res["device"], r"\\.\DISPLAY20")
-        # Verify SetWindowPos ran ONLY after IsZoomed was False, then SW_MAXIMIZE ran after!
-        swp_calls = [c for c in calls if c[0] == "SetWindowPos"]
-        self.assertTrue(swp_calls)
-        self.assertFalse(swp_calls[0][1][4], "SetWindowPos must run while window is unzoomed")
-        self.assertEqual(calls[-1], ("ShowWindow", (3,)))
+            calls.clear()
+            recalled = backend.recall_window_to_primary(12345)
+            self.assertTrue(recalled["ok"] and recalled["moved_to_primary"])
+            self.assertEqual(calls, [("place", 3)])
+            foreground.assert_called_once()
+            foreground.reset_mock()
+
+            # A VDD may ignore maximized placement and the maximized SetWindowPos.
+            # Preserve the previous guarded restore, wait, move, maximize fallback.
+            calls.clear()
+            win.update(placement=False)
+            result = backend.move_window_to_monitor(12345, monitors[1])
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["move_route"], "restore_fallback")
+            self.assertEqual(calls, [("place", 3), ("position", True), ("show", be.SW_RESTORE),
+                                     ("position", False), ("show", 3)])
+            self.assertEqual(win["style"], 0)
+
+            win.update(allow_maximize=False)
+            result = backend.recall_window_to_primary(12345)
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["moved_to_primary"])
+            self.assertFalse(result["is_zoomed"])
+
+            # Wrong secondary device or missing native readback cannot be treated as success.
+            win.update(allow_maximize=True, zoomed=True, placement=True, wrong_device=True)
+            self.assertFalse(backend.move_window_to_monitor(12345, monitors[1])["ok"])
+            win.update(wrong_device=False, readable=False)
+            self.assertFalse(backend.move_window_to_monitor(12345, monitors[1])["ok"])
+
+            is_virtual.return_value = False
+            calls.clear()
+            self.assertFalse(backend.move_window_to_monitor(12345, monitors[1])["ok"])
+            self.assertNotIn(("show", be.SW_RESTORE), calls)
+
+            calls.clear()
+            for visible, iconic in [(False, False), (True, True)]:
+                win.update(visible=visible, iconic=iconic)
+                self.assertFalse(backend.move_window_to_monitor(12345, monitors[1])["ok"])
+            self.assertFalse(calls)
+            foreground.assert_not_called()
 
     def test_beta_version_alignment(self) -> None:
-        expected = "1.6.112"
-        expected_manifest = "1.6.112.0"
+        expected = "1.6.115"
+        expected_manifest = "1.6.115.0"
         pkg = json.loads((REPO_ROOT / "apps/desktop/package.json").read_text(encoding="utf-8"))
         tauri_conf = json.loads((REPO_ROOT / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
         eng_ver = json.loads((REPO_ROOT / "engine/version.json").read_text(encoding="utf-8"))

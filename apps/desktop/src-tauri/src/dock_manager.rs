@@ -592,7 +592,7 @@ impl DockManager {
         #[cfg(windows)]
         if directive.maximize_boss {
             if let Some(ref snap) = boss_snap {
-                if win_imp::maximize_boss_window_on_current_monitor(
+                if win_imp::can_move_boss(snap) && win_imp::maximize_boss_window_on_current_monitor(
                     snap.hwnd,
                     directive.restore_first,
                 ) {
@@ -1274,7 +1274,7 @@ mod win_imp {
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::Graphics::Gdi::{
         ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow, HRGN,
-        MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN,
+        HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN,
         RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
     };
     use windows::Win32::System::Threading::{
@@ -1309,7 +1309,6 @@ mod win_imp {
         SavedBossRestore,
     };
 
-    const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 
     static HOOK_SIGNAL_TX: OnceLock<Mutex<Option<mpsc::SyncSender<()>>>> = OnceLock::new();
     // Retain the gesture for the selected (HWND, PID) even if the wake channel is full.
@@ -1424,6 +1423,189 @@ mod win_imp {
         }
     }
 
+    // A display hot-plug can make Electron restore a maximized window a few
+    // frames after Windows has updated the desktop. Arm only from a confirmed
+    // maximized observation of the same main window, never from its dimensions.
+    #[derive(Default)]
+    struct DisplayZoomWatch {
+        previous: Option<((isize, u32), [i32; 5], bool, u32)>,
+        armed: Option<std::time::Instant>,
+        candidate: Option<(Rect, MonitorWorkArea, std::time::Instant)>,
+        last_attempt: Option<std::time::Instant>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum DisplayAction { Normal, Settle, Maximize }
+
+    impl DisplayZoomWatch {
+        fn observe(
+            &mut self, snap: &BossWindowSnapshot, layout: [i32; 5], input: u32,
+            interactive: bool, now: std::time::Instant,
+        ) -> DisplayAction {
+            let id = (snap.hwnd, snap.pid);
+            let prev = self.previous.replace((id, layout, snap.is_zoomed, input));
+            if interactive || snap.is_iconic || !snap.is_visible || snap.is_moving_or_sizing
+                || !snap.monitor.has_valid_work_area() || layout[0] < 1
+            {
+                self.previous = None;
+            }
+            let Some((_, old, was_max, _)) = prev.filter(|(old_id, _, _, last_input)| {
+                self.previous.is_some() && id == *old_id && input == *last_input
+            }) else {
+                self.armed = None;
+                self.candidate = None;
+                return DisplayAction::Normal;
+            };
+            if old != layout && was_max {
+                self.armed = Some(now);
+                self.candidate = None;
+            }
+            if self.armed.is_none_or(|at| now.duration_since(at) > Duration::from_secs(4)) {
+                self.armed = None;
+                self.candidate = None;
+                return DisplayAction::Normal;
+            }
+            if snap.is_zoomed {
+                self.candidate = None;
+                return DisplayAction::Normal;
+            }
+            if self.last_attempt.is_some_and(|at| now.duration_since(at) < Duration::from_secs(3)) {
+                self.armed = None;
+                return DisplayAction::Normal;
+            }
+            if let Some((frame, monitor, since)) = self.candidate {
+                if (frame, monitor) == (snap.frame_rect, snap.monitor) && old == layout {
+                    if now.duration_since(since) < Duration::from_millis(220) {
+                        return DisplayAction::Settle;
+                    }
+                    self.last_attempt = Some(now);
+                    self.candidate = None;
+                    self.armed = None;
+                    return DisplayAction::Maximize;
+                }
+            }
+            self.candidate = Some((snap.frame_rect, snap.monitor, now));
+            DisplayAction::Settle
+        }
+    }
+
+    #[cfg(test)]
+    fn topology_snapshot() -> BossWindowSnapshot {
+        let monitor = MonitorWorkArea::default();
+        BossWindowSnapshot {
+            hwnd: 1, pid: 2, class_name: "Chrome_WidgetWin_1".into(), title: "test".into(),
+            frame_rect: monitor.work_rect, monitor, dwm_insets: FrameInsets::default(),
+            is_visible: true, is_iconic: false, is_zoomed: true,
+            is_moving_or_sizing: false, is_foreground: false,
+        }
+    }
+
+    #[test]
+    fn display_change_recovers_an_immediate_or_delayed_restore_only_once() {
+        use DisplayAction::*;
+        let single = [1, 0, 0, 1920, 1080];
+        let dual = [2, -4096, 0, 6016, 2160];
+        for (before, after, delay) in [(single, dual, 0), (dual, single, 2000)] {
+            let mut s = topology_snapshot();
+            let mut watch = DisplayZoomWatch::default();
+            let t = std::time::Instant::now();
+            assert_eq!(watch.observe(&s, before, 7, false, t), Normal);
+            if delay > 0 {
+                assert_eq!(watch.observe(&s, after, 7, false, t), Normal);
+            }
+            s.is_zoomed = false;
+            let t = t + Duration::from_millis(delay);
+            assert_eq!(watch.observe(&s, after, 7, false, t), Settle);
+            s.frame_rect.right -= 2;
+            let t = t + Duration::from_millis(250);
+            assert_eq!(watch.observe(&s, after, 7, false, t), Settle);
+            assert_eq!(watch.observe(&s, after, 7, false, t + Duration::from_millis(100)), Settle);
+            assert_eq!(watch.observe(&s, after, 7, false, t + Duration::from_millis(250)), Maximize);
+            assert_eq!(watch.observe(&s, after, 7, false, t + Duration::from_millis(500)), Normal);
+        }
+    }
+
+    #[test]
+    fn display_change_does_not_override_manual_or_unrelated_windows() {
+        use DisplayAction::*;
+        let single = [1, 0, 0, 1920, 1080];
+        let dual = [2, 0, 0, 3200, 1080];
+        for case in ["windowed", "caption", "drag", "minimize", "snap", "other", "expired", "same"] {
+            let mut s = topology_snapshot();
+            s.is_zoomed = case != "windowed";
+            let mut watch = DisplayZoomWatch::default();
+            let t = std::time::Instant::now();
+            assert_eq!(watch.observe(&s, single, 6, false, t), Normal);
+            let layout = if case == "same" { single } else { dual };
+            assert_eq!(watch.observe(&s, layout, 6, false, t), Normal);
+            s.is_zoomed = false;
+            s.is_iconic = case == "minimize";
+            s.is_moving_or_sizing = case == "drag";
+            if case == "other" { s.pid += 1; }
+            let input = if case == "caption" { 7 } else { 6 };
+            let t = t + Duration::from_secs(if case == "expired" { 5 } else { 1 });
+            assert_eq!(watch.observe(&s, layout, input, case == "snap", t), Normal, "{case}");
+            s.is_iconic = false;
+            s.is_moving_or_sizing = false;
+            assert_eq!(watch.observe(&s, layout, input, false, t + Duration::from_secs(1)), Normal);
+        }
+    }
+
+    fn desktop_layout() -> [i32; 5] {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CMONITORS, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        };
+        [SM_CMONITORS, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN]
+            .map(|metric| unsafe { GetSystemMetrics(metric) })
+    }
+
+    fn last_input_tick() -> Option<u32> {
+        #[repr(C)]
+        struct LastInput { size: u32, tick: u32 }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetLastInputInfo(info: *mut LastInput) -> BOOL;
+        }
+        let mut info = LastInput { size: std::mem::size_of::<LastInput>() as u32, tick: 0 };
+        unsafe { GetLastInputInfo(&mut info) }.as_bool().then_some(info.tick)
+    }
+
+    fn maximize_after_display_change(snap: &BossWindowSnapshot, layout: [i32; 5], input: u32) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, SC_MAXIMIZE, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT,
+            WM_SYSCOMMAND, WS_DISABLED, WS_MAXIMIZEBOX,
+        };
+        let hwnd = HWND(snap.hwnd as *mut c_void);
+        unsafe {
+            let mask = WS_EX_NOACTIVATE.0 as i32;
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            if style & mask != 0 || !can_move_boss(snap) || GetWindow(hwnd, GW_OWNER).is_ok()
+                || GetWindowLongW(hwnd, GWL_STYLE) as u32 & (WS_DISABLED.0 | WS_MAXIMIZEBOX.0) != WS_MAXIMIZEBOX.0
+            {
+                return;
+            }
+            // Hold a nonactivating style through synchronous delivery. A normal
+            // ShowWindow(SW_MAXIMIZE) would activate the background application.
+            SetWindowLongW(hwnd, GWL_EXSTYLE, style | mask);
+            if GetWindowLongW(hwnd, GWL_EXSTYLE) & mask != 0 && can_move_boss(snap)
+                && read_window_frame_and_insets(hwnd).map(|p| p.0) == Some(snap.frame_rect)
+                && desktop_layout() == layout && last_input_tick() == Some(input)
+            {
+                let _ = SendMessageTimeoutW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MAXIMIZE as usize),
+                    LPARAM(0), SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 180, None);
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == snap.pid {
+                let current = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                if current & mask != 0 {
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, current & !mask);
+                }
+            }
+        }
+    }
+
     pub fn spawn_hook_and_patrol<R: Runtime>(
         app: AppHandle<R>,
         inner: Arc<Mutex<DockInner>>,
@@ -1493,8 +1675,9 @@ mod win_imp {
         std::thread::Builder::new()
             .name("boss-dock-reconciler".to_string())
             .spawn(move || {
+                let mut display_watch = DisplayZoomWatch::default();
                 while running.load(Ordering::SeqCst) {
-                    let patrol_ms = reconcile_once(&app, &inner);
+                    let patrol_ms = reconcile_once(&app, &inner, &mut display_watch);
                     let _ = rx.recv_timeout(Duration::from_millis(patrol_ms));
                     // Small coalescing pause on rapid move bursts.
                     while rx.try_recv().is_ok() {}
@@ -1519,11 +1702,34 @@ mod win_imp {
         }
     }
 
-    fn reconcile_once<R: Runtime>(app: &AppHandle<R>, inner: &Arc<Mutex<DockInner>>) -> u64 {
+    fn reconcile_once<R: Runtime>(
+        app: &AppHandle<R>, inner: &Arc<Mutex<DockInner>>, display_watch: &mut DisplayZoomWatch,
+    ) -> u64 {
         // Consume before taking the snapshot. A gesture arriving during the Win32
         // reads must still invalidate the write and be observed on the next pass.
         let gesture = MOVE_SIZE.lock().ok().and_then(|mut events| events.take());
         let (mut boss_running, mut snapshot) = find_boss_main_window();
+        let attached = inner.lock().is_ok_and(|g| g.last_event.attached && !g.user_hidden
+            && !g.standalone_auth && !g.bootstrap_hold && !g.restart_wait.active(std::time::Instant::now()));
+        if let Some((snap, input)) = snapshot.as_ref().filter(|s| attached && !background_masked(s))
+            .zip(last_input_tick())
+        {
+            let layout = desktop_layout();
+            let interactive = gesture.is_some()
+                || window_arranged(HWND(snap.hwnd as *mut c_void)) == Some(true);
+            match display_watch.observe(snap, layout, input, interactive, std::time::Instant::now()) {
+                DisplayAction::Normal => {}
+                DisplayAction::Settle => return 120,
+                DisplayAction::Maximize => {
+                    if !tauri::Manager::state::<crate::AppState>(app).exit_cleanup_started.load(Ordering::SeqCst) {
+                        maximize_after_display_change(snap, layout, input);
+                    }
+                    return 120;
+                }
+            }
+        } else {
+            *display_watch = DisplayZoomWatch::default();
+        }
         // The sidecar keeps the BOSS HWND rendered for UIA and PrintWindow.
         // Suppress the dock without unpinning or resizing the capture surface.
         if let Some(snap) = &snapshot {
@@ -1690,6 +1896,9 @@ mod win_imp {
                 if let Some(recovery_rect) =
                     compute_offscreen_recovery_rect(snap.frame_rect, snap.monitor)
                 {
+                    if !can_move_boss(snap) {
+                        return 250;
+                    }
                     move_hwnd_visible_rect(
                         HWND(snap.hwnd as *mut c_void),
                         recovery_rect,
@@ -1746,7 +1955,7 @@ mod win_imp {
         };
         if first_launch_directive.maximize_boss {
             if let Some(ref snap) = snapshot {
-                if maximize_boss_window_on_current_monitor(
+                if can_move_boss(snap) && maximize_boss_window_on_current_monitor(
                     snap.hwnd,
                     first_launch_directive.restore_first,
                 ) {
@@ -2013,41 +2222,51 @@ mod win_imp {
         }
     }
 
-    fn read_primary_monitor_work_area() -> MonitorWorkArea {
+    fn query_monitor_work_area(hmon: HMONITOR, window_dpi: u32) -> Option<MonitorWorkArea> {
         unsafe {
-            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            let (work_rect, monitor_rect) = if GetMonitorInfoW(hmon, &mut info).as_bool() {
-                (
-                    Rect::new(
-                        info.rcWork.left,
-                        info.rcWork.top,
-                        info.rcWork.right,
-                        info.rcWork.bottom,
-                    ),
-                    Rect::new(
-                        info.rcMonitor.left,
-                        info.rcMonitor.top,
-                        info.rcMonitor.right,
-                        info.rcMonitor.bottom,
-                    ),
-                )
-            } else {
-                (Rect::new(0, 0, 1920, 1040), Rect::new(0, 0, 1920, 1080))
-            };
-            let mut dx = 96u32;
-            let mut dy = 96u32;
-            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            MonitorWorkArea {
-                work_rect,
-                monitor_rect,
+            if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+                return None;
+            }
+            let mut dx = window_dpi;
+            let mut dy = window_dpi;
+            if window_dpi < 96 {
+                let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            }
+            let work = info.rcWork;
+            let screen = info.rcMonitor;
+            let area = MonitorWorkArea {
+                work_rect: Rect::new(work.left, work.top, work.right, work.bottom),
+                monitor_rect: Rect::new(screen.left, screen.top, screen.right, screen.bottom),
                 dpi_x: dx.max(96),
                 dpi_y: dy.max(96),
-            }
+            };
+            area.has_valid_work_area().then_some(area)
         }
+    }
+
+    fn try_primary_monitor() -> Option<MonitorWorkArea> {
+        let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        query_monitor_work_area(hmon, 0)
+    }
+
+    fn try_window_monitor(hwnd: HWND) -> Option<MonitorWorkArea> {
+        unsafe {
+            query_monitor_work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), GetDpiForWindow(hwnd))
+        }
+    }
+
+    // Only the host's own UI may use fallback bounds during a display change.
+    // BOSS geometry always requires a successful read from the current display.
+    fn read_primary_monitor_work_area() -> MonitorWorkArea {
+        try_primary_monitor().unwrap_or_default()
+    }
+
+    fn read_monitor_work_area(hwnd: HWND) -> MonitorWorkArea {
+        try_window_monitor(hwnd).unwrap_or_default()
     }
 
     fn standalone_non_client_extra(hwnd: HWND) -> (i32, i32) {
@@ -2211,10 +2430,14 @@ mod win_imp {
         }
         let hwnd = HWND(boss_hwnd_raw as *mut c_void);
         unsafe {
-            if !IsWindow(hwnd).as_bool() {
+            if !IsWindowVisible(hwnd).as_bool() || is_moving_or_sizing(hwnd) {
                 return false;
             }
-            if IsIconic(hwnd).as_bool() || (restore_first && !IsZoomed(hwnd).as_bool()) {
+            if IsIconic(hwnd).as_bool() {
+                if !restore_first {
+                    // Minimized by the user after the original window observation.
+                    return false;
+                }
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
             if !IsZoomed(hwnd).as_bool() {
@@ -2564,6 +2787,23 @@ mod win_imp {
         }
     }
 
+    /// Discard stale geometry and yield to a user drag or shell arrangement.
+    pub(super) fn can_move_boss(snap: &BossWindowSnapshot) -> bool {
+        let hwnd = HWND(snap.hwnd as *mut c_void);
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid != 0 && pid == snap.pid && IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool() && IsZoomed(hwnd).as_bool() == snap.is_zoomed
+                && !snap.is_moving_or_sizing && !is_moving_or_sizing(hwnd)
+                && window_arranged(hwnd) != Some(true) && !background_masked(snap)
+                && try_window_monitor(hwnd) == Some(snap.monitor)
+                && !MOVE_SIZE.lock().is_ok_and(|events| {
+                    events.target == Some((snap.hwnd, snap.pid)) && events.pending()
+                })
+        }
+    }
+
     /// Position the sidebar and synchronize Z-order strictly relative to BOSS (never HWND_TOPMOST).
     pub fn apply_placement(
         sidebar_hwnd_raw: isize,
@@ -2605,12 +2845,7 @@ mod win_imp {
                     return None;
                 };
                 let before = normal_position(boss_hwnd);
-                let mut pid = 0;
-                GetWindowThreadProcessId(boss_hwnd, Some(&mut pid));
-                if IsIconic(boss_hwnd).as_bool()
-                    || pid != boss_snap.pid
-                    || (observed_normal.is_some() && before != observed_normal)
-                    || IsZoomed(boss_hwnd).as_bool() != boss_snap.is_zoomed
+                if (observed_normal.is_some() && before != observed_normal)
                     || (current_frame != boss_snap.frame_rect && current_frame != boss_visible_target)
                 {
                     signal_reconcile_now();
@@ -2618,12 +2853,7 @@ mod win_imp {
                 }
                 // The next hook wake or patrol reconciles a user placement. Don't
                 // resignal in a tight loop while an interactive gesture is active.
-                if boss_snap.is_moving_or_sizing || is_moving_or_sizing(boss_hwnd)
-                    || window_arranged(boss_hwnd) == Some(true)
-                    || MOVE_SIZE.lock().is_ok_and(|events| {
-                        events.target == Some((boss_snap.hwnd, boss_snap.pid)) && events.pending()
-                    })
-                {
+                if !can_move_boss(boss_snap) {
                     return None;
                 }
                 if current_frame != boss_visible_target {
@@ -2663,9 +2893,12 @@ mod win_imp {
                 if IsIconic(sidebar_hwnd).as_bool() {
                     let _ = ShowWindow(sidebar_hwnd, SW_RESTORE);
                 }
-                // In windowed mode BOSS gets the first hit on its caption and resize
-                // border even when a DPI change leaves the sidebar briefly overlapping it.
-                let insert_after = if placement.is_fullscreen_embedded {
+                // An edge-clamped or floating panel must be above BOSS, but never
+                // topmost or ahead of an unrelated foreground application.
+                let frame = placement.boss_target_rect.unwrap_or(boss_snap.frame_rect);
+                let overlap = sb_rect.left < frame.right && sb_rect.right > frame.left
+                    && sb_rect.top < frame.bottom && sb_rect.bottom > frame.top;
+                let insert_after = if placement.is_fullscreen_embedded || overlap {
                     GetWindow(boss_hwnd, GW_HWNDPREV).unwrap_or(HWND_TOP)
                 } else {
                     boss_hwnd
@@ -2714,10 +2947,12 @@ mod win_imp {
         was_zoomed: bool,
     ) {
         unsafe {
-            if !IsWindow(hwnd).as_bool() {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+                || is_moving_or_sizing(hwnd) || IsZoomed(hwnd).as_bool() != was_zoomed
+            {
                 return;
             }
-            if IsIconic(hwnd).as_bool() || was_zoomed {
+            if was_zoomed {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
             let outer = insets.expand_visible_rect(target_visible);
@@ -2737,36 +2972,21 @@ mod win_imp {
         }
     }
 
-    fn is_hwnd_on_primary_and_visible(hwnd: HWND, primary: MonitorWorkArea) -> bool {
-        unsafe {
-            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let on_primary =
-                GetMonitorInfoW(hmon, &mut info).as_bool() && (info.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
-            if !on_primary {
-                return false;
-            }
-            if let Some((frame, _)) = read_window_frame_and_insets(hwnd) {
-                return compute_offscreen_recovery_rect(frame, primary).is_none();
-            }
-            true
-        }
-    }
-
     fn ensure_hwnd_on_primary(hwnd: HWND, primary: MonitorWorkArea) -> bool {
         unsafe {
-            if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
+            if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+                || is_moving_or_sizing(hwnd)
+            {
                 return false;
             }
-            if is_hwnd_on_primary_and_visible(hwnd, primary) {
+            let Some(current) = try_window_monitor(hwnd) else { return false };
+            let Some((frame, insets)) = read_window_frame_and_insets(hwnd) else { return false };
+            if current.monitor_rect == primary.monitor_rect
+                && compute_offscreen_recovery_rect(frame, primary).is_none()
+            {
                 return true;
             }
             let was_zoomed = IsZoomed(hwnd).as_bool();
-            let (frame, insets) = read_window_frame_and_insets(hwnd)
-                .unwrap_or((primary.work_rect, FrameInsets::default()));
             let work = primary.work_rect;
             let w = frame.width().clamp(320, work.width().max(320)).min(work.width().max(1));
             let h = frame.height().clamp(240, work.height().max(240)).min(work.height().max(1));
@@ -2783,9 +3003,12 @@ mod win_imp {
     }
 
     pub fn ensure_boss_on_primary() -> bool {
-        let primary = read_primary_monitor_work_area();
+        let Some(primary) = try_primary_monitor() else { return false };
         let (_, snap_opt) = find_boss_main_window();
         if let Some(snap) = snap_opt {
+            if !can_move_boss(&snap) {
+                return false;
+            }
             let hwnd = HWND(snap.hwnd as *mut c_void);
             let ok = ensure_hwnd_on_primary(hwnd, primary);
             if ok {
@@ -2797,7 +3020,7 @@ mod win_imp {
     }
 
     pub fn ensure_boss_and_focus_on_primary() -> bool {
-        let primary = read_primary_monitor_work_area();
+        let Some(primary) = try_primary_monitor() else { return false };
         let (_, snap_opt) = find_boss_main_window();
         if let Some(snap) = snap_opt {
             let hwnd = HWND(snap.hwnd as *mut c_void);
@@ -2910,7 +3133,7 @@ mod win_imp {
     }
 
     pub fn ensure_boss_and_sidebar_on_primary(sidebar_hwnd_raw: isize) {
-        let primary = read_primary_monitor_work_area();
+        let Some(primary) = try_primary_monitor() else { return };
         let _ = ensure_boss_on_primary();
         if sidebar_hwnd_raw != 0 {
             let sidebar_hwnd = HWND(sidebar_hwnd_raw as *mut c_void);
@@ -2923,41 +3146,22 @@ mod win_imp {
     }
 
     pub fn restore_boss_window(restore: SavedBossRestore) {
-        if restore.hwnd == 0 {
-            return;
-        }
-        let boss_hwnd = HWND(restore.hwnd as *mut c_void);
+        let (_, Some(snap)) = find_boss_main_window() else { return };
+        let Some(target) = restore.detach_target(&snap) else { return };
+        let hwnd = HWND(snap.hwnd as *mut c_void);
         unsafe {
-            if !IsWindow(boss_hwnd).as_bool() {
+            if !can_move_boss(&snap) || GetWindow(hwnd, GW_OWNER).is_ok()
+                || read_window_frame_and_insets(hwnd).map(|pair| pair.0) != Some(snap.frame_rect)
+            {
                 return;
             }
-            let zoomed = IsZoomed(boss_hwnd).as_bool();
-            if restore.was_zoomed {
-                if !zoomed {
-                    let _ = ShowWindow(boss_hwnd, SW_MAXIMIZE);
-                }
-                sync_boss_chromium_render_surfaces(boss_hwnd);
-                return;
-            }
-            let r = restore.original_rect;
-            if r.is_valid() {
-                if zoomed {
-                    let _ = ShowWindow(boss_hwnd, SW_RESTORE);
-                }
-                let insets = read_window_frame_and_insets(boss_hwnd)
-                    .map(|(_, ins)| ins)
-                    .unwrap_or_default();
-                let outer = insets.expand_visible_rect(r);
-                let _ = SetWindowPos(
-                    boss_hwnd,
-                    HWND::default(),
-                    outer.left,
-                    outer.top,
-                    outer.width(),
-                    outer.height(),
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-                sync_boss_chromium_render_surfaces(boss_hwnd);
+            // Do not toggle the native maximize flag to reclaim sidebar space.
+            let outer = snap.dwm_insets.expand_visible_rect(target);
+            if SetWindowPos(
+                hwnd, HWND::default(), outer.left, outer.top, outer.width(), outer.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+            ).is_ok() {
+                sync_boss_chromium_render_surfaces(hwnd);
             }
         }
     }
@@ -3099,51 +3303,6 @@ mod win_imp {
         }
     }
 
-    fn read_monitor_work_area(hwnd: HWND) -> MonitorWorkArea {
-        unsafe {
-            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let (work_rect, monitor_rect) = if GetMonitorInfoW(hmon, &mut info).as_bool() {
-                (
-                    Rect::new(
-                        info.rcWork.left,
-                        info.rcWork.top,
-                        info.rcWork.right,
-                        info.rcWork.bottom,
-                    ),
-                    Rect::new(
-                        info.rcMonitor.left,
-                        info.rcMonitor.top,
-                        info.rcMonitor.right,
-                        info.rcMonitor.bottom,
-                    ),
-                )
-            } else {
-                (Rect::new(0, 0, 1920, 1040), Rect::new(0, 0, 1920, 1080))
-            };
-
-            let win_dpi = GetDpiForWindow(hwnd);
-            let (dpi_x, dpi_y) = if win_dpi >= 96 {
-                (win_dpi, win_dpi)
-            } else {
-                let mut dx = 96u32;
-                let mut dy = 96u32;
-                let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-                (dx.max(96), dy.max(96))
-            };
-
-            MonitorWorkArea {
-                work_rect,
-                monitor_rect,
-                dpi_x,
-                dpi_y,
-            }
-        }
-    }
-
     unsafe extern "system" fn enum_boss_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut EnumContext);
         let mut pid: u32 = 0;
@@ -3198,7 +3357,7 @@ mod win_imp {
         if !visible && (!title.contains("BOSS直聘") || GetWindow(hwnd, GW_OWNER).is_ok()) {
             return TRUE;
         }
-        let monitor = read_monitor_work_area(hwnd);
+        let Some(monitor) = try_window_monitor(hwnd) else { return TRUE };
         ctx.candidates.push(BossWindowSnapshot {
             hwnd: hwnd.0 as isize,
             pid,

@@ -11,7 +11,7 @@ import type { HostingTab as HostingTabType } from '../src/components/HostingTab.
 import type { SettingsTab as SettingsTabType } from '../src/components/SettingsTab.tsx';
 import { formatFriendlyError } from '../src/lib/friendlyError.ts';
 import { ipc, normalizeRunStatus } from '../src/lib/ipc.ts';
-import { formatPauseReason, formatPhaseStep } from '../src/lib/phaseLabel.ts';
+import { describeInterruption, formatPauseReason, formatPhaseStep } from '../src/lib/phaseLabel.ts';
 import { formatRecordReason } from '../src/lib/recordReasons.ts';
 import type { AppConfigResult, PlatformStatusResult, RunStatusResult } from '../src/types/ipc.ts';
 
@@ -61,6 +61,76 @@ function makePlatformStatus(): PlatformStatusResult {
 }
 
 describe('0.3.1-beta.20 HudBar rendering, BOSS window-lost toggle & greeting_receipt_pending i18n', () => {
+  it('keeps pause and stop causes through partial display updates and clears them on resume or a new run', async () => {
+    const initial = await ipc.runStatus();
+    const at = '2026-12-31T09:41:30+08:00';
+    const manual = normalizeRunStatus({
+      run_id: 'first', phase: 'paused', pause_reason: 'manual_pause',
+      hosting_interruption: { kind: 'paused', manual: true, reason: '你点击了暂停托管', at },
+    }, initial);
+    const displayed = normalizeRunStatus({ display_target: 'primary', display_revision: 33 }, manual);
+    assert.deepEqual(describeInterruption(displayed), manual.hosting_interruption);
+    assert.equal(describeInterruption(normalizeRunStatus({ phase: 'running' }, displayed)), null);
+    const passive = normalizeRunStatus({ pause_reason: 'login_expired' }, displayed);
+    assert.equal(describeInterruption(passive)?.reason, '登录失效');
+    const unknown = normalizeRunStatus({ phase: 'paused', pause_reason: 'unmapped_legacy_code',
+      active_alert: { code: 'window_lost', detail: '未找到 BOSS 工作台，请先恢复窗口' },
+    }, initial);
+    assert.equal(describeInterruption(unknown)?.reason, '未找到 BOSS 工作台，请先恢复窗口');
+    const stopped = normalizeRunStatus({
+      phase: 'idle', run_id: null,
+      hosting_interruption: { kind: 'stopped', manual: false, reason: '当前定时招呼时段已结束', at },
+    }, manual);
+    assert.equal(stopped.pause_reason, null);
+    assert.deepEqual(describeInterruption(normalizeRunStatus({ phase: 'idle' }, stopped)), stopped.hosting_interruption);
+    assert.equal(describeInterruption(normalizeRunStatus({ hosting_interruption: null }, stopped)), null);
+    assert.equal(describeInterruption(normalizeRunStatus({ run_id: 'next', phase: 'running' }, stopped)), null);
+    assert.equal(describeInterruption(normalizeRunStatus({ run_id: 'next', phase: 'idle' }, stopped)), null);
+  });
+
+  it('shows the cause and time once in the fixed controls, including a collapsed idle dashboard and the paused HUD', async () => {
+    const vite = await createServer({
+      root: DESKTOP_ROOT,
+      server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
+    try {
+      const { HostingTab } = await vite.ssrLoadModule('/src/components/HostingTab.tsx');
+      const { HudBarApp } = await vite.ssrLoadModule('/src/components/HudBarApp.tsx');
+      const initial = await ipc.runStatus();
+      const at = '2026-12-31T09:41:30+08:00';
+      for (const event of [
+        { kind: 'paused', reason: '你点击了暂停托管', manual: true, at },
+        { kind: 'paused', reason: 'BOSS 登录已失效，请重新登录', manual: false, at },
+        { kind: 'stopped', reason: '当前定时招呼时段已结束', manual: false, at },
+        { kind: 'stopped', reason: '你点击了终止', manual: true, at },
+      ] as const) {
+        const paused = event.kind === 'paused';
+        const runStatus = normalizeRunStatus({
+          phase: paused ? 'paused' : 'idle', hosting_interruption: event, current_step: event.reason,
+        }, initial);
+        const html = renderToStaticMarkup(createElement(HostingTab, {
+          runStatus, platformStatus: makePlatformStatus(), bossWindow: {}, publishedJobs: [], jobs: [],
+        }));
+        const controls = html.slice(html.indexOf('data-testid="dashboard-controls-section"'));
+        assert.match(controls, paused ? /暂停原因/ : /终止原因/);
+        assert.match(controls, /<time [^>]*>\d\d:\d\d:\d\d<\/time>/);
+        assert.ok(controls.includes(event.reason));
+        assert.equal(html.split(event.reason).length, 2);
+        if (paused) {
+          const hud = renderToStaticMarkup(createElement(HudBarApp, {
+            initialExpanded: true, initialRunStatus: runStatus, initialViewportHeight: 70,
+          }));
+          assert.ok(hud.includes(event.reason));
+        } else {
+          assert.match(html, /data-testid="workbench-dashboard-card" data-open="false"/);
+        }
+      }
+    } finally {
+      await vite.close();
+    }
+  });
+
   it('renders pure text-free collapsed HudBar, enforces <=24px viewport guard, and eliminates duplicate 待机中', async () => {
     const vite = await createServer({
       root: DESKTOP_ROOT,

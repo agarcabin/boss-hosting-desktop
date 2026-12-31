@@ -74,7 +74,7 @@ import {
   validateScheduleSlots,
 } from '../lib/hostingSchedule';
 import { formatDisplayTimestamp, resolveExactCandidateName } from '../lib/recordMeta';
-import { formatAlertCodeLabel, formatPhaseStep } from '../lib/phaseLabel';
+import { describeInterruption, formatAlertCodeLabel, formatPhaseStep } from '../lib/phaseLabel';
 import { formatRecordReason } from '../lib/recordReasons';
 import {
   acceptsCheckProgress,
@@ -1191,10 +1191,10 @@ export function HostingTab({
     void handleSelfCheck(true);
   }, [startupSelfCheckStarted, isPlatformOnline, isGuestOnline, isActiveRun, busyAction]);
 
-  const handleDownloadUpdate = async (useAlternate = false) => {
+  const handleDownloadUpdate = async () => {
     setBusyAction('update_download');
     try {
-      const res = await ipc.updaterDownload(selfCheck?.update_check, useAlternate);
+      const res = await ipc.updaterDownload(selfCheck?.update_check);
       if (res.ok && res.ready_to_restart) {
         onNotify(res.message || '更新包已下载并校验完成，请重启应用更新', 'info');
         setSelfCheck((prev) =>
@@ -1869,10 +1869,6 @@ export function HostingTab({
           <Download size={11} />
           {busyAction === 'update_download' ? '下载校验中...' : '下载并校验更新'}
         </button>
-        {selfCheck?.update_check?.alternate_download_available && (
-          <button type="button" className="btn btn-secondary btn-xs selfcheck-action-btn"
-            disabled={busyAction !== null} onClick={() => void handleDownloadUpdate(true)}>备用下载链接</button>
-        )}
         </div>
       );
     }
@@ -2238,15 +2234,18 @@ export function HostingTab({
     ? '尚未启动，点击「开始托管」后生效'
     : computeLocalScheduleSummary(scheduleEnabled, scheduleSlots, scheduleStatus, new Date(), replyScope);
   const formattedCurrentStep = formatPhaseStep(runStatus.current_step, runStatus.pause_reason);
+  const interruption = describeInterruption(runStatus);
+  const interruptionAt = formatDisplayTimestamp(interruption?.at);
   const dashboardStatus = {
-    idle: '待机中',
+    idle: interruption?.kind === 'stopped' ? '已终止' : '待机中',
     running: runStatus.hosting_mode === 'reply_only' ? '纯自动回复挂机' : '托管中',
     paused: '已暂停',
     stopping: '停止中',
     error: '运行异常',
   }[runStatus.phase];
   const dashboardDetail = formattedCurrentStep.replace(/^已暂停\s*·\s*/, '');
-  const showDashboardDetail = runStatus.phase !== 'idle' && dashboardDetail
+  const showDashboardDetail = !interruption && runStatus.phase !== 'idle' && dashboardDetail
+    && !(isRunning && /暂停|已终止|已安全终止/.test(formattedCurrentStep))
     && ![dashboardStatus, '待机', '待机中', '运行中', '托管中', '已暂停'].includes(dashboardDetail);
   const dashboardJob = runStatus.active_job_title || activeMapping?.boss_published_title || '待选定';
 
@@ -2491,7 +2490,7 @@ export function HostingTab({
               const legacyItem = legacyActionByKey.get(item.id) ?? legacyActionByKey.get(item.key);
               const monthly = item.status === 'passed' ? item.monthly_outcome : undefined;
               const pendingSync = item.status === 'passed' && !checkItemComplete(item);
-              const statusText = pendingSync ? item.scope_unverified ? '账号待核实' : '待补同步'
+              const statusText = pendingSync ? item.scope_unverified ? '账号待核实' : item.jobs_partial ? '总数待核对' : '待补同步'
                 : monthly === 'cached' ? '今日已同步' : monthly === 'complete' ? '已同步' : lightStatusLabel(item.status);
               return (
                 <div
@@ -2540,6 +2539,7 @@ export function HostingTab({
             {!isSelfCheckRunning && pendingCheck && (
               <div className="check-followup" role="status">
                 {pendingCheck.scope_unverified ? 'BOSS 账号未核实，请核对账号并重新自检。' :
+                  pendingCheck.jobs_partial ? '已保留读到的岗位，岗位总数待核对。月报进度请查看「月报数据」。' :
                   pendingCheck.monthly_outcome === 'partial' ? '月报汇总已同步，部分岗位明细不完整。' :
                   '请查看上方自检明细，仍可使用托管。'}
               </div>
@@ -2817,15 +2817,15 @@ export function HostingTab({
           </div>
         </div>
 
-        {isPaused && runStatus.pause_reason === 'renderer_unavailable' && (
+        {isPaused && !runStatus.hosting_interruption && runStatus.pause_reason === 'renderer_unavailable' && (
           <p role="status">请露出 BOSS 窗口，确认工作台正常后点「继续托管」。如需完全遮挡运行，请先停止托管，完全退出 BOSS，再从托管平台打开。</p>
         )}
 
-        {isPaused && runStatus.pause_reason === 'overlay_stuck_same_candidate' && (
+        {isPaused && !runStatus.hosting_interruption && runStatus.pause_reason === 'overlay_stuck_same_candidate' && (
           <p role="status">上一张简历还未关闭。请返回 BOSS 推荐列表，再点「继续托管」。</p>
         )}
 
-        {isPaused && runStatus.pause_reason === 'recommend_job_mapping_mismatch' && (
+        {isPaused && !runStatus.hosting_interruption && runStatus.pause_reason === 'recommend_job_mapping_mismatch' && (
           <p role="status">
             自动切换 BOSS 推荐页岗位多轮重试未成功，已暂停以防串岗。请确认 BOSS「推荐」页顶部岗位下拉可正常展开后，再点「继续托管」。
           </p>
@@ -3024,6 +3024,14 @@ export function HostingTab({
       )}
         {/* Bottom Layer: Run Control Buttons */}
         <div ref={controlsRef} className="dashboard-controls-section hosting-actions" role="group" aria-label="托管控制" data-testid="dashboard-controls-section">
+          {interruption && (
+            <div className="hosting-interruption" role="status" aria-atomic="true"
+              data-manual={interruption.manual} data-testid="hosting-interruption">
+              <strong>{interruption.kind === 'paused' ? '暂停原因' : '终止原因'}</strong>
+              <p className="dashboard-detail">{interruption.reason}</p>
+              {interruptionAt && <time dateTime={interruption.at} title={interruptionAt}>{interruptionAt.slice(-8)}</time>}
+            </div>
+          )}
           {isSelfCheckRunning ? (
             <CheckActivity checkId={selfCheckProgress?.check_id}
               stage={currentCheck?.status === 'running' ? currentCheck.title : '核对自检结果'}

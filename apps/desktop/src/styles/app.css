@@ -7066,6 +7066,26 @@ body.is-hud-window #root {
   box-shadow: 0 -4px 12px rgb(15 23 42 / 5%);
   gap: 6px;
 }
+.hosting-interruption {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.hosting-interruption[data-manual="true"] { background: var(--bg-subtle); color: var(--text-secondary); }
+.hosting-interruption .dashboard-detail {
+  margin: 0;
+  color: var(--text-primary);
+  max-height: 6em;
+  overflow-y: auto;
+}
+.hosting-interruption time { font-variant-numeric: tabular-nums; color: var(--text-secondary); }
 .hosting-actions .control-grid, .hosting-actions .hosting-tools {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

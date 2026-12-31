@@ -48,19 +48,23 @@ class PopupTests(unittest.TestCase):
         self.assertEqual(result["popup_escape"], self.backend.last_escape_trace())
         self.assertFalse(self.h.open)
 
-    def test_frozen_menu_one_notch_only_at_verified_row_inside_popup(self):
+    def test_frozen_menu_one_notch_per_direction_only_at_verified_rows_inside_popup(self):
         self.backend.scroll_render_point_wheel = Mock(return_value={"ok": True, "posted": 1})
         result = self.missing()
         self.assertEqual(result["popup_scroll"], "unchanged")
-        self.backend.verify_popup_row.assert_called_once()
-        hwnd, row, x, y = self.backend.verify_popup_row.call_args.args
-        self.assertEqual(hwnd, self.hwnd)
-        self.backend.scroll_render_point_wheel.assert_called_once_with(
-            self.hwnd, x, y, delta=-120, notches=1)
-        b = row.CurrentBoundingRectangle
-        self.assertTrue(b.left < x < b.right and b.top < y < b.bottom)
-        # _Harness has search box ending at y=205 and reorder footer at y=471.
-        self.assertTrue(3306 < x < 4107 and 205 < y < 471)
+        self.assertFalse(result["popup_complete"])
+        hits = self.backend.verify_popup_row.call_args_list
+        wheels = self.backend.scroll_render_point_wheel.call_args_list
+        self.assertEqual((len(hits), len(wheels)), (2, 2))
+        for hit, post, delta in zip(hits, wheels, (-120, 120)):
+            hwnd, row, x, y = hit.args
+            self.assertEqual(hwnd, self.hwnd)
+            self.assertEqual(post.args, (self.hwnd, x, y))
+            self.assertEqual(post.kwargs, {"delta": delta, "notches": 1})
+            b = row.CurrentBoundingRectangle
+            self.assertTrue(b.left < x < b.right and b.top < y < b.bottom)
+            # Search box ends at y=205 and the reorder footer starts at y=471.
+            self.assertTrue(3306 < x < 4107 and 205 < y < 471)
         self.assertEqual(self.h.escape_calls, 1)
 
     def test_no_scroll_target_without_both_anchors_or_visible_menu_row(self):
@@ -89,13 +93,14 @@ class PopupTests(unittest.TestCase):
         self.assertEqual(result["popup_scroll"], "wheel_rejected")
         self.backend.scroll_render_point_wheel.assert_called_once()
 
-    def test_verify_fails_mid_scroll_no_wheel_for_next_page(self):
-        self.backend.verify_popup_row.side_effect = [True, False]
+    def test_verify_still_fails_after_one_recheck_no_wheel_for_next_page(self):
+        self.backend.verify_popup_row.side_effect = [True, False, False]
         result = self.missing()
         self.assertEqual(result["popup_scroll"], "hit_unverified")
+        self.assertFalse(result["popup_complete"])
         self.assertEqual(self.h.wheel_calls, 1)
         self.assertEqual(self.h.offset, 3)
-        self.assertEqual(self.backend.verify_popup_row.call_count, 2)
+        self.assertEqual(self.backend.verify_popup_row.call_count, 3)
 
     def test_real_backend_requires_popup_only_route(self):
         backend = Mock(spec=be.Win32BossBackend)
