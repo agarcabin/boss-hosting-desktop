@@ -82,7 +82,8 @@ def quantity_reason(db,run_id):
     run=ledger.run_row(db,run_id)
     if db.execute("SELECT COUNT(*) FROM candidates WHERE run_id=? AND status='sent'",(run_id,)).fetchone()[0] >= run['target']:
         return 'run_target_reached'
-    if db.execute('SELECT COUNT(*) FROM candidate_progress WHERE run_id=?',(run_id,)).fetchone()[0] >= run['max_views']:
+    if run['max_views'] and db.execute(
+            'SELECT COUNT(*) FROM candidate_progress WHERE run_id=?',(run_id,)).fetchone()[0] >= run['max_views']:
         return 'run_view_limit_reached'
     return None
 

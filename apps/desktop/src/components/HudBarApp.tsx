@@ -1,6 +1,6 @@
 import { useElapsedLabel } from './useElapsedLabel';
 import { GreetingProgress } from './GreetingProgress';
-import { greetingEstimate } from '../lib/greetingEstimate';
+import { greetingEstimate, replyGreetingBalance } from '../lib/greetingEstimate';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -352,8 +352,7 @@ export function HudBarApp({
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';
   const progress = isCriticalAlert ? null : isPaused && runStatus.hosting_mode === 'reply_only'
-    ? { label: '回复已暂停', replyState: 'paused', percent: 100, sweeping: false,
-        left: 0, target: 0, completed: 0, duration: '' }
+    ? { ...replyGreetingBalance(runStatus), label: '回复已暂停', replyState: 'paused', sweeping: false, duration: '' }
     : greetingEstimate(runStatus);
   const showRemainingOnly = isPaused && progress && progress.left > 0 && !progress.duration;
   const estimate = showRemainingOnly

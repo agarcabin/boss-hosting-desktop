@@ -176,6 +176,19 @@ describe('per-job daily greeting quota contracts', () => {
     }
   });
 
+  it('enables greeting on a positive edit and clears it on zero, after clamping', async () => {
+    const vite = await createServer({ server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true } });
+    try {
+      const { editedGreetingTarget } = await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx');
+      for (const [value, target] of [[1, 1], [50, 50], [501, 500], [0, 0], [-1, 0], [0.5, 0]]) {
+        assert.deepEqual(editedGreetingTarget(value), { greetTarget: target, autoGreet: target > 0 });
+      }
+    } finally {
+      await vite.close();
+    }
+  });
+
   it('restores card choices only for the same user and binding, retaining live remaining counts', async () => {
     const vite = await createServer({ server: { middlewareMode: true, ws: false, watch: null },
       optimizeDeps: { noDiscovery: true } });
@@ -266,7 +279,8 @@ describe('per-job daily greeting quota contracts', () => {
       const ambiguous = render({
         publishedJobs: [publishedJobs[0], { ...publishedJobs[0], key: 'other' }],
       });
-      assert.match(ambiguous, /同名岗位需人工核对/);
+      assert.doesNotMatch(ambiguous, /同名岗位需人工核对/);
+      assert.equal((ambiguous.match(/class="mapping-toggle"[^>]*>/g) ?? []).filter(tag => !tag.includes('disabled')).length, 2);
     } finally {
       await vite.close();
     }

@@ -456,11 +456,12 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
       ];
 
       // Validation cases
-      assert.equal(validateJobConfigsBeforeStart(jobs, new Set()).ok, true);
+      assert.equal(validateJobConfigsBeforeStart(jobs).ok, true);
+      const shared = '白班+半导体封测操作+7-8K';
+      assert.equal(validateJobConfigsBeforeStart(jobs.map(j => ({ ...j, boss_published_title: shared }))).ok, true);
       assert.equal(
         validateJobConfigsBeforeStart(
           [{ ...jobs[1], auto_reply: true, auto_greet: false, greet_target: 0 }],
-          new Set(),
         ).ok,
         true,
         'Reply-only selection must be valid',
@@ -468,7 +469,6 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
       assert.equal(
         validateJobConfigsBeforeStart(
           [{ ...jobs[0], auto_reply: false, auto_greet: true, greet_target: 0 }],
-          new Set(),
         ).ok,
         false,
         'Auto-greet with 0 target and no auto-reply must be rejected',
@@ -476,7 +476,6 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
       assert.equal(
         validateJobConfigsBeforeStart(
           [{ ...jobs[0], cloud_job_id: null, auto_reply: true }],
-          new Set(),
         ).ok,
         false,
         'Checked job without cloud_job_id must be rejected',

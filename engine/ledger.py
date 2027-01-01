@@ -29,7 +29,7 @@ except (AttributeError, OSError):
 import state_paths
 
 DEFAULT_TARGET = 150
-DEFAULT_MAX_VIEWS = 300
+DEFAULT_MAX_VIEWS = 0
 DEFAULT_DB = state_paths.ledger_db_path()
 PROFILE_ROOT = workspace_paths.configs_dir()
 
@@ -136,7 +136,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
     run_safety.migrate(db)
     columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
     if "max_views" not in columns:
-        db.execute("ALTER TABLE runs ADD COLUMN max_views INTEGER NOT NULL DEFAULT 300")
+        db.execute("ALTER TABLE runs ADD COLUMN max_views INTEGER NOT NULL DEFAULT 0")
     db.executescript("""CREATE TABLE IF NOT EXISTS candidate_visits (
         run_id TEXT NOT NULL, candidate_id TEXT NOT NULL, candidate_hash TEXT NOT NULL,
         ordinal INTEGER NOT NULL, PRIMARY KEY(run_id,candidate_hash));
@@ -415,8 +415,8 @@ def start(db,args):
     if not ok:
         output(state='blocked',reason=reason); return
     target,views=run_targets.resolve(getattr(args,'target',None),getattr(args,'max_views',None))
-    if not isinstance(target,int) or target < 1 or not isinstance(views,int) or views < 1 or not 0 <= args.min_score <= 100:
-        raise ValueError('target/max_views must be positive integers; min_score 0..100')
+    if not 0 <= args.min_score <= 100:
+        raise ValueError('min_score must be in 0..100')
     import project_vault
     if not project_vault.selectable(path):
         output(state='blocked',reason='project_archived_or_locked');return
@@ -465,7 +465,7 @@ def status(db: sqlite3.Connection, args: argparse.Namespace) -> None:
                    "started_at": row["started_at"], "deadline_at": row["deadline_at"], "run_expired": False,
                    "elapsed_seconds": elapsed, "elapsed_display": f"{elapsed // 3600:02d}:{elapsed % 3600 // 60:02d}:{elapsed % 60:02d}",
                    "current_candidate_number": active["ordinal"] if active else None, "current_stage": current_stage,
-                   "candidates_started": progress["started"], "candidates_completed": progress["finished"], "view_remaining": max(0, row["max_views"]-progress["started"]),
+                   "candidates_started": progress["started"], "candidates_completed": progress["finished"], "view_remaining": max(0, row["max_views"]-progress["started"]) if row["max_views"] else None,
                    "electronic_resume_opened_candidates": progress["electronic_opened"], "greetings_sent": counts.get("sent", 0)}
     import greeting_rate
     output(state="status", rolling_sent=rolling_count(db, at), rolling_remaining=None, unresolved=unresolved(db),
@@ -660,7 +660,7 @@ def main() -> None:
     begin.add_argument("--profile", required=True)
     begin.add_argument("--stop-binding", type=Path, help="Optional chat stop binding; never required to start")
     begin.add_argument("--target", type=int, default=DEFAULT_TARGET)
-    begin.add_argument("--max-views", type=int, help="If omitted, max(300, greeting target)")
+    begin.add_argument("--max-views", type=int, help="Optional view limit (default: unlimited)")
     begin.add_argument("--duration-min", type=int, help="Deprecated compatibility argument; ignored")
     begin.add_argument("--min-score", type=int, default=70)
     begin.add_argument("--short-view-wait",action=argparse.BooleanOptionalAction,default=True)

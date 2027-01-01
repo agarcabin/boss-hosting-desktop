@@ -7,7 +7,7 @@ export function GreetingProgress({ estimate }: { estimate: Estimate }) {
   if (estimate.replyState) {
     return (
       <div className="hosting-progress" role="status" aria-label={label} title={label}>
-        <span className="greeting-fill" data-reply={estimate.replyState} style={{ width: '100%' }} />
+        <span className="greeting-fill" data-reply={estimate.replyState} style={{ width: percent + '%' }} />
       </div>
     );
   }

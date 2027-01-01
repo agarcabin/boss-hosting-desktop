@@ -114,7 +114,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "reply_style": "自然亲切",
     "reply_quiet_seconds": 30,
     "default_greeting_target": 150,
-    "default_max_views": 300,
+    "default_max_views": 0,
     "default_min_score": 70,
     "boss_exe_path": "",
     "followup_date_range": "today",

@@ -22067,6 +22067,13 @@ def extract_current_chat_dialog(
             "sent_time_state": sent_state,
             "observed_at": observed_iso,
         }
+        # The legacy text classifier can also match a normal bubble quoting a card.
+        # Preserve the UIA provenance locally for actions that open a private resume.
+        if exchange and ex_card_type == "wechat_exchange":
+            all_entry["wechat_result_layout"] = bool(card_classes & {
+                "exchange-card", "exchange-contact-card", "contact-exchange-card",
+                "item-system", "message-card-wrap",
+            })
         all_messages.append(all_entry)
         all_message_bounds.append(m_bounds if _bounds_available(m_bounds) else None)
         all_message_orders.append(container_order)

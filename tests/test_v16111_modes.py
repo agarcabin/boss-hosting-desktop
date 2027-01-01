@@ -51,7 +51,7 @@ class ModeTests(unittest.TestCase):
         s.followup_controller.start = Mock(side_effect=start)
         s.auto_reply_controller.start_standalone = Mock(return_value={"standalone_state":"running","latest_run_id":"reply"})
         s.auto_reply_controller.status = Mock(return_value={"standalone_state":"running","latest_run_id":"reply"})
-        cfg = SimpleNamespace(auto_reply_enabled=reply, reply_jobs_enabled=reply,
+        cfg = SimpleNamespace(auto_reply_enabled=reply, reply_jobs_enabled=reply, target=20, max_views=300,
                               followup_jobs_enabled=follow, dry_run=False)
         loop = SimpleNamespace(config=cfg, _stop_event=threading.Event(), _pause_event=threading.Event(),
             run=lambda: {"state":"completed", "stop_reason":reason, "stats":{"viewed":2,"sent":2}})
@@ -71,6 +71,17 @@ class ModeTests(unittest.TestCase):
                 s.followup_controller.start.assert_not_called()
                 s.auto_reply_controller.start_standalone.assert_called_once()
                 self.assertTrue(s._reply_only_hosting_active)
+
+    def test_view_limit_handoff_reports_remaining_cards_until_next_session(self):
+        s = self.exercise_end("max_views_reached")
+        s._build_job_configs_snapshot = Mock(return_value={"items": [], "total_greet_target": 6})
+        for _ in range(2):
+            status = s._idle_run_status()
+            self.assertEqual(status["hosting_mode"], "reply_only")
+            self.assertEqual(status["remaining_count"], 6)
+            self.assertEqual(status["reply_handoff"], {"reason": "max_views_reached", "target": 20, "max_views": 300})
+        s.auto_reply_controller.status.return_value = {"standalone_state": "running", "latest_run_id": "new"}
+        self.assertIsNone(s._idle_run_status()["reply_handoff"])
 
     def test_followup_failure_does_not_drop_new_unreads(self):
         for result in ({"state":"error","stop_reason":"chat_page_unavailable"}, "raise", {"state":"completed"}):

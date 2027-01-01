@@ -472,7 +472,6 @@ class SidecarServer:
         self.auto_reply_controller.boss_job_recruiting_status = self._boss_job_recruiting_status
         self.auto_reply_controller.reply_mapping_current = self._reply_mapping_current
         self.auto_reply_controller.project_reply_mapping = self._project_reply_mapping
-        self.auto_reply_controller.mapping_owner_matches = self._reply_owner_matches
 
         self.followup_controller = followup_reply.FollowUpController(
             boss_adapter=self.boss,
@@ -2646,17 +2645,18 @@ class SidecarServer:
                          or (meta.get("paging") or {}).get("complete")))
 
     def _mapping_matches_account(self, mapping, meta):
-        expected = str(meta.get("boss_account_id") or "").strip()
-        bound = str(mapping.get("boss_account_id") or "").strip()
-        if bound and expected:
-            return expected == bound
-        if bound:
-            # If this Electron build does not expose its native ID, only a
-            # confirmed BOSS label can bridge an earlier native-ID binding.
-            observed = str(meta.get("observed_account_label") or meta.get("account_label") or "").strip()
-            return bool(observed and observed != "当前BOSS账号" and observed == mapping.get("boss_account_label"))
-        return self._job_owner_matches(str(meta.get("account_label") or "").strip(),
-                                       str(mapping.get("boss_account_label") or "").strip())
+        return platform_mod.mapping_account_matches(mapping, meta)
+
+    @staticmethod
+    def _matching_cards(cards, row):
+        """Prefer the actual card over a title or an alias on another card."""
+        key = platform_mod.listing_key(row)
+        exact = [job for job in cards if key == platform_mod.listing_key(job)]
+        if exact or platform_mod.boss_native_job_id(row):
+            return exact
+        title = str(row.get("boss_original_title") or row.get("boss_published_title") or row.get("title") or "").strip()
+        return [job for job in cards if title and title in (
+            job.get("title"), job.get("boss_published_title"), *(job.get("title_aliases") or ()))]
 
     def _project_reply_mapping(self, mapping):
         """Resolve a saved row against today's inventory, without mutating user settings.
@@ -2678,18 +2678,7 @@ class SidecarServer:
             today = self._published_jobs_date == platform_mod._china_today_iso()
             verified = self._complete_reply_inventory(meta)
             jobs = list(self._published_jobs) if today else []
-        key = str(row.get("boss_job_key") or "")
-        matches = []
-        for job in jobs:
-            job_native = platform_mod.boss_native_job_id(job)
-            if native and job_native:
-                if native == job_native:
-                    matches.append(job)
-            elif original and original in self._published_job_titles(job):
-                matches.append(job)
-            elif verified and key.startswith("boss:") and key == job.get("key") and not mapping.get("boss_original_title"):
-                # Legacy cards keep the original BOSS key even after a pencil edit.
-                matches.append(job)
+        matches = self._matching_cards(jobs, row)
         if len(matches) > 1:
             return "ambiguous", row
         if not matches:
@@ -2699,7 +2688,7 @@ class SidecarServer:
             return "closed", row
         canonical = str(job.get("title") or job.get("boss_published_title") or "").strip()
         native_match = bool(native and native == platform_mod.boss_native_job_id(job))
-        if not verified and canonical != original:
+        if not verified and canonical != original and platform_mod.listing_key(job) != platform_mod.listing_key(row):
             return "", row
         if not canonical:
             return "absent", row
@@ -2737,17 +2726,6 @@ class SidecarServer:
                                tuple(job.get("title_aliases") or ()), job.get("status"))
                               for job in self._published_jobs))
 
-    def _reply_owner_matches(self, owner: str) -> bool:
-        with self._lock:
-            label = str(self._published_jobs_meta.get("account_label") or "").strip()
-        return self._job_owner_matches(label, owner)
-
-    def _job_owner_matches(self, label: str, owner: str) -> bool:
-        # A missing BOSS display name is represented by a legacy placeholder.
-        # Compare both sides using the same platform identity as metrics sync.
-        return (not owner or not label or
-                self._effective_boss_account_label(label) == self._effective_boss_account_label(owner))
-
     def _sync_mapped_job_metrics_batch(
         self,
         published_jobs: list[dict[str, Any]],
@@ -2783,8 +2761,6 @@ class SidecarServer:
             saved_title = title if title in matched_titles else (matched_titles[0] if len(matched_titles) == 1 else "")
             mapped = by_title.get(saved_title)
             if not mapped or mapped.get("job_id") is None:
-                continue
-            if not self._job_owner_matches(account_label, str(mapped.get("boss_account_label") or "").strip()):
                 continue
             if mapped.get("boss_job_id") and str(mapped["boss_job_id"]) != str(job.get("boss_job_id") or ""):
                 continue
@@ -3264,10 +3240,7 @@ class SidecarServer:
         return state_record
 
     def _effective_boss_account_label(self, observed_label: str = "") -> str:
-        """Return a stable non-empty BOSS session label, falling back to the logged-in platform user."""
-        clean = str(observed_label or "").strip()
-        if clean and clean != "当前BOSS账号":
-            return clean
+        """Account labels for sync always come from the logged-in platform user."""
         user = getattr(getattr(self, "platform_client", None), "user", None)
         return platform_mod.platform_job_label(user)
 
@@ -7379,7 +7352,7 @@ class SidecarServer:
             "on_secondary_display": self._display_side == "secondary",
             "background_hidden": self._taskbar.background,
             "display_target": self._display_side,
-            "max_views": int(row["max_views"]) if "max_views" in row.keys() and row["max_views"] is not None else 300,
+            "max_views": int(row["max_views"]) if "max_views" in row.keys() and row["max_views"] is not None else 0,
             "min_score": int(row["min_score"]),
             "profile_path": profile_path,
             "active_wordbook": metadata.get("active_wordbook"),
@@ -7706,6 +7679,10 @@ class SidecarServer:
                 self._reply_only_hosting_active = True
                 self._last_interruption = None
                 self._reply_greet_average = (status.get("latest_run_id"), self._greeting_average(loop))
+                self._reply_handoff = (status.get("latest_run_id"), {
+                    "reason": reason, "target": getattr(cfg, "target", 0),
+                    "max_views": getattr(cfg, "max_views", 0),
+                })
         payload = self._idle_run_status()
         payload["detail"] = reason
         self.emit_event("event.run_state", payload)
@@ -8064,6 +8041,9 @@ class SidecarServer:
         reply_ctrl = getattr(self, "auto_reply_controller", None)
         reply_st = reply_ctrl.status(combined_active=False) if (reply_only_active and reply_ctrl is not None) else {}
         standalone_state = str(reply_st.get("standalone_state") or "idle") if reply_only_active else "idle"
+        reply_id, handoff = getattr(self, "_reply_handoff", (None, None))
+        if not reply_id or reply_id != reply_st.get("latest_run_id") or standalone_state == "idle":
+            handoff = None
         active_alert = self.anomaly_monitor.active_alert_dict() if getattr(self, "anomaly_monitor", None) else None
         pause_reason = None
         interruption_info = None
@@ -8122,6 +8102,7 @@ class SidecarServer:
             "state": eff_state,
             "phase": eff_phase,
             "hosting_mode": eff_mode,
+            "reply_handoff": handoff,
             "active_seconds": followup_ctrl.active_seconds() if followup_running else reply_st.get("active_seconds", 0),
             "reply_processing": bool(followup_running or reply_st.get("active_candidate_label")),
             **self._run_job_metadata(record_owner if include_records else ""),
@@ -8799,37 +8780,50 @@ class SidecarServer:
             return account_key(client.base_url, client.user)
         raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "quota_account_unavailable")
 
-    def _quota_mapping(self, ref: str, title: str) -> dict[str, Any]:
+    def _quota_mapping(self, ref: str, title: str, card=None) -> dict[str, Any]:
         active = self.platform_client.active_mapping or {}
         daily = self.platform_client.daily_mappings_list()
-        def for_title(rows):
-            result = []
+
+        def candidates(rows):
             for row in rows:
                 if not row or ref != f"cloud:{row.get('job_id')}":
                     continue
                 reason, scoped = self._project_reply_mapping(row)
-                if not reason and title == scoped.get("boss_published_title"):
-                    result.append(scoped)
-            return result
-        matches = for_title(daily) or for_title([active])
-        if len(matches) != 1 or not title:
-            reason = "存在多条映射" if len(matches) > 1 else "未找到有效映射"
-            raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "quota_job_mapping_unavailable",
-                                         {"message": f"岗位「{title}」{reason}，请刷新本地岗位并重新选择云端岗位。"})
-        return matches[0]
+                if not reason:
+                    yield scoped
 
-    def _quota_job(self, account: str, ref: str, title: str) -> str:
+        for rows in (daily, [active]):
+            matches = list(candidates(rows))
+            if card:
+                key = platform_mod.listing_key(card)
+                exact = [m for m in matches if platform_mod.listing_key(m) == key]
+                if exact:
+                    return next((m for m in exact if m.get("boss_original_title")), exact[0])
+            matches = [m for m in matches if title and title == m.get("boss_published_title")]
+            if len(matches) > 1:
+                matches = [m for m in matches if m.get("boss_original_title")]
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                break
+        raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "quota_job_mapping_unavailable",
+                                     {"message": f"岗位「{title}」未找到有效映射，请重新选择云端岗位。"})
+
+    def _quota_job(self, account: str, ref: str, title: str, card=None) -> str:
         if not ref.startswith("cloud:"):
             if not self.platform_client.offline_mode:
                 raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "quota_job_mapping_unavailable")
             return str(self.provider.get_job(ref)["project_id"])
-        mapping = self._quota_mapping(ref, title)
+        mapping = self._quota_mapping(ref, title, card)
         with self._lock:
-            published = [job for job in self._published_jobs if title in self._published_job_titles(job)]
-        if len(published) > 1:
-            raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
-        native_id = published[0].get("boss_job_id") if published else None
-        label = str(mapping.get("boss_account_label") or "")
+            published = self._matching_cards(self._published_jobs, mapping)
+            duplicate = sum(job.get("title") == title for job in self._published_jobs) > 1
+        native_id = platform_mod.boss_native_job_id(mapping)
+        if not native_id and len(published) == 1:
+            native_id = platform_mod.boss_native_job_id(published[0])
+        label = self._effective_boss_account_label()
+        if duplicate:
+            title = platform_mod.listing_key(mapping)
         def keys(owner):
             alias = hashlib.sha256(json.dumps([owner, ref, title], ensure_ascii=False).encode()).hexdigest()
             publication = (hashlib.sha256(json.dumps([owner, str(native_id)], ensure_ascii=False).encode()).hexdigest()
@@ -9057,6 +9051,8 @@ class SidecarServer:
             return []
         sources = [s for s in lists if (s["account_id"] == account if account else
                    s["account_label"] == label and (label or not s["account_id"]))]
+        if not sources and not account and meta.get("platform_scoped"):
+            sources = [s for s in lists if not s["account_id"]][:1]
         if len(sources) != 1:
             return []
         names = {name for job in published for name in self._published_job_titles(job)}
@@ -9071,7 +9067,7 @@ class SidecarServer:
 
     @staticmethod
     def _retained_match(cards, key, native, title):
-        return [j for j in cards if key == j["key"] and title == j["title"]
+        return [j for j in cards if key == j["key"]
                 and (native or "") == (j["boss_job_id"] or "")]
 
     def _selected_hosting_jobs(self, submitted=None):
@@ -9080,7 +9076,6 @@ class SidecarServer:
             meta = dict(self._published_jobs_meta or {})
             fresh = self._published_jobs_date in (None, platform_mod._china_today_iso())
             published = list(self._published_jobs) if fresh and meta.get("ok") is not False else []
-        label = str(meta.get("account_label") or "").strip()
         expected_id = str(meta.get("boss_account_id") or "").strip()
         if expected_id:
             observed_id = self._native_record_account()
@@ -9105,10 +9100,6 @@ class SidecarServer:
             title = str(row.get("boss_published_title") or row.get("title") or "").strip()
             key = str(row.get("boss_job_key") or "").strip()
             native = str(row.get("boss_job_id") or "").strip()
-            owner = str(row.get("boss_account_label") or "").strip()
-            if not title or not self._job_owner_matches(label, owner):
-                excluded["account" if title else "invalid"] += 1
-                continue
             if not self._mapping_matches_account(row, meta):
                 excluded["account"] += 1
                 continue
@@ -9120,17 +9111,16 @@ class SidecarServer:
                     excluded["manual"] += 1
                     continue
             else:
-                matches = [
-                    job for job in active
-                    if (not native or native == str(job.get("boss_job_id") or ""))
-                    and (title in self._published_job_titles(job)
-                         or (allow_manual and key and key == job.get("key")))
-                ]
+                matches = self._matching_cards(active, row)
                 if not matches:
                     matches = self._retained_match(retained, key, native, title)
                 if len(matches) != 1:
                     excluded["ambiguous" if matches else "unmatched"] += 1
                     continue
+                title = str(matches[0].get("title") or matches[0].get("boss_published_title") or title).strip()
+            if not title:
+                excluded["invalid"] += 1
+                continue
             cid = row.get("cloud_job_id") if row.get("cloud_job_id") is not None else row.get("job_id")
             selected.append(self._available_job_actions({
                 **row, "boss_published_title": title, "cloud_job_id": cid,
@@ -9145,9 +9135,11 @@ class SidecarServer:
 
     def _quota_rotation_jobs(self, account, job, boss_title, *, selected=None, scheduled=False):
         ref = str(job["project_id"])
-        primary = self._quota_job(account, ref, boss_title)
+        first = next((row for row in selected or [] if row.get("auto_greet") and row.get("greet_target")
+                      and ref == f"cloud:{row.get('cloud_job_id')}" and row.get("boss_published_title") == boss_title), None)
+        primary = self._quota_job(account, ref, boss_title, first)
         cloud = ref.startswith("cloud:")
-        mapping = self._quota_mapping(ref, boss_title) if cloud else {"boss_published_title": boss_title}
+        mapping = self._quota_mapping(ref, boss_title, first) if cloud else {"boss_published_title": boss_title}
         jobs = [(primary, Path(job["profile"]), mapping)]
         seen = {primary}
         if cloud:
@@ -9157,18 +9149,16 @@ class SidecarServer:
                 title = row["boss_published_title"]
                 cid = row.get("cloud_job_id")
                 if (not row.get("auto_greet") or row.get("wordbook_ready") is False
-                        or cid is None or title == boss_title):
+                        or cid is None or platform_mod.listing_key(row) == platform_mod.listing_key(mapping)):
                     continue
                 try:
-                    item = self._quota_mapping(f"cloud:{cid}", title)
+                    item = self._quota_mapping(f"cloud:{cid}", title, row)
                 except protocol.ProtocolError:
-                    continue
-                if item.get("boss_account_label") != mapping.get("boss_account_label"):
                     continue
                 if not item.get("auto_greet"):
                     continue
                 try:
-                    key = self._quota_job(account, f"cloud:{item.get('job_id')}", title)
+                    key = self._quota_job(account, f"cloud:{item.get('job_id')}", title, item)
                 except protocol.ProtocolError:
                     continue
                 if key in seen:
@@ -9653,8 +9643,7 @@ class SidecarServer:
             selected = self._selected_hosting_jobs(inline_job_configs)
             if ((inline_job_configs and not selected) or
                     any((item.get("auto_reply") or item.get("auto_followup") or item.get("auto_greet")) and
-                        not any(s.get("boss_job_key") == item.get("boss_job_key") and
-                                s.get("boss_published_title") == item.get("boss_published_title") for s in selected)
+                        not any(platform_mod.listing_key(s) == platform_mod.listing_key(item) for s in selected)
                         for item in inline_job_configs if isinstance(item, dict))):
                 raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "boss_job_list_changed",
                                              {"message": "本次勾选的岗位与当前账号不匹配，请重新拉取岗位后再启动。"})
@@ -9785,9 +9774,6 @@ class SidecarServer:
                         if boss_published_title:
                             break
 
-        if boss_published_title and self._boss_job_title_is_ambiguous(boss_published_title):
-            raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
-
         if start_mode == "force_current_resume":
             read_rec_job_fn = getattr(self.boss, "read_current_recommend_job_title", None)
             live_boss_job = read_rec_job_fn().strip() if callable(read_rec_job_fn) else ""
@@ -9796,8 +9782,6 @@ class SidecarServer:
                 if use_cloud_mapping:
                     active_map = self.platform_client.active_mapping or {}
                     expected_title = boss_published_title
-                    if self._boss_job_title_is_ambiguous(live_boss_job):
-                        raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
                     if not expected_title:
                         if active_map and (cloud_ref_job_id is None or active_map.get("job_id") == cloud_ref_job_id):
                             expected_title = str(active_map.get("job_title") or "").strip()
@@ -9949,7 +9933,7 @@ class SidecarServer:
                             target_cloud_job_id = int(candidate["cloud_job_id"])
                             boss_published_title = str(candidate["boss_published_title"])
                         if quota_managed:
-                            mapping = self._quota_mapping(f"cloud:{target_cloud_job_id}", boss_published_title)
+                            mapping = self._quota_mapping(f"cloud:{target_cloud_job_id}", boss_published_title, candidate)
                         target_wordbook_id = (mapping.get("wordbook_id")
                                               if mapping.get("job_id") == target_cloud_job_id else None)
                         try:
@@ -10015,9 +9999,9 @@ class SidecarServer:
                     # Do not launch against an older saved goal or silently omit a selected job.
                     # Only an explicit missing/empty wordbook can disable a selected
                     # row during startup. Still check every other requested target.
-                    requested = {it["boss_published_title"]: int(it["greet_target"])
+                    requested = {platform_mod.listing_key(it): int(it["greet_target"])
                                  for it in greet_candidates if it["auto_greet"]}
-                    applied = {entry[2]["boss_published_title"]: snap for entry, snap in zip(quota_jobs, quotas)}
+                    applied = {platform_mod.listing_key(entry[2]): snap for entry, snap in zip(quota_jobs, quotas)}
                     mismatch = any(title not in applied or
                         applied[title]["target"] != min(500, applied[title]["completed"] + count)
                         for title, count in requested.items())
@@ -10042,7 +10026,9 @@ class SidecarServer:
             if self._should_run_loop and not params.get("dry_run"):
                 self._prepare_hosting_display(scheduled=bool(params.get("_from_scheduler")))
             self._check_stop_boundary()
-            max_views = int(params.get("max_views") or max(300, target))
+            # Desktop hosting runs on the remaining greeting targets. A caller
+            # can still request a bounded standalone diagnostic scan.
+            max_views = 0 if quota_managed else int(params.get("max_views") or 0)
             min_score = int(params.get("min_score") or 70)
             dry_run = bool(params.get("dry_run", False))
             with contextlib.closing(self._open_ledger()) as db:
@@ -14348,6 +14334,7 @@ class SidecarServer:
         open_jobs.extend(self._retained_cards(self._published_jobs_meta or {}, self._published_jobs))
         daily_list = list(client.daily_mappings_list() or []) if client is not None and hasattr(client, "daily_mappings_list") else []
         by_title: dict[str, dict[str, Any]] = {}
+        by_key = {}
         conflicts = set()
         active_map = dict(getattr(client, "active_mapping", None) or {}) if client is not None else {}
         for raw in [*daily_list, active_map]:
@@ -14357,6 +14344,9 @@ class SidecarServer:
             t = m.get("boss_published_title")
             if not t or reason:
                 continue
+            key = platform_mod.listing_key(m)
+            if key not in by_key or (raw is not active_map and m.get("boss_original_title")):
+                by_key[key] = m
             if t in by_title:
                 if raw is not active_map:
                     conflicts.add(t)
@@ -14376,11 +14366,13 @@ class SidecarServer:
         for oj in open_jobs:
             t = oj["boss_published_title"]
             seen_titles.add(t)
-            m = by_title.get(t, {})
-            if (self._boss_job_title_is_ambiguous(t) or
-                    (platform_mod.boss_native_job_id(m) and platform_mod.boss_native_job_id(oj)
-                     and platform_mod.boss_native_job_id(m) != platform_mod.boss_native_job_id(oj))):
-                m = {}
+            m = by_key.get(platform_mod.listing_key(oj))
+            if m is None:
+                m = by_title.get(t, {})
+                if (self._boss_job_title_is_ambiguous(t) or
+                        (platform_mod.boss_native_job_id(m) and platform_mod.boss_native_job_id(oj)
+                         and platform_mod.boss_native_job_id(m) != platform_mod.boss_native_job_id(oj))):
+                    m = {}
             source_rows.append({"open_job": oj, "mapping": m})
         # Manually entered listings have no native card in the fetched inventory.
         # Keep them in the same scoped snapshot used for self-check and the editor.
@@ -14458,7 +14450,7 @@ class SidecarServer:
             quota_snap = {"target": 0, "completed": 0, "remaining": 0}
             if bound and quota_acc and getattr(self, "greeting_quotas", None) is not None:
                 with contextlib.suppress(Exception):
-                    q_key = self._quota_job(quota_acc, f"cloud:{cloud_job_id}", title)
+                    q_key = self._quota_job(quota_acc, f"cloud:{cloud_job_id}", title, m)
                     quota_snap = self.greeting_quotas.snapshot(quota_acc, q_key)
 
             if "auto_greet" in m and m.get("auto_greet") is not None:
@@ -14524,27 +14516,38 @@ class SidecarServer:
         }
 
     def _verify_job_bindings(self, items, source="self_check", *, strict=False):
-        """Read back through the same exact-title lookup used before opening a chat."""
+        """Check saved card bindings, never the chat title matcher."""
         enabled = [item for item in items if item.get("auto_reply") or item.get("auto_followup")
                    or (item.get("auto_greet") and item.get("greet_target"))]
-        ctrl = self.auto_reply_controller if enabled else None
-        pool = ctrl._reply_mapping_candidates() if enabled else None
+
+        def binding_key(row):
+            key = platform_mod.listing_key(row)
+            # Legacy requests may omit the card ID that save just obtained from inventory.
+            if key.startswith("title:"):
+                matches = self._matching_cards(self._published_jobs, row)
+                if len(matches) == 1:
+                    return platform_mod.listing_key(matches[0])
+            return key
+
+        saved = {}
+        if enabled:
+            for row in self.platform_client.daily_mappings_list() or []:
+                if self._mapping_matches_account(row, self._published_jobs_meta or {}):
+                    key = binding_key(row)
+                    if key not in saved or row.get("boss_original_title"):
+                        saved[key] = row
         issues = []
         for item in enabled:
-            title = str(item.get("boss_published_title") or "").strip()
-            actual = ctrl._resolve_job_mapping(title, allow_active_fallback=False, mapping_pool=pool)
+            actual = saved.get(binding_key(item), {})
             expected_job = item.get("cloud_job_id") or item.get("job_id")
-            expected_listing = platform_mod.boss_native_job_id(item)
             reason = ""
-            if not actual.get("mapped"):
-                reason = actual.get("unmapped_reason") or "job_not_mapped"
+            if actual.get("job_id") is None:
+                reason = "job_not_mapped"
             elif str(actual.get("job_id")) != str(expected_job):
                 reason = "cloud_job_changed"
             elif item.get("company_id") is not None and str(actual.get("company_id")) != str(item["company_id"]):
                 reason = "company_changed"
-            elif expected_listing and expected_listing != str(actual.get("boss_job_id") or ""):
-                reason = "listing_changed"
-            elif bool(item.get("auto_reply")) != bool(actual.get("reply_enabled")):
+            elif bool(item.get("auto_reply")) != bool(actual.get("auto_reply", actual.get("reply_enabled", True))):
                 reason = "reply_switch_mismatch"
             elif "auto_followup" in item and bool(item["auto_followup"]) != bool(actual.get("auto_followup")):
                 reason = "followup_switch_mismatch"
@@ -14556,7 +14559,7 @@ class SidecarServer:
                  f"reasons={dict(Counter(i['reason'] for i in issues))}")
         if issues and strict:
             raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "job_mapping_check_failed", {
-                "message": f"有 {len(issues)} 个岗位无法核对，请刷新本地岗位并确认映射后再启动。",
+                "message": f"有 {len(issues)} 个岗位的云端绑定或开关未保存，请重新保存。",
                 "mapping_check": summary,
             })
         return summary
@@ -14579,25 +14582,14 @@ class SidecarServer:
         requested = {str(r["boss_account_id"]) for r in raw_items if isinstance(r, dict) and r.get("boss_account_id")}
         if requested and not self._published_jobs_meta.get("ok"):
             live = self._native_record_account()
-            if (requested != {live} or self._published_jobs_meta.get("scope_unverified")
-                    or self._published_jobs_meta.get("code") == "boss_account_changed"):
+            if (live and requested != {live}) or self._published_jobs_meta.get("code") == "boss_account_changed":
                 raise protocol.ProtocolError(protocol.CONFLICT, "boss_account_changed",
                                              {"message": "已保留上次岗位，请先确认 BOSS 账号后再开始托管。"})
             with self._lock:
                 if not self._published_jobs_meta.get("ok") and not self._published_jobs_meta.get("boss_account_id"):
                     self._published_jobs_meta["boss_account_id"] = live
-        if save_inventory and any(isinstance(r, dict) and r.get("boss_job_status") == "上次识别" for r in raw_items):
-            meta_now = self._published_jobs_meta
-            if not (meta_now.get("boss_account_id") or meta_now.get("observed_account_label")
-                    or meta_now.get("account_label") not in (None, "", "当前BOSS账号")):
-                raise protocol.ProtocolError(protocol.CONFLICT, "boss_account_changed",
-                                             {"message": "请先确认 BOSS 账号，已保留上次识别的岗位。"})
         with self._lock:
-            default_label = (
-                boss_account_label
-                or str((getattr(self, "_published_jobs_meta", {}) or {}).get("account_label") or "")
-                or "当前BOSS账号"
-            )
+            default_label = self._effective_boss_account_label()
             published = list(self._published_jobs)
             meta = dict(self._published_jobs_meta or {})
         retained = self._retained_cards(meta, published)
@@ -14605,8 +14597,10 @@ class SidecarServer:
         for old in self.platform_client.daily_mappings_list() or []:
             reason, scoped = self._project_reply_mapping(old)
             if not reason:
-                previous[scoped["boss_published_title"]] = scoped
-        submitted_titles = set()
+                key = platform_mod.listing_key(scoped)
+                if key not in previous or (scoped.get("boss_original_title") and not previous[key].get("boss_original_title")):
+                    previous[key] = scoped
+        submitted_keys = set()
         validated: list[dict[str, Any]] = []
         cloud_sync_batch: list[dict[str, Any]] = []
         first_active_title: str | None = None
@@ -14615,27 +14609,19 @@ class SidecarServer:
             if not isinstance(raw, dict):
                 continue
             title = str(raw.get("boss_published_title") or raw.get("title") or "").strip()
-            if not title:
-                raise ValueError("boss_published_title_required")
             key = str(raw.get("boss_job_key") or "")
             native = platform_mod.boss_native_job_id(raw)
             manual = key.startswith("manual:")
-            if not self._mapping_matches_account({**raw, "boss_account_label": raw.get("boss_account_label") or default_label}, meta):
+            if not self._mapping_matches_account(raw, meta):
                 raise protocol.ProtocolError(protocol.CONFLICT, "boss_account_changed",
-                                             {"message": "BOSS 账号已变化，请刷新本地岗位。"})
-            hits = [] if manual else [
-                job for job in published if job.get("status", "active") == "active" and (
-                    platform_mod.boss_native_job_id(job) == native if native else
-                    title in self._published_job_titles(job) or (key and job.get("key") == key)
-                )
-            ]
+                                             {"message": "岗位所属账号已变化，请刷新本地岗位。"})
+            hits = [] if manual else self._matching_cards(
+                [job for job in published if job.get("status", "active") == "active"], raw)
             if not manual and not hits:
                 hits = self._retained_match(retained, key, native, title)
-            enabled = bool(raw.get("auto_reply", raw.get("reply_enabled")) or raw.get("auto_followup") or raw.get("auto_greet"))
-            if len(hits) > 1 or self._boss_job_title_is_ambiguous(title):
-                if enabled:
-                    raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
-                continue
+            if len(hits) > 1:
+                # A legacy title alone does not identify a card. Do not borrow another card's ID.
+                hits = []
             if (manual and native) or (not manual and not hits and
                     (published or self._complete_reply_inventory(meta) or raw.get("boss_job_status") == "上次识别")):
                 raise protocol.ProtocolError(protocol.CONFLICT, "boss_job_list_changed",
@@ -14644,10 +14630,13 @@ class SidecarServer:
             canonical = str(cached_j.get("title") or cached_j.get("boss_published_title") or title).strip()
             display = str(raw.get("boss_display_title") or (title if canonical != title else "")).strip()
             title = canonical
-            if title in submitted_titles:
-                raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
-            submitted_titles.add(title)
-            prior = previous.get(title, {})
+            if not title:
+                raise ValueError("boss_published_title_required")
+            identity = platform_mod.listing_key(cached_j or raw)
+            if identity in submitted_keys:
+                continue
+            submitted_keys.add(identity)
+            prior = previous.get(identity, {})
             if "boss_display_title" not in raw and not display:
                 display = str(prior.get("boss_display_title") or "")
             # Only the verified inventory and a prior native-ID binding supply
@@ -14673,10 +14662,8 @@ class SidecarServer:
                     "cloud_job_binding_required",
                     {"boss_published_title": title, "message": f"岗位「{title}」已勾选托管功能，请先选择绑定的云端岗位"},
                 )
-            if (auto_reply or auto_greet or auto_followup) and self._boss_job_title_is_ambiguous(title):
-                raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
             effective_greet_target = raw_target if auto_greet else 0
-            label = str(meta.get("account_label") or raw.get("boss_account_label") or default_label).strip() or default_label
+            label = default_label
             comp_raw = raw.get("company_id")
             wb_raw = raw.get("wordbook_id")
             cfg_entry: dict[str, Any] = {
@@ -14754,7 +14741,7 @@ class SidecarServer:
                 cid = cfg_entry.get("cloud_job_id")
                 if cid is None or not cfg_entry["auto_greet"]:
                     continue
-                q_key = self._quota_job(quota_acc, f"cloud:{cid}", cfg_entry["boss_published_title"])
+                q_key = self._quota_job(quota_acc, f"cloud:{cid}", cfg_entry["boss_published_title"], cfg_entry)
                 cur_snap = self.greeting_quotas.snapshot(quota_acc, q_key)
                 desired_remaining = int(cfg_entry["greet_target"]) if cfg_entry["auto_greet"] else 0
                 new_goal = min(500, int(cur_snap["completed"]) + desired_remaining)
@@ -14785,8 +14772,6 @@ class SidecarServer:
             daily = self._daily_check_key()
             with self._lock:
                 meta = self._published_jobs_meta
-                if label != str(meta.get("account_label") or ""):
-                    raise ValueError("账号已变更，请刷新岗位")
                 def is_target(job):
                     return (job.get("boss_job_key") or job.get("key")) == key
                 matches = [job for job in self._cached_open_jobs_list() if is_target(job)]
@@ -14887,9 +14872,6 @@ class SidecarServer:
         raw_wordbook_id = params.get("wordbook_id")
         if raw_job_id is None:
             raise ValueError("job_id_required")
-        if self._boss_job_title_is_ambiguous(boss_published_title):
-            raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
-
         # Auto-enrich with live BOSS job metrics cached from the latest fetch when not explicitly provided
         cached_job: dict[str, Any] = {}
         with self._lock:

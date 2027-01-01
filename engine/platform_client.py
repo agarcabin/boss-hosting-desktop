@@ -247,6 +247,15 @@ def boss_native_job_id(row):
     return str(row.get("boss_job_id") or (key[8:] if key.startswith("boss-id:") else "")).strip()
 
 
+def listing_key(row):
+    """Stable local identity. Old cloud-only records may only have a title."""
+    native = boss_native_job_id(row)
+    if native:
+        return "boss-id:" + native
+    return str(row.get("boss_job_key") or row.get("key") or
+               "title:" + str(row.get("boss_published_title") or row.get("title") or "").strip())
+
+
 def platform_job_label(user):
     if isinstance(user, dict):
         for key in ("display_name", "employee_name", "full_name", "username"):
@@ -265,8 +274,9 @@ def mapping_account_matches(left, right):
     a, b = (str(r.get("boss_account_id") or "").strip() for r in (left, right))
     if a and b:
         return a == b
-    a, b = (str(r.get("boss_account_label") or "").strip() for r in (left, right))
-    return not a or not b or a == b
+    # The cache is already partitioned by _bind_mapping_owner. Display
+    # labels are optional and can change within one platform login.
+    return True
 
 
 def gate_job_actions(row):
@@ -2558,7 +2568,7 @@ class PlatformClient:
         """Forget only this local binding. Never call the BOSS/cloud job APIs."""
         with self._lock:
             def matches(row):
-                if not row or (label and row.get("boss_account_label") not in (None, "", label)):
+                if not row:
                     return False
                 if row.get("boss_job_key"):
                     return row["boss_job_key"] == key
@@ -2603,17 +2613,20 @@ class PlatformClient:
             active["boss_account_label"] = label
 
     def _mapping_slot(self, title, row):
-        """Keep the legacy title key unless another BOSS account already owns it."""
-        previous = self._daily_mappings.get(title)
-        if previous is not None and mapping_account_matches(previous, row):
-            return title
-        for slot, item in self._daily_mappings.items():
-            if item.get("boss_published_title") == title and mapping_account_matches(item, row):
+        """Keep distinct cards even when BOSS displays the same title."""
+        key = listing_key(row)
+        compatible = [(slot, item) for slot, item in self._daily_mappings.items()
+                      if mapping_account_matches(item, row)]
+        for slot, item in compatible:
+            if listing_key(item) == key:
                 return slot
-        if previous is None:
+        for slot, item in compatible:
+            if item.get("boss_published_title") == title and (
+                    key.startswith("title:") or listing_key(item).startswith("title:")):
+                return slot
+        if title not in self._daily_mappings:
             return title
-        account = str(row.get("boss_account_id") or row.get("boss_account_label") or "")
-        return "account:" + archive_id("boss-job", account, title)
+        return "listing:" + archive_id("boss-job", str(row.get("boss_account_id") or ""), key)
 
     def _cloud_mapping_slot(self, title, row):
         if row.get("boss_account_label") == "当前BOSS账号" and not row.get("boss_account_id"):
@@ -2663,13 +2676,14 @@ class PlatformClient:
                     prior_id = boss_native_job_id(other)
                     if native and prior_id:
                         return native == prior_id
-                    return bool(key.startswith("boss:") and key == other.get("boss_job_key"))
-                if (native or key.startswith("boss:")) and cfg.get("boss_original_title"):
+                    return key == other.get("boss_job_key")
+                if key and cfg.get("boss_original_title"):
                     # Retire the prior title of this exact listing, never another
                     # listing mapped to the same cloud knowledge base.
                     for old_slot, old in list(self._daily_mappings.items()):
                         if (old_slot != slot and same_listing(old)
-                                and mapping_account_matches(old, cfg)):
+                                and mapping_account_matches(old, cfg)
+                                and (native or not old.get("boss_account_id") or cfg.get("boss_account_id"))):
                             del self._daily_mappings[old_slot]
                 merged = {**prev, **cfg}
                 merged["boss_published_title"] = title
@@ -2832,9 +2846,7 @@ class PlatformClient:
                             prev = dict(self._daily_mappings.get(slot) or {})
                             merged_item = {**prev, **item}
                             # Follow-up permission is local and specific to this binding.
-                            if prev and (str(prev.get("job_id")) != str(item["job_id"]) or
-                                         (prev.get("boss_account_label") and item.get("boss_account_label") and
-                                          prev["boss_account_label"] != item["boss_account_label"])):
+                            if prev and str(prev.get("job_id")) != str(item["job_id"]):
                                 merged_item["auto_followup"] = False
                             elif "auto_followup" in prev:
                                 merged_item["auto_followup"] = prev["auto_followup"]

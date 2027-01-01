@@ -51,9 +51,135 @@ DEFAULT_FOLLOWUP_CONFIG: dict[str, Any] = {
     "followup_interval_hours": 2,
 }
 
-_CANDIDATE_DECLINE_RE = re.compile(
-    r"不考虑|不用了|暂不考虑|不感兴趣|不需要了|已经?找到(?:工作)?了|找到工作|不去|算了|太远了不想|不用联系"
+_CONTEXT_REASONS = {
+    "shift_mismatch": "班次不匹配，岗位无法满足候选人的上班时间要求",
+    "work_type_mismatch": "用工形式不匹配，岗位不提供候选人要求的工作形式",
+    "requirements_mismatch": "对话中已明确岗位条件不合适",
+    "candidate_declined": "候选人已明确表示不考虑该岗位",
+    "candidate_hired": "候选人已说明找到工作",
+    "contact_refused": "候选人明确要求不再联系",
+    "closing_farewell_dialogue": "已礼貌结束沟通",
+}
+_DECLINE = re.compile(
+    r"(?:^|[，,。！!、])(?:好的?|嗯|哦|那|我|这份工作|这个岗位|这边|暂时?|就|还是|谢谢|不好意思)*"
+    r"(?:不考虑|不用了|不感兴趣|不需要了|不[去做]了?|不想做了?|算了|不太?合适|不接受|没兴趣)"
+    r"(?:了|啦|啊|哈|吧|哦|谢谢[你您]?|不好意思)*(?:$|[，,。！!、])"
+    r"|太远了?不想[去做]|不考虑(?:这个|这份)(?:岗位|工作)"
 )
+_QUESTION = re.compile(r"[?？]|(?:吗|么|呢)[啊呀哦。！!~～]*$|是不是|能不能|可不可以|行不行|有没有|哪里不|是否")
+_REOPEN = re.compile(
+    r"还招|还要人|还有(?:别的|其他|其它)|怎么|如何|多少|几点|在哪|哪里|什么时候|能否|想(?:再)?(?:了解|问|咨询|报名|应聘|面试|试试)"
+    r"|(?:可以|能|愿意|接受|考虑)(?:上班|轮班|倒班|上?[夜晚白]班|面试|入职|去试试)|(?:班|时间|岗位)(?:我)?也?(?:可以|能)接受"
+    r"|(?:我|现在|也)(?:可以|能)接受|(?:发|给)我.{0,6}(?:地址|位置|详情)|^(?:地址|位置|工资|待遇|薪资|工作时间|联系方式)[。！!]*$"
+    r"|(?:倒班|轮班|夜班|白班)(?:我)?(?:也|现在)?(?:可以了|没问题|能上|可以上)|(?:安排|预约|参加)面试"
+)
+_ACK = re.compile(r"(?:好的?|好吧|嗯|哦|噢|行|了解了?|知道了?|明白了?|收到|谢谢[您你]?|感谢|[。！!？?，,~～])+")
+_SHIFT_REQUEST = re.compile(
+    r"(?:只|固定|纯|不想|不能|不接受|上不了|不方便|没法上|想上|想做).{0,8}(?:班|白天|晚上|点)"
+    r"|选(?:择)?(?:班|时间)|长白班|常白班|(?:晚上|白天|下午).{0,8}兼职|[一二三四五六七八九十\d]点(?:后|到|以后|之后|才)|\d{1,2}[:：]\d\d"
+)
+_SHIFT_LIMIT = re.compile(
+    r"(?:不能|不可以|不让|没法|无法)(?:自己|只)?选(?:择)?(?:一个|某个)?(?:班|时间)"
+    r"|(?:白班.{0,5}夜班|早晚班|白夜班).{0,5}都(?:得|要|需要)上"
+    r"|(?:必须|一定要|只能|需要|要)(?:上)?(?:两班倒|倒班|轮班|白夜班)|(?:我们|这个岗位|岗位|这边)(?:是|实行)?两班倒"
+)
+_INCOMPATIBLE = re.compile(
+    r"(?:时间|班次|条件|要求|薪资|工资|距离|年龄|岗位|专业|经验)(?:上|这块|确实|也|就)?(?:不太?合适|不太?匹配|不符(?:合)?|对不上|不允许|达不到|没法满足)"
+    r"|不符合(?:我们|这个岗位|岗位|招聘)?(?:的)?(?:要求|条件)|(?:这个岗位|我们这边|您这边|那就|那确实)不太?合适"
+    r"|^(?:那|确实|实在|我们|这边|您|你|就)*不太?(?:合适|匹配|符合)(?:了|啊|哈|哦|呀|。|！)*$"
+)
+# Require both a question about applying and an explicit negative answer.
+# Never infer a decision from a number or from a profile.
+_APPLICATION_QUESTION = re.compile(
+    r"(?:虚(?:岁|[0-9])|周岁|年龄|未满|没满|未成年|才满|刚满|月满|岁|学历|毕业证|没有经验|没经验|无经验|应届生|在校生)"
+    r"|^(?:我|这样|这种情况)*(?:能|可以|能不能|可不可以)(?:应聘|报名|入职|面试|来做|进厂)|(?:还|能)招吗"
+)
+_TIME_CONFLICT = re.compile(r"(?:班次|上班时间|工作时间)(?:不太?合适|不太?匹配|对不上)")
+_CONDITIONAL = re.compile(r"如果|假如|要是|不是不|并非|的话")
+_DENIED = re.compile(r"(?:^|[，,。])(?:那|这个|这样|这边|就|确实)*(?:不太行|不行|不可以|安排不了|没办法安排|满足不了|没有)(?:的|啊|呀|哦|哈|了|吧|呢|。|！|!)*$")
+
+
+def _shift_conflict(request: str, answer: str) -> bool:
+    if not _SHIFT_REQUEST.search(request) or re.search(r"不(?:需要|用|要求)(?:轮班|倒班)|可以安排|可以固定", answer):
+        return False
+    if _DENIED.search(answer) or _SHIFT_LIMIT.search(answer):
+        return True
+    for shift in ("白班", "夜班", "晚班", "早班"):
+        if re.search(r"(?:不能上?|上不了|不想上|没法上|不接受)" + shift, request):
+            return bool(re.search(r"(?:必须|一定要|需要|只能|都要)上?" + shift, answer))
+        if shift in request and re.search(r"(?:没有|不招|不提供)(?:固定|纯|长|常)?" + shift, answer):
+            return not re.search(r"不能|不想|上不了|不接受", request)
+    if "白班" in request and re.search(r"(?:只有|只能上|只招)(?:晚班|夜班)", answer):
+        return True
+    if ("晚班" in request or "夜班" in request) and re.search(r"(?:只有|只能上|只招)白班", answer):
+        return True
+    return False
+
+
+def followup_context_reason(messages: list[dict[str, Any]]) -> str:
+    """Replay the actual dialogue. Only a new candidate inquiry can reopen a closed turn."""
+    reason = ""
+    request = ""
+    recruiter_turn = ""
+    prior_denial = False
+    for msg in messages:
+        role = msg.get("role")
+        if role not in ("candidate", "recruiter") or (msg.get("kind") or "text") != "text":
+            continue
+        text = re.sub(r"\s+", "", str(msg.get("text") or ""))
+        if not text or _ACK.fullmatch(text):
+            continue
+        question = bool(_QUESTION.search(text))
+        if role == "candidate":
+            if re.search(r"别再?联系|不要再?联系|不用再?联系|请勿(?:联系|打扰)|别再?打扰", text):
+                reason = "contact_refused"
+            elif prior_denial and ear.is_denial_reminder(
+                    text if recruiter_turn or not request else request + "\n" + text):
+                reason = "requirements_mismatch"
+            elif question or (_REOPEN.search(text) and not re.search(
+                    r"不想|不愿|不接受|不考虑|不能|不可以|没法|无法|不方便|接受不了|不去|不了解|不需要|不感兴趣|算了", text)):
+                reason = ""
+            elif re.search(r"^(?:我|已经?|现在|刚)*(?:找到新?工作[了啦]?|入职了|有工作了|找到[了啦]$)", text):
+                reason = "candidate_hired"
+            elif _DECLINE.search(text) and not (
+                re.search(r"微信|电话|简历|换微|加微", recruiter_turn + text)
+                and re.search(r"不用了|不需要了|算了|不接受", text)
+                and not re.search(r"不考虑|没兴趣|不感兴趣|不想做", text)
+            ):
+                reason = "candidate_declined"
+            elif re.search(r"(?:不接受|不能上?|上不了|没法上|不想上)(?:倒班|轮班|夜班|白班)", text) and _shift_conflict(text, recruiter_turn):
+                reason = "shift_mismatch"
+            elif _INCOMPATIBLE.search(text) and not _CONDITIONAL.search(text):
+                reason = "shift_mismatch" if _TIME_CONFLICT.search(text) else "requirements_mismatch"
+            request = text if recruiter_turn or not request else (request + "，" + text)[-300:]
+            recruiter_turn = ""
+            continue
+
+        # Acknowledgements, recruiter prompts and system cards never reset a decision.
+        recruiter_turn = (recruiter_turn + "，" + text)[-300:]
+        if reason and reason != "closing_farewell_dialogue":
+            continue
+        if question or _CONDITIONAL.search(text) or "也可以选" in text:
+            continue
+        negative_answer = ear.is_negative_answer(text)
+        prior_denial = prior_denial or negative_answer
+        if _shift_conflict(request, text):
+            reason = "shift_mismatch"
+        elif (("兼职" in request and re.search(r"不招兼职|没有兼职|不接受兼职|只招全职|只要全职", text))
+              or ("短期" in request and re.search(r"不招短期|只招长期|只要长期", text))) and not re.search(
+                  r"不(?:要|做|找|考虑)(?:兼职|短期)|全职也可以|长期也可以", request):
+            reason = "work_type_mismatch"
+        elif _TIME_CONFLICT.search(text):
+            reason = "shift_mismatch"
+        elif _INCOMPATIBLE.search(text) or (
+            _APPLICATION_QUESTION.search(request) and negative_answer
+        ):
+            reason = "requirements_mismatch"
+        elif is_recruiter_closing_message(text):
+            reason = "closing_farewell_dialogue"
+    return reason
+
+
 _RECRUITER_FOLLOWUP_NUDGE_RE = re.compile(
     r"刚才(?:给您)?发|看到吗|有看到|已读(?:消息|没回)|还没回|还考虑|方便看|加(?:一下|个|下)?微(?![博软信度波笑妙粒])|加(?:一下|个|下)?微信|换(?:一下|个|下)?微|发您参考|发您.{0,6}实拍|随时联系|方便的话|有(?:什么|啥)顾虑|担心哪方面|哪里不放心"
 )
@@ -397,6 +523,21 @@ def compute_backfill_digest(conv_id: str, date_text: str, preview: str) -> str:
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
 
+_STOP_PROACTIVE = frozenset({
+    "requirements_mismatch", "work_type_mismatch", "shift_mismatch",
+    "candidate_declined", "candidate_hired", "contact_refused",
+})
+
+
+def _pause_key(owner: str, item: dict[str, Any]) -> str:
+    # Only cache an actual conversation. A title or a display name alone can collide.
+    native = str(item.get("native_conversation_id") or "").strip()
+    job = " ".join(str(item.get("job_title") or "").split())
+    if not owner or not native or not job or job in be._PLACEHOLDER_CHAT_JOB_TITLES:
+        return ""
+    return hashlib.sha256("\x1f".join((owner, native, job)).encode()).hexdigest()
+
+
 class FollowUpStateStore:
     """Persistent state for read-only backfill dedup, same-day follow-up guard, and daily scheduler dedup."""
 
@@ -404,6 +545,7 @@ class FollowUpStateStore:
         self.path = Path(path) if path is not None else state_paths.followup_state_path()
         self._lock = threading.RLock()
         self._data: dict[str, Any] = {
+            "proactive_pauses": {},
             "backfill_digests": {},
             "followup_sent": {},
             "scheduler": {
@@ -425,6 +567,11 @@ class FollowUpStateStore:
                         self._data["backfill_digests"] = dict(raw["backfill_digests"])
                     if isinstance(raw.get("followup_sent"), dict):
                         self._data["followup_sent"] = dict(raw["followup_sent"])
+                    if isinstance(raw.get("proactive_pauses"), dict):
+                        self._data["proactive_pauses"] = {
+                            k: v for k, v in raw["proactive_pauses"].items()
+                            if isinstance(v, str) and v in _STOP_PROACTIVE
+                        }
                     if isinstance(raw.get("scheduler"), dict):
                         self._data["scheduler"].update(raw["scheduler"])
             except Exception:
@@ -432,7 +579,7 @@ class FollowUpStateStore:
 
     def _save(self) -> None:
         with self._lock:
-            for bucket in ("backfill_digests", "followup_sent"):
+            for bucket in ("backfill_digests", "followup_sent", "proactive_pauses"):
                 d = self._data.get(bucket)
                 if isinstance(d, dict) and len(d) > 2000:
                     keys = list(d.keys())[:-1500]
@@ -440,6 +587,34 @@ class FollowUpStateStore:
                         d.pop(k, None)
             with contextlib.suppress(Exception):
                 _atomic_write_json(self.path, self._data)
+
+    def paused_reason(self, owner: str, row: dict[str, Any]) -> str:
+        with self._lock:
+            return self._data["proactive_pauses"].get(_pause_key(owner, row), "")
+
+    def observe_dialog(self, owner: str, dialog: dict[str, Any]) -> None:
+        key = _pause_key(owner, dialog)
+        if not key or dialog.get("identity_ambiguous") or dialog.get("native_identity_conflict"):
+            return
+        messages = dialog.get("messages") or []
+        reason = followup_context_reason(messages)
+        with self._lock:
+            paused = self._data["proactive_pauses"]
+            if reason in _STOP_PROACTIVE:
+                if paused.get(key) == reason:
+                    return
+                paused[key] = reason
+            elif not reason and key in paused:
+                # A partial viewport, read receipt or acknowledgement cannot lift the pause.
+                inquiry = ear.extract_latest_candidate_question(messages)
+                if not inquiry or ear.is_denial_reminder(inquiry) or _ACK.fullmatch(inquiry):
+                    return
+                if not (_QUESTION.search(inquiry) or _REOPEN.search(inquiry)):
+                    return
+                del paused[key]
+            else:
+                return
+            self._save()
 
     def is_backfilled(self, conv_key: str, digest: str) -> bool:
         with self._lock:
@@ -508,12 +683,9 @@ def check_peer_read_followup_guard(
     if not dialogue:
         return False, "no_messages_extracted"
 
-    cand_recent = [str(m.get("text") or "") for m in dialogue[-6:] if m.get("role") == "candidate"]
-    if cand_recent and _CANDIDATE_DECLINE_RE.search(cand_recent[-1]):
-        return False, "candidate_declined"
-
-    if is_closing_farewell_dialogue(dialogue):
-        return False, "closing_farewell_dialogue"
+    reason = followup_context_reason(dialogue)
+    if reason:
+        return False, reason
 
     # Guard against sending back-to-back follow-up nudges when our last 2 messages are already recruiter messages
     # and the latest one is already a follow-up/contact nudge.
@@ -577,6 +749,7 @@ class FollowUpController:
         self.auto_reply = auto_reply_controller
         self.ui_lock = ui_lock or auto_reply_controller.ui_lock
         self.state_store = FollowUpStateStore(path=state_path)
+        self.auto_reply.on_followup_dialog = self.state_store.observe_dialog
         self._on_log = on_log
         self._on_event = on_event
         self._on_health_alert = on_health_alert
@@ -600,6 +773,7 @@ class FollowUpController:
         self._stop_reason: str = ""
         self._active_alert: dict[str, Any] | None = None
         self._stats: dict[str, int] = self._empty_stats()
+        self._context_skips: dict[str, int] = {}
         self._cancel_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
         self._schedule_lock = threading.Lock()
@@ -691,6 +865,7 @@ class FollowUpController:
                 "stop_reason": self._stop_reason,
                 "config": cfg,
                 "stats": dict(self._stats),
+                "context_skips": dict(self._context_skips),
                 "scheduler": {
                     "followup_before_greeting": cfg["followup_before_greeting"],
                     "followup_after_greeting": cfg["followup_after_greeting"],
@@ -880,6 +1055,7 @@ class FollowUpController:
             self._stop_reason = ""
             self._active_alert = None
             self._stats = self._empty_stats()
+            self._context_skips = {}
             self._state = "running"
 
             def _worker() -> None:
@@ -1164,15 +1340,6 @@ class FollowUpController:
             turn_fp=turn_fp,
         )
         if not allowed:
-            if guard_reason == "closing_farewell_dialogue":
-                cand_alias = ear.mask_candidate_alias(
-                    " ".join(str(dialog.get("candidate_name") or "").split()).strip()
-                )
-                dlg_job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
-                self._log(
-                    "info",
-                    f"跳过跟进：已礼貌结束沟通（{cand_alias} · {dlg_job_title or '未知岗位'}）",
-                )
             return {"ok": True, "action": "skipped", "reason": guard_reason}
 
         candidate_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
@@ -1396,6 +1563,7 @@ class FollowUpController:
             self._stop_reason = ""
             self._active_alert = None
             self._stats = self._empty_stats()
+            self._context_skips = {}
         self._emit_progress(
             stage="scanning",
             candidate="",
@@ -1627,6 +1795,19 @@ class FollowUpController:
                                              ("followup_disabled" if before_open else "missing_job_title"),
                                              "candidate_name": cand_name, "date": date_str})
                             continue
+                        if (followup_state == "peer_read_unreplied" and not row.get("is_unread")
+                                and not int(row.get("unread_count") or 0)):
+                            paused = self.state_store.paused_reason(name_owner, row)
+                            if paused:
+                                label = _CONTEXT_REASONS[paused]
+                                with self._state_lock:
+                                    self._stats["skipped"] += 1
+                                    self._context_skips[label] = self._context_skips.get(label, 0) + 1
+                                self._log("info", f"跳过跟进：已暂停主动跟进，{label}（{alias} · {row_job}）")
+                                outcomes.append({"ok": True, "action": "skipped", "reason": paused,
+                                                 "reason_text": label, "candidate_name": cand_name,
+                                                 "date": date_str, "followup_state": followup_state})
+                                continue
                         dialog = self._open_and_read_full_dialog(
                             row=row,
                             known_titles=known_titles,
@@ -1754,6 +1935,24 @@ class FollowUpController:
                                 "candidate_name": cand_name,
                                 "reason": "latest_message_state_changed",
                                 "history_uploaded": bool(sync_res.get("uploaded")),
+                            })
+                            continue
+
+                        # Check both routes after archiving, before any generation or exchange.
+                        # A stale read marker may have switched to a pending acknowledgement.
+                        context_reason = followup_context_reason(msgs)
+                        if not context_reason and effective_mode == "peer_read_unreplied":
+                            context_reason = self.state_store.paused_reason(name_owner, dialog)
+                        if context_reason:
+                            label = _CONTEXT_REASONS[context_reason]
+                            with self._state_lock:
+                                self._stats["skipped"] += 1
+                                self._context_skips[label] = self._context_skips.get(label, 0) + 1
+                            self._log("info", f"跳过跟进：{label}（{alias} · {dlg_job or '未知岗位'}）")
+                            outcomes.append({
+                                "ok": True, "action": "skipped", "reason": context_reason,
+                                "reason_text": label, "candidate_name": cand_name, "date": date_str,
+                                "followup_state": followup_state, "history_uploaded": bool(sync_res.get("uploaded")),
                             })
                             continue
 

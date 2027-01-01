@@ -862,8 +862,8 @@ class Beta23Req6SequentialMultiJobAndOrderPersistenceTests(unittest.TestCase):
 
 class Beta23VersionAlignmentTests(unittest.TestCase):
     def test_beta23_version_alignment(self) -> None:
-        expected = "1.6.133"
-        expected_manifest = "1.6.133.0"
+        expected = "1.6.139"
+        expected_manifest = "1.6.139.0"
         self.assertEqual(updater_mod.APP_VERSION, expected)
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(ver_json["version"], expected)

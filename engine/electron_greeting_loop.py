@@ -386,7 +386,7 @@ class LoopConfig:
 
     profile_path: Path
     target: int = 10
-    max_views: int = 300
+    max_views: int = 0  # Only explicit, bounded scans stop on a view count.
     min_score: int = 70
     dry_run: bool = False
     db_path: Path | None = None
@@ -1382,6 +1382,9 @@ class ElectronGreetingLoop:
             except Exception:
                 continue
         return None
+
+    def _view_limit_reached(self, summary: LoopSummary) -> bool:
+        return self.config.max_views > 0 and summary.viewed >= self.config.max_views
 
     def _run_target_reached(self, summary: LoopSummary) -> bool:
         return self.config.quota_store is None and summary.sent >= self.config.target
@@ -6175,7 +6178,7 @@ class ElectronGreetingLoop:
             while (
                 cur_ov is not None
                 and not self._run_target_reached(summary)
-                and summary.viewed < self.config.max_views
+                and not self._view_limit_reached(summary)
             ):
                 should_rest = False
                 with self._ui_lock:
@@ -6248,7 +6251,7 @@ class ElectronGreetingLoop:
                     break
 
                 with self._ui_lock:
-                    if summary.viewed >= self.config.max_views:
+                    if self._view_limit_reached(summary):
                         self._close_resume_overlay(cur_ov)
                         summary.state = "completed"
                         summary.stop_reason = "max_views_reached"
@@ -6350,6 +6353,7 @@ class ElectronGreetingLoop:
         empty_scroll_rounds = 0
         refresh_attempts = 0
         refresh_limit = 3 if self.config.quota_store is not None else 1
+        rechecked_empty_rotation = False
         last_scroll = None
         force_entry_pending = str(self.config.start_mode or "normal") == "force_current_resume"
 
@@ -6394,7 +6398,15 @@ class ElectronGreetingLoop:
                 if self.config.quota_store is not None:
                     selected = self._choose_quota_job()
                     if selected is None:
+                        # One delayed check distinguishes a temporary empty batch from
+                        # an exhausted rotation. Keep unsent goals in the quota store.
+                        if rechecked_empty_rotation:
+                            self._emit_log("info", "所有勾选岗位均无新候选人，本轮招呼结束，保留剩余次数")
+                            summary.state = "completed"
+                            summary.stop_reason = "cards_exhausted"
+                            break
                         self._wait_for_recommendations(summary)
+                        rechecked_empty_rotation = True
                         empty_scroll_rounds = refresh_attempts = 0
                         last_scroll = None
                         continue
@@ -6425,7 +6437,7 @@ class ElectronGreetingLoop:
                     summary.state = "completed"
                     summary.stop_reason = "target_reached"
                     break
-                if summary.viewed >= self.config.max_views:
+                if self._view_limit_reached(summary):
                     summary.state = "completed"
                     summary.stop_reason = "max_views_reached"
                     break
@@ -6694,7 +6706,7 @@ class ElectronGreetingLoop:
                         summary.state = "completed"
                         summary.stop_reason = "target_reached"
                         break
-                    if summary.viewed >= self.config.max_views:
+                    if self._view_limit_reached(summary):
                         summary.state = "completed"
                         summary.stop_reason = "max_views_reached"
                         break
@@ -6709,6 +6721,7 @@ class ElectronGreetingLoop:
                         self._pre_action_gate_recent()
                         self._guard_region()
                         seen_candidates.add(visit_key)
+                        rechecked_empty_rotation = False
                         try:
                             outcome = self._process_single_card(card, candidate_fingerprint(card), summary)
                         finally:
@@ -6819,7 +6832,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="BOSS Electron standalone greeting execution loop")
     parser.add_argument("--profile", required=True, type=Path, help="Path to HR job Markdown file")
     parser.add_argument("--target", type=int, default=10, help="Target successful greetings count")
-    parser.add_argument("--max-views", type=int, default=300, help="Max candidate cards to inspect")
+    parser.add_argument("--max-views", type=int, default=0, help="Optional view limit (default: unlimited)")
     parser.add_argument("--min-score", type=int, default=70, help="Minimum rule score")
     parser.add_argument("--db", type=Path, default=None, help="Optional SQLite ledger path")
     parser.add_argument("--run-id", default=None, help="Optional existing ledger run_id")

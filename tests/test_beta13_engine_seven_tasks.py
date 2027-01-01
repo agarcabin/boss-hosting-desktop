@@ -819,6 +819,94 @@ class TestTask4RealExchangedValuesExtractionAndPersistence(unittest.TestCase):
 
 
 class TestTask5ElectronicResumeCheckAndBackfillOnExchange(unittest.TestCase):
+    def test_request_receipt_does_not_confirm_an_exchange(self):
+        for state in ("exchange_clicked", "exchange_sent", "request", "pending", "", "exchanged", "exchange_accepted"):
+            with self.subTest(state=state):
+                result = {"ok": True, "kind": "wechat", "state": state}
+                self.assertEqual(ear.detect_dialog_exchange_flags({}, exchange_result=result)["wechat_exchanged"],
+                                 state in {"exchanged", "exchange_accepted"})
+
+    def test_only_live_wechat_results_allow_backfill(self):
+        def card(text, state, kind="wechat_exchange"):
+            return dict(kind="contact_exchange", role="system", card_type=kind, exchange_state=state, card_text=text)
+
+        sent = card("请求交换微信已发送", "sent")
+        result = card("[交换微信] demo_id\n对方的微信号：demo_id\n复制微信号", "exchanged")
+        for item in (
+            result, card("双方已成功交换微信", "exchanged"),
+            dict(result, wechat_result_layout=True),
+            dict(role="system", kind="system", text="对方已同意您的交换微信请求"),
+            dict(role="system", kind="system", text="双方已交换微信"),
+        ):
+            self.assertTrue(ear.confirmed_wechat_for_resume({"all_messages": [sent, item]}))
+        self.assertTrue(ear.confirmed_wechat_for_resume({"all_messages": [result, sent]}))
+        with tempfile.TemporaryDirectory() as td:
+            from unittest.mock import Mock
+            root = Path(td)
+            boss, plat = Mock(), _DummyPlatform()
+            engine = ear.ElectronAutoReplyController(
+                boss_adapter=boss, anomaly_monitor=am.AnomalyMonitor(boss_adapter=boss),
+                platform_client=plat, config_provider=_make_provider(root),
+                reply_prefs_root=root / "prefs", reply_db_path=root / "reply.sqlite3")
+            for item in (
+                sent, card("是否同意交换微信", "request"), card("对方已拒绝交换微信", "rejected"),
+                dict(result, wechat_result_layout=False, role="candidate"),
+                card("怎么复制微信号呢？", "exchanged"),
+                card("[交换微信] 请求交换微信已发送", "exchanged"), card("[交换微信]", "exchanged"),
+                card("交换微信成功", "pending"), card("交换电话成功", "exchanged", "phone_exchange"),
+                dict(role="candidate", kind="attachment", card_type="resume", card_text="附件简历"),
+                dict(role="candidate", kind="text", text="微信号：sample_123"),
+                dict(role="candidate", kind="text", text="我们已成功交换微信"),
+                dict(role="recruiter", kind="text", text="方便加个微吗"),
+                dict(role="system", kind="system", text="请求交换微信已发送"),
+                dict(role="candidate", kind="text", text="微"),
+            ):
+                with self.subTest(item=item):
+                    dialog = dict(ok=True, candidate_name="测试甲", job_title="测试岗位", conversation_id="test-chat",
+                                  wechat_exchanged=True, exchanged_wechat="stale_value", all_messages=[item])
+                    self.assertFalse(ear.confirmed_wechat_for_resume(dialog))
+                    skipped = engine.maybe_backfill_electronic_resume_on_exchange(
+                        dialog=dialog, name_owner="owner-test",
+                        exchange_details={"wechat_exchanged": True, "phone_exchanged": True, "resume_exchanged": True})
+                    self.assertEqual(skipped["reason"], "wechat_exchange_not_confirmed")
+            self.assertFalse(plat.resume_status_calls)
+            boss.open_chat_online_resume.assert_not_called()
+            self.assertFalse(plat.uploaded_batches)
+
+    def test_sync_waits_for_actual_card_then_checks_cloud_once(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            boss = Mock()
+            plat = _DummyPlatform(resume_status_responder=lambda **kw: {"ok": True, "has_electronic_resume": True})
+            engine = ear.ElectronAutoReplyController(
+                boss_adapter=boss, anomaly_monitor=am.AnomalyMonitor(boss_adapter=boss),
+                platform_client=plat, config_provider=_make_provider(root),
+                reply_prefs_root=root / "prefs", reply_db_path=root / "reply.sqlite3")
+            items = [
+                dict(role="recruiter", kind="text", text="方便加个微吗"),
+                dict(role="system", kind="system", text="请求交换微信已发送"),
+                dict(role="candidate", kind="text", text="要体检吗"),
+            ]
+            dialog = dict(ok=True, candidate_name="测试乙", job_title="合成岗位", native_candidate_id="demo-b",
+                          conversation_id="demo-sync", native_conversation_id="demo-sync", native_account_id="demo-acct",
+                          messages=[items[0], items[2]], all_messages=items)
+            def sync():
+                engine.sync_opened_dialog_history(dialog, name_owner="owner-beta13",
+                                                  mapping_info=plat.active_mapping, trigger="followup")
+            sync()
+            items.append(dict(role="system", kind="contact_exchange", card_type="phone_exchange",
+                              exchange_state="exchanged", card_text="交换电话成功"))
+            sync()
+            self.assertFalse(plat.resume_status_calls)
+            items.append(dict(role="system", kind="contact_exchange", card_type="wechat_exchange",
+                              exchange_state="exchanged", card_text="交换微信成功"))
+            sync()
+            sync()
+            self.assertEqual(len(plat.resume_status_calls), 1)
+            boss.open_chat_online_resume.assert_not_called()
+            self.assertFalse(plat.uploaded_batches)
+
     def test_platform_client_resume_status_404_graceful_degradation(self):
         cli = pc_mod.PlatformClient(
             base_url="https://platform.example.test",
@@ -881,6 +969,7 @@ class TestTask5ElectronicResumeCheckAndBackfillOnExchange(unittest.TestCase):
             dialog = {
                 "ok": True,
                 "conversation_id": "conv-has-res",
+                "all_messages": [{"role": "system", "kind": "system", "text": "双方已成功交换微信"}],
                 "native_account_id": "acc-1",
                 "native_conversation_id": "nconv-has-res",
                 "native_candidate_id": "uid-has-res",
@@ -1034,6 +1123,8 @@ class TestTask5ElectronicResumeCheckAndBackfillOnExchange(unittest.TestCase):
             dialog = {
                 "ok": True,
                 "conversation_id": "conv-bf-1",
+                "all_messages": [{"role": "system", "kind": "contact_exchange", "card_type": "wechat_exchange",
+                                  "exchange_state": "exchanged", "card_text": "复制微信号"}],
                 "native_account_id": "acc-1",
                 "native_conversation_id": "nconv-bf-1",
                 "native_candidate_id": "uid-bf-1",
@@ -1114,6 +1205,7 @@ class TestTask5ElectronicResumeCheckAndBackfillOnExchange(unittest.TestCase):
             dialog = {
                 "ok": True,
                 "conversation_id": "conv-crash",
+                "all_messages": [{"role": "system", "kind": "system", "text": "交换微信成功"}],
                 "native_account_id": "acc-1",
                 "native_conversation_id": "nconv-crash",
                 "native_candidate_id": "uid-crash",

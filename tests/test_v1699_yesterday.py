@@ -60,14 +60,14 @@ class YesterdayCheck(unittest.TestCase):
         self.c._request_json.assert_not_called()
         self.assertIn("2026-12", self.s._update_self_check_step.call_args.kwargs["detail"])
 
-    def test_native_owner_and_observed_label(self):
+    def test_native_owner_id_with_platform_label(self):
         self.key = (*self.key[:2], "current-id")
         self.s._daily_check_key.return_value = self.key
         self.s._published_jobs_meta.update(boss_account_id="current-id",observed_account_label="当前账号")
         self.assertEqual(self.check()["code"], "yesterday_exists")
         query = self.c._request_json.call_args.kwargs["query"]
         self.assertEqual(query["boss_account_id"], "current-id")
-        self.assertEqual(query["boss_account_label"], "当前账号")
+        self.assertEqual(query["boss_account_label"], "平台测试")
 
     def test_first_of_month_only_daily_is_marked_on_confirmed_gap(self):
         self.c._request_json.return_value = {"items": []}

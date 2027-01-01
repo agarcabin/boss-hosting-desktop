@@ -150,7 +150,7 @@ def daily_counts(db,run,root,at=None):
 
 def estimate(run,viewed,sent,average_seconds,elapsed):
     candidates=[]
-    if average_seconds and viewed>0:
+    if run['max_views'] and average_seconds and viewed>0:
         candidates.append((max(0,run['max_views']-viewed)*average_seconds,'查看目标'))
     if sent>0 and elapsed>0:
         candidates.append((max(0,run['target']-sent)*elapsed/sent,'招呼目标'))

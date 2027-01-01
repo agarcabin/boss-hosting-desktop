@@ -44,6 +44,89 @@ class Recommend99(TestCase):
         if event["stage"] == "waiting_recommendations":
             self.loop.request_stop()
 
+    def test_ledger_uses_sent_not_viewed_and_eta_uses_target(self):
+        import sqlite3
+        import daily_metrics
+        import run_safety
+        import run_targets
+        from contextlib import closing
+
+        self.assertEqual(run_targets.resolve(500), (500, 0))
+        self.assertEqual(run_targets.resolve(20, 0), (20, 0))
+        self.assertEqual(run_targets.resolve(20, 30), (20, 30))
+        with self.assertRaises(ValueError):
+            run_targets.resolve(20, -1)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+                CREATE TABLE runs(run_id, target, max_views);
+                CREATE TABLE candidates(run_id, status);
+                CREATE TABLE candidate_progress(run_id);
+                INSERT INTO runs VALUES ('test',20,0);
+            """)
+            db.executemany("INSERT INTO candidate_progress VALUES (?)", [("test",)] * 501)
+            db.executemany("INSERT INTO candidates VALUES (?,?)", [("test", "sent")] * 14)
+            self.assertIsNone(run_safety.quantity_reason(db, "test"))
+            run = db.execute("SELECT * FROM runs").fetchone()
+            self.assertEqual(daily_metrics.estimate(run, 501, 14, 1, 140), (1, "招呼目标"))
+            db.executemany("INSERT INTO candidates VALUES (?,?)", [("test", "sent")] * 6)
+            self.assertEqual(run_safety.quantity_reason(db, "test"), "run_target_reached")
+
+    def test_limit_free_hosting_finishes_remaining_six_after_view_300(self):
+        profile = fixtures._write_job_md(self.case.tmp_dir, min_view_s=0)
+        boss = fixtures._MockBossHarness([fixtures._CandidateFixture(
+            f"fixture-{i}", [f"电子测试工程师 第{i}号 5年经验"],
+            "五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。")
+            for i in range(310)])
+        self.store.set_target("account-a", "job", 20)
+        loop = self.case._quota_loop(profile, boss, self.store, ["job"], target=20)
+        loop.config.wait_on_pause = True
+        original = loop._process_single_card
+        def process(card, fingerprint, summary):
+            if summary.viewed < 286:
+                summary.viewed += 1
+                summary.skipped += 1
+                return "skipped"
+            if summary.viewed == 300:
+                self.assertEqual(summary.sent, 14)
+                self.assertEqual(self.store.snapshot("account-a", "job")["remaining"], 6)
+            return original(card, fingerprint, summary)
+        loop._process_single_card = process
+        result = loop.run()
+        self.assertEqual((result.sent, result.viewed, result.skipped), (20, 306, 286))
+        self.assertEqual(result.stop_reason, "job_quotas_finished")
+        self.assertEqual(boss.greet_clicks, 20)
+        self.assertEqual(self.store.snapshot("account-a", "job")["remaining"], 0)
+
+    def test_exhausted_job_keeps_its_balance_and_next_job_finishes(self):
+        profile = fixtures._write_job_md(self.case.tmp_dir, min_view_s=0)
+        boss = fixtures._MockBossHarness([fixtures._CandidateFixture(
+            f"fixture-{i}", [f"电子测试工程师 第{i}号 5年经验"],
+            "五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。")
+            for i in range(3)])
+        self.store.set_target("account-a", "next", 2)
+        loop = self.case._quota_loop(profile, boss, self.store, ["job", "next"], target=3)
+        loop.config.wait_on_pause = True
+        loop.config.empty_cards_retry_rounds = 0
+        loop._wait_while_paused = Mock(return_value=False)
+        cards = boss.extract_recommend_cards()
+        boss.extract_recommend_cards = lambda: [] if loop.boss_job_title == "job" else cards
+        boss.refresh_recommend_tab = Mock(return_value=True)
+        loop._sleep = self.checked_sleep
+        result = loop.run()
+        self.assertEqual((result.sent, result.stop_reason), (2, "cards_exhausted"))
+        self.assertEqual(self.store.snapshot("account-a", "job")["remaining"], 1)
+        self.assertEqual(self.store.snapshot("account-a", "next")["remaining"], 0)
+        self.assertEqual(boss.greet_clicks, 2)
+
+    def test_live_exhaustion_finishes_after_last_recheck_without_spending_goal(self):
+        self.loop._on_progress = self.steps.append
+        result = self.loop.run()
+        self.assertEqual((result.state, result.stop_reason), ("completed", "cards_exhausted"))
+        self.loop._process_single_card.assert_called_once()
+        self.assertEqual(self.store.snapshot("account-a", "job")["remaining"], 1)
+        self.assertTrue(any(e["stage"] == "waiting_recommendations" for e in self.steps))
+
     def test_old_other_job_receipt_does_not_block_refresh_or_release_duplicate(self):
         self.store.local_day = lambda: date(2026, 12, 25)
         self.store.set_target("account-a", "other", 1)

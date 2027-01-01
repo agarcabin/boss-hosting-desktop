@@ -334,6 +334,7 @@ export function FollowupPanel({ isGuestOnline, onNotify }: {
           <span>我方未回</span>
         </label>
       </div>
+      <div className="followup-status-msg">对话中已明确不合适的岗位会暂停主动跟进。候选人发来新消息时仍会处理。</div>
 
       {followupRunning && (
         <div className="followup-action-row">
@@ -366,6 +367,15 @@ export function FollowupPanel({ isGuestOnline, onNotify }: {
           </div>
           {followupStatus.message && (
             <div className="followup-status-msg">{followupStatus.message}</div>
+          )}
+          {Object.keys(followupStatus.context_skips ?? {}).length > 0 && (
+            <details className="followup-status-msg">
+              <summary>本轮未回复原因（{Object.values(followupStatus.context_skips ?? {}).reduce((a, b) => a + b, 0)} 条）</summary>
+              {Object.entries(followupStatus.context_skips ?? {}).map(([reason, count]) => (
+                <div key={reason}>{reason} · {count} 条</div>
+              ))}
+              <div>在「运行日志」中搜索“跳过跟进”查看逐条记录。</div>
+            </details>
           )}
           <div className="followup-stats-grid">
             <span className="followup-stat-chip">

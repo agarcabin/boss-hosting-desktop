@@ -77,6 +77,16 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
       assert.equal(describeHud(replyRun, null).detail, '等待新消息');
       assert.doesNotMatch(describeHud(replyRun, makeAlert(), null, true).detail, /已跳过/);
       assert.equal(greetingEstimate(replyRun).percent, 100);
+      const leftover = { ...replyRun, total_greet_target: 6, remaining_count: 0,
+        reply_handoff: { reason: 'max_views_reached', max_views: 300, target: 20 } };
+      const balance = greetingEstimate(leftover);
+      assert.equal(balance.left, 6);
+      assert.equal(balance.completed, 14);
+      assert.equal(balance.percent, 70);
+      assert.match(balance.label, /300 人查看上限.*剩余招呼 6 人/);
+      assert.equal(greetingEstimate({ ...leftover, reply_processing: true }).left, 6);
+      assert.equal(greetingEstimate({ ...leftover, total_greet_target: 0 }).reason, '');
+      assert.equal(greetingEstimate({ ...replyRun, remaining_count: 6 }).left, 6);
       assert.equal(greetingEstimate(replyRun).replyState, 'waiting');
       assert.equal(greetingEstimate({ ...replyRun, reply_processing: true }).replyState, 'busy');
       assert.equal(greetingEstimate({ ...replyRun, reply_processing: false }).replyState, 'waiting');

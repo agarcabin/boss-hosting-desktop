@@ -887,6 +887,29 @@ class Task2FullHistoryAndUploadTests(unittest.TestCase):
         # Verify weekday separator timestamp resolved accurately (2026-12-18 is Friday -> 星期三 is 2026-12-16)
         self.assertEqual(all_msgs[0]["sent_at_text"], "星期三 09:15")
         self.assertTrue(str(all_msgs[0]["sent_at"]).startswith("2026-12-16T09:15:00"))
+        self.assertFalse(ear.confirmed_wechat_for_resume(dlg))
+
+        # Replaying identical words as chat text vs. a result card must not grant the same access.
+        for css, body, allowed in (
+            ("item-friend", "微", False),
+            ("item-myself", "方便加个微吗", False),
+            ("item-system", "请求交换微信已发送", False),
+            ("item-friend", "已完成交换微信", False),
+            ("item-system", "已完成交换微信", True),
+            ("item-friend", "复制微信号", False),
+            ("item-friend exchange-card", "复制微信号", True),
+        ):
+            with self.subTest(css=css, body=body):
+                row = Node(be.CT_GROUP, class_name="message-item " + css, name=body,
+                           bounds={"x": 420, "y": 180, "width": 230, "height": 35})
+                chat = Node(be.CT_LIST, class_name="chat-message-list", children=[row],
+                            bounds={"x": 400, "y": 120, "width": 660, "height": 480})
+                frame = walker.link(Node(be.CT_DOCUMENT, children=nodes[:3] + [chat, nodes[-1]],
+                                         bounds={"x": 0, "y": 0, "width": 1100, "height": 800}))
+                with patch.object(be, "extract_chat_conversations", return_value=selected):
+                    live = be.extract_current_chat_dialog(frame, walker=walker, observed_at=observed)
+                self.assertTrue(live["ok"])
+                self.assertEqual(ear.confirmed_wechat_for_resume(live), allowed)
 
     def test_unconditional_upload_when_human_replied_or_skipped_and_deterministic_dedup_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -983,6 +1006,196 @@ class Task2FullHistoryAndUploadTests(unittest.TestCase):
 
 
 class Task3FollowUpEngineTests(unittest.TestCase):
+    @staticmethod
+    def _dialogue(*turns):
+        return [{"id": f"m{n}", "kind": "text", "role": "candidate" if s.startswith("C") else "recruiter",
+                 "text": s[1:]} for n, s in enumerate(turns)]
+
+    def test_mismatch_survives_acknowledgments_until_candidate_reopens(self):
+        turns = ("C可以做兼职吗", "R是做一段时间吗", "C长期兼职可以吗", "R要做长期的",
+                 "C你们晚上五点到下班的兼职有吗", "R要选班次的呀，那不太行啊",
+                 "R我们这个是白班，夜班他都要上的，不能选一个时间段这样", "C哦", "R嗯嗯")
+        for suffix in ((), ("C好的，谢谢",), ("C哦？", "R收到"), ("R还有什么顾虑吗？",),
+                       ("C我不想上夜班", "R好的"), ("C不能接受轮班",), ("C嗯", "R好") * 6):
+            with self.subTest(suffix=suffix):
+                msgs = self._dialogue(*turns, *suffix)
+                msgs.extend([{"role": "system", "text": "还招吗"},
+                             {"role": "candidate", "kind": "contact_exchange", "text": "还招吗"}])
+                self.assertEqual(fr.check_peer_read_followup_guard(
+                    messages=msgs, sent_record=None, today_date="2027-01-01", turn_fp="turn"),
+                    (False, "shift_mismatch"))
+        for inquiry in ("那还有别的岗位吗", "还招人不", "现在能接受倒班了", "工资多少", "我想报名", "白班可以吗？"):
+            with self.subTest(inquiry=inquiry):
+                for reply in [(), ("R可以来面试",)]:
+                    self.assertEqual(fr.followup_context_reason(self._dialogue(*turns, "C" + inquiry, *reply)), "")
+        again = (*turns, "C还有别的岗位吗", "R有个白班岗位", "C那我不考虑了", "R好的")
+        self.assertEqual(fr.followup_context_reason(self._dialogue(*again)), "candidate_declined")
+
+    def test_context_distinguishes_conflicts_from_routine_questions(self):
+        for reason, turns in (
+            ("candidate_declined", ("C不考虑了，谢谢", "R好", "C嗯")),
+            ("candidate_declined", ("R加微信发详情吗", "C不感兴趣", "R再见")),
+            ("candidate_hired", ("C我已经找到工作了", "R好的", "C收到")),
+            ("contact_refused", ("C别再联系我了", "R好的", "C嗯")),
+            ("shift_mismatch", ("C上班时间对不上", "R好的")),
+            ("requirements_mismatch", ("C薪资不符合我的要求", "R好的")),
+            ("", ("C我找到了地址", "R好的")),
+            ("work_type_mismatch", ("C兼职可以吗", "R只招全职", "C好吧")),
+            ("shift_mismatch", ("C我只能做白班", "R必须倒班", "C哦")),
+            ("shift_mismatch", ("R这个岗必须上夜班", "C我不能上夜班", "R明白了")),
+            ("shift_mismatch", ("C能固定晚班吗", "R不能选班次", "C谢谢")),
+            ("", ("C要倒班吗", "R需要倒班", "C哦", "R嗯嗯")),
+            ("", ("C可以只上白班吗", "R可以固定白班")),
+            ("", ("C我不能上夜班", "R没有夜班")),
+            ("", ("C班次不合适的话可以换吗", "R可以商量")),
+            ("", ("C我还没找到工作", "R可以来面试")),
+            ("", ("C不去夜班可以吗", "R可以的")),
+            ("", ("R要加微信吗", "C不用了，谢谢", "R嗯")),
+            ("", ("C可以做兼职吗", "R可以", "C好的", "R嗯嗯")),
+            ("", ("C我不考虑了", "R好的", "C还有其他岗吗")),
+        ):
+            with self.subTest(turns=turns):
+                self.assertEqual(fr.followup_context_reason(self._dialogue(*turns)), reason)
+
+    def test_prior_denial_needs_both_question_and_answer_and_allows_new_inquiries(self):
+        history = ("C我下个月满十八，没满可以应聘吗？", "R那不行的哦", "C好的", "R嗯嗯")
+        nudge = ("R还在考虑吗？", "R方便的话加个微", "C我还没满，你之前不是说不行吗？")
+        for turns in (history, history + nudge, history[1:] + nudge, history + nudge + ("R嗯",)):
+            with self.subTest(turns=turns):
+                self.assertEqual(fr.followup_context_reason(self._dialogue(*turns)), "requirements_mismatch")
+        for turns in (("C年龄要求多少", "R我问下"), ("C没经验能做吗", "R可以的"),
+                      ("C可以停车吗", "R那不行的哦"), ("C明天能面试吗", "R那不行"),
+                      ("R你好", "C你不是说不行吗"), history + ("C有其他岗吗", "C之前不是说不行吗"), ("C应届生可以吗", "R如果不能到岗那不行"),
+                      history + ("C现在可以面试吗？",), history + nudge + ("C有其他岗位吗？",),
+                      history + ("C你不是说不行吗？那还招别的岗位吗？",)):
+            with self.subTest(turns=turns):
+                self.assertEqual(fr.followup_context_reason(self._dialogue(*turns)), "")
+        for text in ("你不是说不行吗？还有其他岗位吗？", "为什么之前不是说不行吗", "你不是说不行吗？\n现在可以面试吗？"):
+            self.assertFalse(ear.already_declined_in_dialog(self._dialogue(*history), text))
+        self.assertFalse(ear.already_declined_in_dialog(self._dialogue("R你好"), nudge[-1][1:]))
+
+    def test_internal_pause_survives_restart_and_skips_only_outbound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "followup.json"
+            cid = "boss-conv-internalpause001"
+            row = dict(conversation_id=cid, native_conversation_id=cid, candidate_name="甲示例",
+                       job_title="装配普工", date="09:15", followup_state="peer_read_unreplied",
+                       preview="[已读] 嗯嗯", is_unread=False, is_selected=False)
+            history = ("C没经验能报名吗", "R那不行的哦", "C好的", "R嗯嗯")
+            dlg = _make_dialog(cid, "甲示例", "装配普工", self._dialogue(*history))
+            boss = _ScriptedBossAdapter([[row]], {cid: dlg})
+            platform = _FakePlatform()
+            provider = _make_provider(root)
+            monitor = am.AnomalyMonitor(boss_adapter=boss, db_path=root / "ledger.sqlite3")
+            auto = ear.ElectronAutoReplyController(
+                boss_adapter=boss, anomaly_monitor=monitor, platform_client=platform, config_provider=provider,
+                reply_db_path=root / "reply.sqlite3", reply_prefs_root=root, sleep_fn=lambda _: None)
+
+            def controller():
+                return fr.FollowUpController(
+                    boss_adapter=boss, anomaly_monitor=monitor, platform_client=platform, config_provider=provider,
+                    auto_reply_controller=auto, state_path=path,
+                    clock_fn=lambda: datetime(2026, 12, 20, 10, 30, tzinfo=CN_TZ), sleep_fn=lambda _: None)
+
+            first = controller()
+            owner = platform.reply_session_stamp()[0]
+            auto.sync_opened_dialog_history(dlg, name_owner=owner, trigger="post_reply")
+            self.assertEqual(first.state_store.paused_reason(owner, row), "requirements_mismatch")
+            self.assertNotIn(cid, path.read_text(encoding="utf-8"))
+            self.assertNotIn("甲示例", path.read_text(encoding="utf-8"))
+            ctrl = controller()
+            self.assertFalse(ctrl.state_store.paused_reason("other", row))
+            self.assertFalse(ctrl.state_store.paused_reason(owner, dict(row, job_title="另一岗位")))
+            self.assertFalse(ctrl.state_store.paused_reason(owner, dict(row, native_conversation_id="other")))
+            self.assertFalse(ctrl.state_store.paused_reason(owner, dict(row, native_conversation_id="")))
+            auto.sync_opened_dialog_history(dict(dlg, messages=self._dialogue("C好的", "R嗯嗯")), name_owner=owner)
+            res = ctrl.run_once(trigger="manual")
+            self.assertEqual(res["outcomes"][0]["reason"], "requirements_mismatch", res)
+            self.assertFalse(boss.opened_conv_ids or boss.sent_batches or boss.exchange_calls)
+
+            incoming = dict(row, followup_state="we_unreplied", is_unread=True, unread_count=1, preview="现在还招吗？")
+            fresh = _make_dialog(cid, "甲示例", "装配普工", self._dialogue(*history, "C现在还招吗？"))
+            boss = _ScriptedBossAdapter([[incoming]], {cid: fresh})
+            auto.boss = boss
+            ctrl = controller()
+            with patch.object(auto, "_execute_dialog_reply", return_value={"ok": True, "action": "replied"}) as reply:
+                result = ctrl.run_once(trigger="manual")
+                self.assertTrue(result["ok"], result)
+                reply.assert_called_once()
+            self.assertIn(cid, boss.opened_conv_ids)
+            self.assertFalse(fr.FollowUpStateStore(path).paused_reason(owner, row))
+
+    def test_denial_reminder_skips_unread_generation_and_exchange(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cid = "boss-conv-reminder001"
+            turns = ("R那不行的哦", "C好的", "R嗯嗯", "R还在考虑的话，是担心哪方面？",
+                     "R方便的话加个微", "C我没满十八你那边不是说不行吗")
+            dlg = _make_dialog(cid, "甲示例", "装配普工", self._dialogue(*turns))
+            row = dict(conversation_id=cid, native_conversation_id=cid, candidate_name="甲示例",
+                       job_title="装配普工", is_unread=True, is_selected=False, unread_count=1,
+                       date="13:40", preview=turns[-1][1:])
+            boss = _ScriptedBossAdapter([[row]], {cid: dlg})
+            platform = _FakePlatform()
+            auto = ear.ElectronAutoReplyController(
+                boss_adapter=boss, anomaly_monitor=am.AnomalyMonitor(boss_adapter=boss, db_path=root / "ledger.sqlite3"),
+                platform_client=platform, config_provider=_make_provider(root), reply_db_path=root / "reply.sqlite3",
+                reply_prefs_root=root, sleep_fn=lambda _: None)
+            with patch.object(platform, "query_knowledge") as generate:
+                res = auto.process_unread_round(trigger="test")
+                self.assertEqual(res["outcomes"][0]["reason"], "previous_denial_reminder", res)
+                generate.assert_not_called()
+            self.assertFalse(boss.sent_batches or boss.exchange_calls)
+
+    def test_context_skip_is_archived_and_explained_without_generation_or_exchange(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = [
+                ("甲", "peer_read_unreplied", ("C晚上五点到下班的兼职有吗", "R要选班次的呀，那不太行啊",
+                                              "R不能选一个时间段", "C哦", "R嗯嗯"), "shift_mismatch"),
+                ("乙", "we_unreplied", ("C不考虑了", "R好的", "C谢谢"), "candidate_declined"),
+                ("丙", "peer_read_unreplied", ("C只上白班可以吗", "R必须倒班", "C哦"), "shift_mismatch"),
+                ("丁", "peer_read_unreplied", ("C虚18可以吗？我下个月满18", "R那不行的哦", "C好的", "R嗯嗯"),
+                 "requirements_mismatch"),
+                ("戊", "we_unreplied", ("R那不行的哦", "C好的", "R嗯嗯", "R还在考虑吗", "C你不是说不行吗"),
+                 "requirements_mismatch"),
+            ]
+            rows, dialogs = [], {}
+            for n, (name, mode, turns, _) in enumerate(data):
+                cid = f"test-context-{n}"
+                rows.append(dict(conversation_id=cid, native_conversation_id=cid, candidate_name=name,
+                                 job_title="装配普工", date="09:15", followup_state=mode, is_unread=False,
+                                 preview="[已读] 嗯嗯" if mode == "peer_read_unreplied" else "谢谢", is_selected=False))
+                dialogs[cid] = _make_dialog(cid, name, "装配普工", self._dialogue(*turns))
+            boss = _ScriptedBossAdapter([rows], dialogs)
+            platform = _FakePlatform()
+            provider = _make_provider(root)
+            monitor = am.AnomalyMonitor(boss_adapter=boss, db_path=root / "ledger.sqlite3")
+            auto = ear.ElectronAutoReplyController(
+                boss_adapter=boss, anomaly_monitor=monitor, platform_client=platform, config_provider=provider,
+                reply_db_path=root / "reply.sqlite3", reply_prefs_root=root, sleep_fn=lambda _: None)
+            logs = []
+            ctrl = fr.FollowUpController(
+                boss_adapter=boss, anomaly_monitor=monitor, platform_client=platform, config_provider=provider,
+                auto_reply_controller=auto, state_path=root / "followup.json",
+                on_log=lambda _, msg: logs.append(msg),
+                clock_fn=lambda: datetime(2026, 12, 20, 10, 30, tzinfo=CN_TZ), sleep_fn=lambda _: None)
+            with patch.object(ctrl, "_generate_peer_read_followup_reply") as generate, \
+                    patch.object(auto, "_execute_dialog_reply") as pending:
+                res = ctrl.run_once(trigger="manual")
+                self.assertTrue(res["ok"], res)
+                generate.assert_not_called()
+                pending.assert_not_called()
+            self.assertEqual(res["stats"]["skipped"], len(data))
+            self.assertEqual(len(platform.chat_ingests), len(data))
+            self.assertFalse(boss.sent_batches or boss.exchange_calls)
+            self.assertEqual([o["reason"] for o in res["outcomes"]], [row[-1] for row in data])
+            self.assertEqual(res["context_skips"][res["outcomes"][0]["reason_text"]], 2)
+            self.assertEqual(res["context_skips"][res["outcomes"][1]["reason_text"]], 1)
+            self.assertEqual(sum("跳过跟进：班次不匹配" in s for s in logs), 2)
+            self.assertFalse(any("晚上五点" in s for s in logs))
+
     def test_three_state_row_parsing_and_all_date_formats(self):
         now = datetime(2026, 12, 18, 17, 50, 0, tzinfo=CN_TZ)  # Friday
 

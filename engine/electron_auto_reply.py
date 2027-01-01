@@ -270,7 +270,8 @@ def detect_dialog_exchange_flags(
     if isinstance(exchange_result, dict) and exchange_result.get("ok"):
         kind = str(exchange_result.get("kind") or "").strip().lower()
         state = str(exchange_result.get("state") or "").strip().lower()
-        if state in ("exchange_sent", "exchange_clicked", "exchange_accepted", "exchanged", ""):
+        # A successful toolbar action confirms the request, not the exchange.
+        if state in ("exchange_accepted", "exchanged"):
             if kind == "wechat":
                 wechat = True
             elif kind == "phone":
@@ -334,6 +335,47 @@ def detect_dialog_exchange_flags(
         "phone_exchanged": phone,
         "resume_exchanged": resume,
     }
+
+
+_WX_COMPLETED = re.compile(
+    r"^(?:双方|你们|您与对方|对方与您)?(?:已(?:经)?(?:成功|完成)?交换(?:了)?微信号?|微信号?(?:已交换|交换成功)|交换微信(?:成功|已完成|已同意))"
+    r"[。！!]*$|^(?:对方|您|你)?(?:已同意|同意了)(?:对方|您|你)?的?交换微信(?:请求|申请)?[。！!]*$"
+)
+_WX_NOT_COMPLETED = re.compile(
+    r"已发送|待同意|等待|待确认|是否同意|拒绝|已取消|已撤回|已过期|未同意|未交换|未成功|交换失败|请求交换微信|申请交换微信"
+)
+
+
+def confirmed_wechat_for_resume(dialog: dict[str, Any]) -> bool:
+    """Require a BOSS result in this conversation, never a contact guess or ledger flag."""
+    if dialog.get("just_accepted_wechat_exchange") is True or dialog.get("accepted_exchange_kind") == "wechat":
+        return True
+    # Full history includes system notices and exchange cards omitted from the text view.
+    items = dialog.get("all_messages") or dialog.get("archive_messages") or dialog.get("messages") or ()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        card = item.get("kind") == "contact_exchange" and item.get("card_type") == "wechat_exchange"
+        notice = item.get("role") == "system" and item.get("kind") in (None, "system", "text", "contact_exchange")
+        if item.get("wechat_result_layout") is False:
+            continue
+        if not (card or notice) or item.get("exchange_state") not in (None, "", "exchanged", "exchange_accepted"):
+            continue
+        if item.get("card_type") in ("phone_exchange", "resume_exchange"):
+            continue
+        raw = str(item.get("card_text") or item.get("text") or "").strip()
+        text = re.sub(r"\s+", "", raw)
+        if _WX_NOT_COMPLETED.search(text):
+            continue
+        if _WX_COMPLETED.fullmatch(text):
+            return True
+        if not raw and card and item.get("exchange_state") in ("exchanged", "exchange_accepted"):
+            return True
+        if text.endswith("复制微信号") or re.search(
+            r"(?:\[交换微信\]|的微信号|对方微信号|已交换微信)[：:是\s]*[a-zA-Z0-9_＊*•●-]{4,}", raw
+        ):
+            return True
+    return False
 
 
 def has_unacknowledged_wechat_exchange(
@@ -619,6 +661,36 @@ def extract_latest_candidate_question(messages: list[dict[str, Any]], *, allow_f
                 str(m["text"]).strip() for m in dialogue[start : idx + 1] if str(m.get("text") or "").strip()
             )[:1500]
     return "请结合岗位信息礼貌跟进这位候选人"
+
+
+# A reminder about an earlier refusal is not a new inquiry. Keep the match
+# narrow so a second question in the same candidate burst still gets answered.
+_PRIOR_DENIAL = re.compile(
+    r"(?:^|[，,。！!])(?:那|这边|这样|这个|就|确实|暂时)*(?:不行|不可以|不合适|不符合要求|安排不了)[的啊呀哦哈了呢。！!~～]*$"
+)
+_DENIAL_REMINDER = re.compile(
+    r"[^？?。！!\n]{0,30}?(?:不是说过?|不是跟我说过?|你之前说过?)"
+    r"(?:我|这样|那样|这个岗位|这边|还|也|暂时|就)*(?:不行|不可以|不合适|不符合要求|安排不了)"
+    r"[的了吗么嘛呀啊呢？?。！!~～]*"
+)
+
+
+def is_denial_reminder(text: str) -> bool:
+    clean = re.sub(r"[ \t]", "", text.strip())
+    return bool(_DENIAL_REMINDER.fullmatch(clean) and not re.search(
+        r"怎么|为什么|为啥|能否|能不能|其他岗|别的岗|哪里|现在可以|还招|什么原因", clean))
+
+
+def is_negative_answer(text: str) -> bool:
+    return bool(_PRIOR_DENIAL.search(re.sub(r"\s+", "", text)))
+
+
+def already_declined_in_dialog(messages: list[dict[str, Any]], question: str) -> bool:
+    if not is_denial_reminder(question):
+        return False
+    return any(m.get("role") == "recruiter" and (m.get("kind") or "text") == "text"
+               and is_negative_answer(str(m.get("text") or ""))
+               for m in messages)
 
 
 def compute_turn_fingerprint(conversation_id: str, messages: list[dict[str, Any]]) -> str:
@@ -2690,6 +2762,10 @@ class ElectronAutoReplyController:
         )
 
         self._observe_manual_turn(dialog, ledger_matcher)
+        # Both routine reads and verified post-send snapshots can pause future nudges.
+        observer = getattr(self, "on_followup_dialog", None)
+        if observer and eff_name_owner and not dialog.get("identity_ambiguous"):
+            observer(eff_name_owner, dialog)
         d06_captured = 0
         d06_eligible = bool(archive_scope and can_archive_chat_dialog(dialog))
         if d06_eligible:
@@ -2813,11 +2889,8 @@ class ElectronAutoReplyController:
                     ingest_error = diag
                     self._log("warning", f"全量聊天记录上传异常（trigger={trigger}）：{diag}")
 
-        # Task 5: Whenever WeChat / Phone / Resume has been exchanged, check cloud & backfill electronic resume if missing.
-        if any(
-            bool(obs_details.get(k))
-            for k in ("wechat_exchanged", "phone_exchanged", "resume_exchanged")
-        ):
+        # Contact extraction is deliberately broader than permission to open an online resume.
+        if confirmed_wechat_for_resume(dialog):
             with contextlib.suppress(Exception):
                 self.maybe_backfill_electronic_resume_on_exchange(
                     dialog=dialog,
@@ -2958,7 +3031,7 @@ class ElectronAutoReplyController:
         cancel_check_fn: Callable[[], str | None] | None = None,
         trigger: str = "exchange",
     ) -> dict[str, Any]:
-        """Task 5: Check cloud electronic resume existence upon contact/resume exchange and backfill if missing.
+        """Backfill a missing online resume only after a confirmed BOSS WeChat exchange.
 
         Never raises and always closes any opened electronic resume overlay/drawer in ``finally``.
         """
@@ -2972,16 +3045,10 @@ class ElectronAutoReplyController:
             if cancel_check_fn is not None and cancel_check_fn():
                 return {"ok": False, "skipped": True, "reason": "cancelled"}
 
-            details = (
-                exchange_details
-                if isinstance(exchange_details, dict)
-                else extract_dialog_exchange_details(dialog)
-            )
-            if not any(
-                bool(details.get(k))
-                for k in ("wechat_exchanged", "phone_exchanged", "resume_exchanged")
-            ):
-                return {"ok": False, "skipped": True, "reason": "no_exchange_detected"}
+            # Recheck at the shared entry point, including the acknowledgement path.
+            # exchange_details can include stale flags or an ID typed in an ordinary message.
+            if not confirmed_wechat_for_resume(dialog):
+                return {"ok": True, "skipped": True, "reason": "wechat_exchange_not_confirmed"}
 
             eff_name_owner = name_owner or self._candidate_name_scope()
             rec_owner = self._business_record_owner(eff_name_owner, dialog)
@@ -3276,7 +3343,7 @@ class ElectronAutoReplyController:
                 deduct_keywords=deduct_keywords,
                 rule_score=rule_score,
                 decision="sent",
-                decision_reason="聊天交换联系方式自动补录电子简历",
+                decision_reason="BOSS 已成功交换微信，自动补录电子简历",
                 captured_at=captured_dt,
             )
 
@@ -3560,7 +3627,7 @@ class ElectronAutoReplyController:
                     self._stats["exchange_succeeded"] = int(self._stats.get("exchange_succeeded", 0)) + 1
                 self._log(
                     "info",
-                    f"已自动执行「{kind_zh}」（{alias}，触发={trigger_reason}，回执={state}/{reason}，路由={res.get('route') or 'uia'}）",
+                    f"已操作「{kind_zh}」，尚未确认交换成功（{alias}，触发={trigger_reason}，回执={state}/{reason}，路由={res.get('route') or 'uia'}）",
                 )
                 return {
                     **res,
@@ -4394,6 +4461,14 @@ class ElectronAutoReplyController:
                 "question_summary": llm_client.redact_pii(question)[:160],
                 "message": f"自动回复已取消（{creason}）",
             }
+
+        if not force and not preview_only and already_declined_in_dialog(clean_messages, question):
+            self._replied_fingerprints.add(turn_fp)
+            with self._state_lock:
+                self._stats["skipped"] += 1
+            self._log("info", f"会话 {alias} 仅重申此前答复，跳过重复回复和联系方式请求")
+            return {"ok": True, "action": "skipped", "reason": "previous_denial_reminder",
+                    "candidate_alias": alias, "job_title": job_title}
 
         effective_messages = (
             clean_messages

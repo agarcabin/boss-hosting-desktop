@@ -70,8 +70,8 @@ export function formatFriendlyError(raw: unknown): string {
   const startErrors: Record<string, string> = {
     boss_job_list_changed: '当前在招岗位已变化，请刷新本地岗位，再核对勾选项。',
     boss_account_changed: '岗位记录与当前登录账号不一致，请重新自检后再启动。',
-    ambiguous_boss_job_title: '有同名岗位，无法确定托管对象，请核对 BOSS 岗位原名和映射。',
-    job_mapping_check_failed: '岗位映射反查失败，请核对本机岗位与云端绑定。',
+    ambiguous_boss_job_title: '有同名岗位，请在岗位映射中选择对应卡片。',
+    job_mapping_check_failed: '岗位绑定或开关未保存，请重新保存。',
     cloud_job_binding_required: '勾选的岗位尚未绑定云端岗位，请先完成映射。',
     invalid_greet_target: '请把每个岗位的招呼次数设为 0 到 500 的整数。',
     greeting_target_changed: '本次设置与剩余招呼次数不一致，请刷新本地岗位并重新确认次数。',

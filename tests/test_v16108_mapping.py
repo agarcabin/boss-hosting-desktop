@@ -130,6 +130,56 @@ class Mapping108(TestCase):
         c._request_json.assert_not_called()
 
 
+    def test_partial_twelve_plus_three_saved_cards_with_ambiguous_chat_title(self):
+        c, s = self.client, self.srv
+        c._bind_mapping_owner(c.base_url, c._user, "demo")
+        self.assertFalse(s._should_run_loop)
+        s._published_jobs_meta.update(account_label=c.user["display_name"], boss_account_id=None,
+                                      platform_scoped=True)
+        jobs = [dict(key=f"boss:{i}", title=f"模拟岗位{i}", status="active", boss_job_id=None)
+                for i in range(15)]
+        jobs[0]["title"] = "白班+半导体封测操作+7-8K"
+        s._published_jobs = jobs
+        rows = [config(j, auto_greet=i < 8, auto_reply=True, auto_followup=True,
+                       greet_target=(40 if i < 7 else 20) if i < 8 else 0,
+                       job_id=100+i, cloud_job_id=100+i) for i, j in enumerate(jobs)]
+        self.assertTrue(self.save(*rows)["mapping_check"]["ok"])
+        s._published_jobs = jobs[:12]
+        s._published_jobs_meta.update(partial=True)
+        # Old alias left by a previous binding. Only the chat matcher sees two candidates.
+        stale = dict(rows[0], boss_job_key="boss:old", boss_account_label="历史昵称",
+                     boss_original_title=jobs[0]["title"], job_id=999, cloud_job_id=999)
+        c._daily_mappings["old"] = stale
+        self.assertEqual(self.resolve(jobs[0]["title"])["unmapped_reason"], "ambiguous_job_title")
+        s._self_check_state.update(ok=True, complete=True, running=False,
+            items=[dict(id="monthly_data", status="passed", monthly_outcome="cached")])
+        s.boss.read_current_recommend_job_title = Mock(return_value="")
+        s._startup_wordbook = Mock(return_value={"job_id": 100, "job_title": jobs[0]["title"],
+            "cache_path": str(next(s.provider.configs_root.rglob("*.md")))})
+        with patch.object(self.ctrl, "_resolve_job_mapping", side_effect=AssertionError("chat lookup on start")):
+            snap = self.save(*rows)
+            self.assertTrue(snap["mapping_check"]["ok"])
+            self.assertEqual(snap["auto_reply_job_count"], 15)
+            self.assertEqual(snap["auto_greet_job_count"], 8)
+            self.assertEqual(snap["total_greet_target"], 300)
+            result = s.dispatch("run.start", {"job_configs": rows, "dry_run": True, "max_views": 300})
+            self.assertEqual(result["phase"], "running")
+            self.assertEqual(result["max_views"], 0)
+            self.assertEqual(result["target_count"], 300)
+        c._request_json.assert_not_called()
+
+    def test_same_title_cards_have_separate_targets_and_switches(self):
+        second = card(self.job["title"], "j2")
+        self.srv._published_jobs.append(second)
+        rows = [config(self.job, auto_greet=True, greet_target=40),
+                config(second, auto_greet=True, greet_target=50, auto_reply=False)]
+        snap = self.save(*rows)
+        self.assertTrue(snap["mapping_check"]["ok"])
+        self.assertEqual([(r["boss_job_id"], r["auto_reply"], r["greet_target"]) for r in snap["items"]],
+                         [("j1", True, 40), ("j2", False, 50)])
+        self.assertEqual(len(self.srv._selected_hosting_jobs()), 2)
+        self.assertFalse(self.resolve(self.job["title"])["mapped"])
+
     def test_start_failure_logged_without_private_payload(self):
         s = self.srv
         err = protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title", {"message": "private-title"})
@@ -186,7 +236,8 @@ class Mapping108(TestCase):
             self.assertTrue(self.save(*items)["mapping_check"]["ok"])
             self.assertEqual(len(srv._selected_hosting_jobs(items)), 2)
             self.assertEqual(srv._selected_hosting_jobs(), [])
-            self.assertEqual(srv._selected_hosting_jobs([dict(rows[0], boss_published_title="其他岗位")]), [])
+            selected = srv._selected_hosting_jobs([dict(rows[0], boss_published_title="其他岗位")])
+            self.assertEqual(selected[0]["boss_published_title"], self.job["title"])
         with patch.object(srv, "_native_record_account", return_value="other"):
             with self.assertRaises(protocol.ProtocolError):
                 srv._selected_hosting_jobs(items)
@@ -335,13 +386,13 @@ class Mapping108(TestCase):
         self.assertFalse(self.resolve("显示备注")["mapped"])
         self.assertEqual(len(self.client.daily_mappings_list()), 1)
 
-    def test_missing_native_account_id_requires_compatible_boss_label(self):
+    def test_missing_native_account_id_does_not_require_boss_label(self):
         self.save(config(self.job))
         meta = self.srv._published_jobs_meta
         meta.pop("boss_account_id")
         self.assertEqual(self.resolve(self.job["title"])["job_id"], 22)
         meta["account_label"] = "演示乙"
-        self.assertFalse(self.resolve(self.job["title"])["mapped"])
+        self.assertEqual(self.resolve(self.job["title"])["job_id"], 22)
         meta["account_label"] = "演示甲"
         snapshot = self.srv._build_job_configs_snapshot()["items"][0]
         self.assertTrue(self.save(snapshot)["mapping_check"]["ok"])
@@ -387,7 +438,7 @@ class Mapping108(TestCase):
         self.assertEqual(self.resolve(second["title"])["job_id"], 22)
         self.assertEqual(self.save(config(self.job), config(second))["mapping_check"]["checked"], 2)
 
-    def test_reverse_lookup_fails_closed_before_start(self):
+    def test_binding_mismatch_still_detected_but_chat_ambiguity_is_not_a_start_gate(self):
         row = config(self.job)
         self.save(row)
         for bad in (dict(company_id=55), dict(cloud_job_id=33), dict(auto_reply=False, auto_followup=True)):
@@ -396,8 +447,8 @@ class Mapping108(TestCase):
             self.assertEqual(err.exception.message, "job_mapping_check_failed")
         self.srv._published_jobs.append(card(self.job["title"], "j2"))
         self.assertEqual(self.resolve(self.job["title"])["unmapped_reason"], "ambiguous_job_title")
-        with self.assertRaises(protocol.ProtocolError):
-            self.save(row)
+        self.assertTrue(self.save(row)["mapping_check"]["ok"])
+        self.assertFalse(self.resolve(self.job["title"])["mapped"])
 
     def test_same_title_different_native_id_does_not_inherit_switches(self):
         self.save(config(self.job))

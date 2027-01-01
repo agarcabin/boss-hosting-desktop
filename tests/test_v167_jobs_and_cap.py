@@ -88,21 +88,20 @@ class RotationTests(unittest.TestCase):
         srv._published_jobs = [dict(title=r["boss_published_title"], key=r["boss_job_key"], status="active")
                                for r in self.rows[:2]]
         srv._build_job_configs_snapshot = Mock(return_value={"items": self.rows})
-        srv._quota_job = lambda account, ref, title: title
-        srv._quota_mapping = lambda ref, title: next(r for r in self.rows if r["boss_published_title"] == title)
+        srv.platform_client = Mock(user={"display_name": "测试账号"})
+        srv.platform_client.saved_job_lists.return_value = []
+        srv._quota_job = lambda account, ref, title, card=None: title
+        srv._quota_mapping = lambda ref, title, card=None: next(r for r in self.rows if r["boss_published_title"] == title)
         srv.greeting_quotas = Mock()
         srv.greeting_quotas.snapshot.return_value = {"remaining": 5}
         srv._load_quota_profile = Mock(return_value="profile")
         self.start = dict(project_id="cloud:1", profile="profile")
 
-    def test_schedule_placeholder_and_real_account(self):
-        from hosting_sidecar import protocol
-        self.srv.platform_client = Mock(user={"display_name": "测试账号"})
+    def test_schedule_ignores_display_label_changes(self):
         self.srv._published_jobs_meta = {"account_label": "当前BOSS账号"}
         self.assertEqual(self.srv._selected_hosting_jobs(), self.rows[:2])
         self.srv._published_jobs_meta = {"account_label": "另一个账号"}
-        with self.assertRaises(protocol.ProtocolError):
-            self.srv._selected_hosting_jobs()
+        self.assertEqual(self.srv._selected_hosting_jobs(), self.rows[:2])
 
     def test_account_changed_before_start(self):
         from hosting_sidecar import protocol
@@ -157,10 +156,13 @@ class RotationTests(unittest.TestCase):
         selected = self.srv._selected_hosting_jobs(self.rows)
         jobs = self.srv._quota_rotation_jobs("a", self.start, "装配普工", selected=selected)
         self.assertEqual([j[0] for j in jobs], ["装配普工", "短期临时工年底结清"])
-        self.assertFalse(self.srv._selected_hosting_jobs([dict(self.rows[0], boss_account_label="其他账号")]))
+        self.assertTrue(self.srv._selected_hosting_jobs([dict(self.rows[0], boss_account_label="其他账号")]))
+        self.srv._published_jobs_meta["boss_account_id"] = "current"
+        self.srv._native_record_account = lambda: "current"
+        self.assertFalse(self.srv._selected_hosting_jobs([dict(self.rows[0], boss_account_id="other")]))
         self.assertFalse(self.srv._selected_hosting_jobs([dict(self.rows[0], boss_job_id="other")]))
         renamed = dict(self.rows[0], boss_published_title="已手动改名")
-        self.assertEqual(self.srv._selected_hosting_jobs([renamed]), [renamed])
+        self.assertEqual(self.srv._selected_hosting_jobs([renamed]), [self.rows[0]])
         self.srv._published_jobs = []
         self.assertEqual(self.srv._selected_hosting_jobs(self.rows), [self.rows[2]])
 

@@ -2,7 +2,7 @@ import { BossRestartWait } from './BossRestartWait';
 import { BOSS_DESKTOP_DOWNLOAD_URL, waitForBossWindow } from './waitForBossWindow';
 import { useElapsedLabel } from './useElapsedLabel';
 import { GreetingProgress } from './GreetingProgress';
-import { greetingEstimate } from '../lib/greetingEstimate';
+import { greetingEstimate, replyGreetingBalance } from '../lib/greetingEstimate';
 import { displayChecks, reminderCheck } from '../lib/checkPresentation';
 import { useCheckVisibility } from './useCheckVisibility';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -528,6 +528,8 @@ export function HostingTab({
 
   const elapsedLabel = useElapsedLabel(runStatus);
   const estimate = greetingEstimate(runStatus);
+  const replyBalance = isActiveRun && runStatus.hosting_mode === 'reply_only'
+    ? replyGreetingBalance(runStatus) : null;
 
   const isOfflineMode = Boolean(platformStatus.offline_mode);
   const isPlatformOnline = Boolean(
@@ -1402,7 +1404,7 @@ export function HostingTab({
     if (saved.mapping_check && !saved.mapping_check.ok) {
       const keys = new Set(saved.mapping_check.issues.map(issue => issue.boss_job_key));
       const titles = configs.filter(cfg => keys.has(cfg.boss_job_key)).map(cfg => cfg.boss_published_title);
-      throw new Error('岗位反查未通过，请核对 BOSS 原名、账号和云端映射。' + titles.slice(0, 3).join('、'));
+      throw new Error('以下岗位的云端绑定或开关未保存，请重新保存。' + titles.slice(0, 3).join('、'));
     }
     return saved;
   };
@@ -1460,10 +1462,9 @@ export function HostingTab({
           return false;
         }
         onPublishedJobsChange(jobs, meta);
-        if ((accountLabel && meta.account_label && accountLabel !== meta.account_label) ||
-            configs.some(item => (item.auto_greet || item.auto_reply || item.auto_followup) && !item.boss_job_key?.startsWith('manual:') &&
+        if (configs.some(item => (item.auto_greet || item.auto_reply || item.auto_followup) && !item.boss_job_key?.startsWith('manual:') &&
               !jobs.some(job => job.key && job.key === item.boss_job_key))) {
-          onNotify('今天的账号或岗位有变化，请核对映射后再启动', 'warn');
+          onNotify('今天的在招岗位有变化，请核对映射后再启动', 'warn');
           return false;
         }
       }
@@ -3139,9 +3140,10 @@ export function HostingTab({
             </div>
           ) : <div className="hosting-time">
             <span>剩余招呼 <strong>{estimate ? estimate.left + ' 人'
-              : isActiveRun && runStatus.hosting_mode === 'reply_only' ? '0 人' : '—'}</strong></span>
-            <span title="按本轮实际招呼速度估算">剩余时长 <strong>{!isActiveRun ? '—' : runStatus.hosting_mode === 'reply_only'
-              ? '仅回复' : estimate?.left === 0 ? '已完成' : estimate?.duration || '估算中'}</strong></span>
+              : replyBalance ? replyBalance.left + ' 人' : '—'}</strong></span>
+            {replyBalance ? <span>{replyBalance.reason} <strong>{isPaused ? '回复已暂停' : '仅回复'}</strong></span>
+              : <span title="按本轮实际招呼速度估算">剩余时长 <strong>{!isActiveRun ? '—'
+                : estimate?.left === 0 ? '已完成' : estimate?.duration || '估算中'}</strong></span>}
           </div>}
           {estimate && (
             <GreetingProgress estimate={estimate} />

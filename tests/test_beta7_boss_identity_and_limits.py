@@ -73,7 +73,11 @@ class PublishedJobsTests(unittest.TestCase):
             {"title": "合成同名岗", "boss_job_id": "demoC"},
         ], [{"title": "合成设备维护技术岗", "boss_job_id": "demoA"}])
         service._sync_mapped_job_metrics_batch(rows, account_label="合成账号")
-        platform.sync_daily_mappings_batch.assert_not_called()
+        partial = platform.sync_daily_mappings_batch.call_args.args[0]
+        self.assertEqual([(r["job_id"], r["viewed_me_count"]) for r in partial], [(21, 4)])
+        self.assertNotIn("chatted_count", partial[0])
+        self.assertNotIn("interested_count", partial[0])
+        platform.sync_daily_mappings_batch.reset_mock()
         for row in rows:
             row.update(viewed_me_count=row.get("viewed_me_count") or 1, chatted_count=1, interested_count=0)
         service._sync_mapped_job_metrics_batch(rows, account_label="合成账号")

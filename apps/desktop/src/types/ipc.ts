@@ -669,6 +669,7 @@ export interface FollowupStatusResult {
   stop_reason: string;
   config: FollowupConfig;
   stats: FollowupStats;
+  context_skips?: Record<string, number>;
   scheduler: FollowupSchedulerState;
   active_alert?: ActiveAlert | null;
   already_running?: boolean;
@@ -924,6 +925,7 @@ export interface RunStatusResult {
   completed_count: number;
   remaining_count?: number;
   greeting_eta_seconds?: number | null;
+  reply_handoff?: { reason: string; target: number; max_views: number } | null;
   total_greet_target?: number;
   current_step: string;
   on_secondary_display: boolean;

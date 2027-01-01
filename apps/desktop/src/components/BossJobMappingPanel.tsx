@@ -113,6 +113,11 @@ function clampGreetTarget(raw: number): number {
   return Math.max(0, Math.min(500, Math.trunc(raw)));
 }
 
+export function editedGreetingTarget(value: number) {
+  const greetTarget = clampGreetTarget(value);
+  return { greetTarget, autoGreet: greetTarget > 0 };
+}
+
 /** Suggest the best matching cloud (company, job) pair for an unmapped BOSS published job. */
 function findBestSuggestion(
   bossJob: BossPublishedJob,
@@ -183,18 +188,9 @@ function findCompanyIdForJob(
 
 export function validateJobConfigsBeforeStart(
   configs: JobConfigItem[],
-  ambiguousTitles: Set<string>,
 ): { ok: true } | { ok: false; message: string; invalidKeys: string[] } {
   const invalidKeys: string[] = [];
   for (const cfg of configs) {
-    if ((cfg.auto_reply || cfg.auto_greet || cfg.auto_followup) && ambiguousTitles.has(cfg.boss_published_title)) {
-      invalidKeys.push(cfg.boss_job_key);
-      return {
-        ok: false,
-        message: `同名岗位「${cfg.boss_published_title}」存在冲突，请先人工核对后再启动`,
-        invalidKeys,
-      };
-    }
     if ((cfg.auto_reply || cfg.auto_greet || cfg.auto_followup) && cfg.cloud_job_id == null) {
       invalidKeys.push(cfg.boss_job_key);
     }
@@ -539,9 +535,7 @@ function MappingEditor({
       const key = saved.boss_job_key;
       const title = saved.boss_published_title?.trim();
       if (!title || !key || blocked) continue;
-      if (saved.boss_account_id && String(saved.boss_account_id) !== String(meta?.boss_account_id)) continue;
-      if (!saved.boss_account_id && saved.boss_account_label && meta?.account_label &&
-          saved.boss_account_label !== meta.account_label) continue;
+      if (meta?.boss_account_id && saved.boss_account_id && String(saved.boss_account_id) !== String(meta?.boss_account_id)) continue;
       if (key.startsWith('manual:') && !saved.boss_job_id) append(manualCard(title, key));
       else if (saved.boss_job_status === '上次识别' && incomplete)
         append({key, title, boss_job_id:saved.boss_job_id, city:saved.boss_city, status:'active',
@@ -578,18 +572,10 @@ function MappingEditor({
     return counts;
   }, [openJobs]);
 
-  const ambiguousTitles = useMemo(() => {
-    const set = new Set<string>();
-    for (const [title, count] of titleCounts.entries()) {
-      if (count > 1) set.add(title);
-    }
-    return set;
-  }, [titleCounts]);
-
   const configByJobKey = useMemo(() => {
     const map = new Map<string, JobConfigItem>();
     for (const cfg of jobConfigs) {
-      if (cfg.boss_account_id && String(cfg.boss_account_id) !== String(publishedJobsMeta?.boss_account_id)) continue;
+      if (publishedJobsMeta?.boss_account_id && cfg.boss_account_id && String(cfg.boss_account_id) !== String(publishedJobsMeta?.boss_account_id)) continue;
       if (cfg.boss_job_key) map.set(cfg.boss_job_key, cfg);
       if (cfg.boss_published_title) map.set(`title:${cfg.boss_published_title}`, cfg);
     }
@@ -597,7 +583,8 @@ function MappingEditor({
   }, [jobConfigs, publishedJobsMeta?.boss_account_id]);
 
   const configFor = (job: BossPublishedJob) => {
-    const config = configByJobKey.get(job.boss_job_key || job.key) ?? configByJobKey.get('title:' + job.title);
+    const config = configByJobKey.get(job.boss_job_key || job.key) ??
+      (titleCounts.get(job.title) === 1 ? configByJobKey.get('title:' + job.title) : undefined);
     if (config?.boss_job_id && job.boss_job_id && String(config.boss_job_id) !== String(job.boss_job_id)) return;
     return config;
   };
@@ -610,9 +597,7 @@ function MappingEditor({
     const map = new Map<string, { companyId: number; jobId: number; companyName: string; jobName: string; replyEnabled: boolean; followupEnabled: boolean }>();
     const all = [...(activeMapping ? [activeMapping] : []), ...dailyMappings];
     for (const m of all) {
-      if (m.boss_account_id && String(m.boss_account_id) !== String(publishedJobsMeta?.boss_account_id)) continue;
-      if (!m.boss_account_id && m.boss_account_label && publishedJobsMeta?.account_label &&
-          m.boss_account_label !== publishedJobsMeta.account_label) continue;
+      if (publishedJobsMeta?.boss_account_id && m.boss_account_id && String(m.boss_account_id) !== String(publishedJobsMeta?.boss_account_id)) continue;
       const published = openJobs.find(j => j.title === m.boss_published_title || j.title_aliases?.includes(m.boss_published_title));
       if (published?.boss_job_id && m.boss_job_id && String(published.boss_job_id) !== String(m.boss_job_id)) continue;
       if (m.boss_published_title && m.job_id) {
@@ -843,7 +828,7 @@ function MappingEditor({
     if (Number.isNaN(parsed)) return;
     updateDraft(bJob.key, (cur) => ({
       ...cur,
-      greetTarget: clampGreetTarget(parsed),
+      ...editedGreetingTarget(parsed),
       error: null,
     }));
   };
@@ -851,7 +836,7 @@ function MappingEditor({
   const handleGreetTargetStep = (bJob: BossPublishedJob, delta: number) => {
     updateDraft(bJob.key, (cur) => ({
       ...cur,
-      greetTarget: clampGreetTarget(cur.greetTarget + delta),
+      ...editedGreetingTarget(cur.greetTarget + delta),
       error: null,
     }));
   };
@@ -895,9 +880,9 @@ function MappingEditor({
     });
   };
 
-  const mappingStates = new Map(openJobs.map(({ key, title }) => {
+  const mappingStates = new Map(openJobs.map(({ key }) => {
     const draft = drafts[key];
-    const saved = draft?.jobId != null && !draft.suggested && !ambiguousTitles.has(title);
+    const saved = draft?.jobId != null && !draft.suggested;
     const state = !saved ? 'pending' : !catalog ? 'unverified' : mappedJob(draft).job ? 'mapped' : 'invalid';
     return [key, state] as const;
   }));
@@ -989,8 +974,8 @@ function MappingEditor({
       return title && names.some(name => name?.trim().replace(/\s+/g, ' ') === title);
     });
     if (matches.length !== 1 || /(?:…|\.\.\.)$/.test(title)) {
-      onNotify(matches.length > 1 ? '多个岗位使用该名称，请核对 BOSS 原名和企业。'
-        : '未找到唯一对应的岗位，请刷新本地岗位或手动添加 BOSS 原标题。', 'warn');
+      onNotify(matches.length > 1 ? '找到多个岗位，请在岗位映射中选择对应的卡片。'
+        : '请在岗位映射中选择对应的卡片。', 'warn');
       return;
     }
     const target = idPrefix + '-job-' + encodeURIComponent(matches[0].key);
@@ -1024,7 +1009,7 @@ function MappingEditor({
       return;
     }
     const payload = buildPayloadItems();
-    const validation = validateJobConfigsBeforeStart(payload, ambiguousTitles);
+    const validation = validateJobConfigsBeforeStart(payload);
     if (!validation.ok) {
       revealMapping();
       if (validation.invalidKeys.length > 0) {
@@ -1245,7 +1230,7 @@ function MappingEditor({
         {editingTitleKey === 'new' && titleEditor()}
         {!storageKey && <small role="status">账号暂未确认，本次修改仅在当前页面有效。</small>}
         {storageKey && !publishedJobsMeta?.ok && openJobs.length > 0 && !publishedJobsLoading &&
-          <small role="status">已保留本机岗位，开始托管前请核对 BOSS 账号和岗位。</small>}
+          <small role="status">已保留本机岗位，可继续配置。</small>}
         <div className="boss-mapping-sub">
           <span>
             {locked
@@ -1275,7 +1260,7 @@ function MappingEditor({
             {comparison.missing.map(item => (
               <div className="job-history__row" key={item.key}>
                 <strong>{item.display || item.title}</strong>
-                {item.display && item.display !== item.title && <div>BOSS 原名 · {item.title}</div>}
+                {item.display && item.display !== item.title && <div>发布标题 · {item.title}</div>}
                 <div>{[item.city, item.company, item.position].filter(Boolean).join(' · ')}</div>
               </div>
             ))}
@@ -1351,8 +1336,7 @@ function MappingEditor({
                 const mappedPosition = selectedCloudJob?.title || draft.jobName || `岗位 #${draft.jobId}`;
                 const mappingHint = state === 'unverified' ? '云端目录未加载，请刷新' :
                   state === 'invalid' ? `当前目录未找到该${selectedCloudComp ? '岗位' : '企业'}，请重新配置` : '';
-                const controlsDisabled = locked || ambiguous || !mapped;
-                // The number is a preset. Only the checkbox adds it to the next run.
+                const controlsDisabled = locked || !mapped;
                 const targetDisabled = controlsDisabled || !hasBook;
                 const targetInputId = `${idPrefix}-target-${encodeURIComponent(bJob.key)}`;
                 return (
@@ -1366,7 +1350,7 @@ function MappingEditor({
                         {editingTitleKey === bJob.key ? titleEditor(bJob) : <>
                           <span className="boss-map-row__title" title={rowTitle}>{rowTitle}</span>
                           <button type="button" className="boss-map-row__edit-title"
-                            aria-label={'编辑 ' + rowTitle + ' 名称'} title={locked ? lockedHint : '只修改显示名称，保留 BOSS 原名、岗位映射和开关'}
+                            aria-label={'编辑 ' + rowTitle + ' 名称'} title={locked ? lockedHint : '只修改显示名称，保留 发布标题、岗位映射和开关'}
                             disabled={locked}
                             onClick={() => { setConfirmKey(null); setPicker(null); setEditingTitleKey(bJob.key); setEditingTitleValue(rowTitle); }}>
                             <Edit3 size={12} />
@@ -1375,17 +1359,17 @@ function MappingEditor({
                       </div>
                       <button type="button" className="mapping-toggle" aria-expanded={!!editing}
                         title={locked ? lockedHint : mappingHint || (mapped ? [mappedCompany, mappedPosition, selectedCloudJob?.status === 'paused' && '临时停招', '点击修改映射'].filter(Boolean).join(' · ') : '配置映射')}
-                        disabled={locked || ambiguous || editingTitleKey !== null}
+                        disabled={locked || editingTitleKey !== null}
                         onClick={() => {
                           setMappingOverride(true);
                           if (!editing && !catalog && busyTop !== 'catalog') void handleCatalogClick();
                           setPicker(editing ? null : { key: bJob.key, companyId: draft.companyId, jobId: draft.jobId });
                         }}>
-                        {ambiguous ? '同名岗位需人工核对' : mapped ? <><CheckCircle2 size={13} />已映射</> :
+                        {mapped ? <><CheckCircle2 size={13} />已映射</> :
                           state === 'invalid' ? <>映射失效<b>配置</b></> :
                           state === 'unverified' ? '待核验' :
                           <>{draft.suggested ? <><Sparkles size={12} />AI匹配</> : '待映射'}<b>配置</b></>}
-                        {locked ? <LockKeyhole size={13} aria-hidden="true" /> : !ambiguous && <ChevronDown size={13} />}
+                        {locked ? <LockKeyhole size={13} aria-hidden="true" /> : <ChevronDown size={13} />}
                       </button>
                       <button type="button" className="boss-map-drag-handle"
                         data-testid={`job-drag-handle-${idx}`}
@@ -1399,7 +1383,7 @@ function MappingEditor({
                         <span className="boss-map-drag-grip" aria-hidden="true">⋮⋮</span>
                       </button>
                     </div>
-                    {rowTitle !== bJob.title && <span className="boss-map-row__meta">BOSS 原名 · {bJob.title}</span>}
+                    {rowTitle !== bJob.title && <span className="boss-map-row__meta">发布标题 · {bJob.title}</span>}
                     <div className="boss-map-row__pair">
                       {saved && <>
                         {!mapped && <span>上次映射</span>}
@@ -1446,7 +1430,7 @@ function MappingEditor({
                             options={includeSavedOption(companyOptions, editing.companyId, draft.companyName, '企业')}
                             placeholder="请选择企业"
                             searchPlaceholder="输中文 / 拼音 / 首字母..."
-                            disabled={ambiguous || locked || companies.length === 0}
+                            disabled={locked || companies.length === 0}
                             onChange={(val) => {
                               const companyId = val ? Number(val) : null;
                               if (companyId !== editing.companyId) setPicker({ key: bJob.key, companyId, jobId: null });
@@ -1465,7 +1449,7 @@ function MappingEditor({
                               editing.companyId == null ? '请先选企业' : '请选择岗位'
                             }
                             searchPlaceholder="输岗位名 / 首字母..."
-                            disabled={ambiguous || locked || editing.companyId == null || jobOpts.length === 0}
+                            disabled={locked || editing.companyId == null || jobOpts.length === 0}
                             onChange={(val) => setPicker({ ...editing, jobId: val ? Number(val) : null })}
                           />
                         </div>
@@ -1479,7 +1463,7 @@ function MappingEditor({
                       <div className="mapping-editor-actions">
                         <button type="button" className="btn btn-secondary btn-xs" onClick={() => setPicker(null)}>取消</button>
                         <button type="button" className="btn btn-primary btn-xs"
-                          disabled={locked || ambiguous || (editing.jobId != null ? !pendingJob?.job : !saved)}
+                          disabled={locked || (editing.jobId != null ? !pendingJob?.job : !saved)}
                           onClick={() => {
                             freezeSlots();
                             confirmMapping(bJob.key, editing, draft);
@@ -1495,7 +1479,7 @@ function MappingEditor({
                         <label className="job-action-check">
                           <input
                             type="checkbox"
-                            checked={!ambiguous && hasKnowledge && draft.autoReply}
+                            checked={hasKnowledge && draft.autoReply}
                             disabled={controlsDisabled || !hasKnowledge}
                             onChange={(e) => handleAutoReplyToggle(bJob, e.target.checked)}
                           />
@@ -1506,7 +1490,7 @@ function MappingEditor({
                           <label className="job-action-check">
                             <input
                               type="checkbox"
-                              checked={!ambiguous && hasBook && draft.autoGreet}
+                              checked={hasBook && draft.autoGreet}
                               disabled={controlsDisabled || !hasBook}
                               onChange={(e) => handleAutoGreetToggle(bJob, e.target.checked)}
                             />
@@ -1517,7 +1501,7 @@ function MappingEditor({
                             <input
                               type="checkbox"
                               aria-label={`${bJob.title} 跟进`}
-                              checked={!ambiguous && hasKnowledge && draft.autoFollowup}
+                              checked={hasKnowledge && draft.autoFollowup}
                               disabled={controlsDisabled || !hasKnowledge}
                               onChange={(e) => {
                                 const checked = e.currentTarget.checked;
@@ -1528,7 +1512,7 @@ function MappingEditor({
                           </label>
 
                           <div className={`greet-target-control ${targetDisabled ? 'is-disabled' : ''}`}>
-                            <label className="greet-target-control__label" htmlFor={targetInputId} title={locked ? lockedHint : draft.autoGreet || targetDisabled ? '本轮剩余目标，每成功招呼一人减一' : '可预先填写次数，勾选招呼后生效'}>
+                            <label className="greet-target-control__label" htmlFor={targetInputId} title={locked ? lockedHint : draft.autoGreet || targetDisabled ? '本轮剩余目标，每成功招呼一人减一' : '填写正数自动勾选招呼，改为 0 自动取消'}>
                               招呼次数
                             </label>
                             <div className="greet-stepper">

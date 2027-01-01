@@ -1,9 +1,9 @@
-"""Per-task goals: defaults are not global limits."""
+"""Per-task goals. Zero in the non-null max_views column means no view limit."""
 
 
 def resolve(target=None,max_views=None):
     greetings=150 if target is None else target
-    views=max(300,greetings) if max_views is None else max_views
-    if type(greetings) is not int or greetings<1 or type(views) is not int or views<1:
-        raise ValueError('target/max_views must be positive integers')
+    views=0 if max_views is None else max_views
+    if type(greetings) is not int or greetings<1 or type(views) is not int or views<0:
+        raise ValueError('target must be positive and max_views non-negative')
     return greetings,views

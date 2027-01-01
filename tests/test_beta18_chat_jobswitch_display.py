@@ -624,8 +624,8 @@ class Beta18ChatJobSwitchDisplayTests(unittest.TestCase):
             foreground.assert_not_called()
 
     def test_beta_version_alignment(self) -> None:
-        expected = "1.6.133"
-        expected_manifest = "1.6.133.0"
+        expected = "1.6.139"
+        expected_manifest = "1.6.139.0"
         pkg = json.loads((REPO_ROOT / "apps/desktop/package.json").read_text(encoding="utf-8"))
         tauri_conf = json.loads((REPO_ROOT / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
         eng_ver = json.loads((REPO_ROOT / "engine/version.json").read_text(encoding="utf-8"))

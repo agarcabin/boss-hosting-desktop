@@ -1,10 +1,25 @@
 import type { RunStatusResult } from '../types/ipc';
 
+export function replyGreetingBalance(run: RunStatusResult) {
+  const left = Math.max(0, run.total_greet_target ?? run.remaining_count ?? 0);
+  const handoff = run.reply_handoff;
+  const target = Math.max(left, handoff?.target ?? 0);
+  const completed = target - left;
+  const percent = left === 0 ? 100 : Math.min(99.5, 100 * completed / target);
+  const reason = !left ? '' : handoff?.reason === 'max_views_reached'
+    ? (handoff.max_views ? '已达 ' + handoff.max_views + ' 人查看上限' : '已达查看上限')
+    : handoff?.reason === 'cards_exhausted' || handoff?.reason === 'no_recommend_cards'
+      ? '暂无更多推荐' : handoff?.reason === 'greeting_cap_reached' ? '已达招呼上限' : '';
+  return { left, completed, target, percent, reason };
+}
+
 export function greetingEstimate(run: RunStatusResult) {
   if (run.hosting_mode === 'reply_only' && run.phase === 'running') {
     const replying = !!run.reply_processing;
-    return { label: replying ? '正在回复' : '等待消息', duration: '', percent: 100,
-      left: 0, completed: 0, target: 0, sweeping: false, replyState: replying ? 'busy' : 'waiting' };
+    const balance = replyGreetingBalance(run);
+    const state = replying ? '正在回复' : '等待消息';
+    const label = balance.left ? [balance.reason, '剩余招呼 ' + balance.left + ' 人', state].filter(Boolean).join(' · ') : state;
+    return { ...balance, label, duration: '', sweeping: false, replyState: replying ? 'busy' : 'waiting' };
   }
   if (!['running', 'paused'].includes(run.phase) || run.hosting_mode === 'reply_only'
       || !run.run_id || !(run.target_count > 0)) return null;
@@ -21,5 +36,5 @@ export function greetingEstimate(run: RunStatusResult) {
     : minutes < 60 ? minutes + ' 分钟'
     : Math.floor(minutes / 60) + ' 小时' + (minutes % 60 ? ' ' + minutes % 60 + ' 分钟' : '');
   const label = !left ? '招呼已完成' : duration ? '预计剩余 ' + duration : '正在估算招呼用时';
-  return { label, duration, percent, completed, sweeping, left, target };
+  return { label, duration, percent, completed, sweeping, left, target, replyState: undefined };
 }

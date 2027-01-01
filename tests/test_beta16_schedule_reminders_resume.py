@@ -541,7 +541,7 @@ class TestHostingScheduleEngine(unittest.TestCase):
             self.assertEqual(server.check_hosting_schedule_tick(now=before+timedelta(seconds=5))["action"], "idle")
             server._schedule_start_mode.assert_not_called()
 
-    def test_schedule_placeholder_matches_daily_sync_without_adopting_other_account(self):
+    def test_schedule_uses_platform_login_even_when_display_label_changes(self):
         with tempfile.TemporaryDirectory() as td:
             server = _make_server(Path(td))
             try:
@@ -557,19 +557,23 @@ class TestHostingScheduleEngine(unittest.TestCase):
                 self.assertEqual([r["cloud_job_id"] for r in selected], [1, 2])
                 self.assertTrue(all(r["auto_greet"] and r["auto_reply"] for r in selected))
                 server.platform_client._daily_mappings["测试甲"]["boss_account_label"] = "其他账号"
-                self.assertEqual([r["cloud_job_id"] for r in server._selected_hosting_jobs()], [2])
-                self.assertFalse(server.auto_reply_controller._resolve_job_mapping("测试甲")["mapped"])
+                self.assertEqual([r["cloud_job_id"] for r in server._selected_hosting_jobs()], [1, 2])
+                self.assertTrue(server.auto_reply_controller._resolve_job_mapping("测试甲")["mapped"])
                 self.assertTrue(server.auto_reply_controller._resolve_job_mapping("测试乙")["mapped"])
                 server.platform_client.sync_daily_mappings_batch = MagicMock()
                 server._sync_mapped_job_metrics_batch(server._published_jobs, account_label="hr_demo")
                 # Incomplete counters must not overwrite live metrics with zeros.
-                server.platform_client.sync_daily_mappings_batch.assert_not_called()
+                partial = server.platform_client.sync_daily_mappings_batch.call_args.args[0]
+                self.assertEqual([row["job_id"] for row in partial], [1, 2])
+                for row in partial:
+                    self.assertTrue({"viewed_me_count", "chatted_count", "interested_count"}.isdisjoint(row))
+                server.platform_client.sync_daily_mappings_batch.reset_mock()
                 complete = [dict(job, viewed_me_count=7, chatted_count=3, interested_count=1)
                             for job in server._published_jobs]
                 server._sync_mapped_job_metrics_batch(complete, account_label="hr_demo")
                 server.platform_client.sync_daily_mappings_batch.assert_called_once()
                 batch = server.platform_client.sync_daily_mappings_batch.call_args.args[0]
-                self.assertEqual([row["job_id"] for row in batch], [2])
+                self.assertEqual([row["job_id"] for row in batch], [1, 2])
                 self.assertEqual(batch[0]["viewed_me_count"], 7)
             finally:
                 server.shutdown(timeout_seconds=3)
@@ -1046,7 +1050,8 @@ class TestChatResumeNameErrorAndClose(unittest.TestCase):
                     "job_title": "装配普工",
                     "conversation_id": "conv-1",
                     "native_conversation_id": "conv-1",
-                    "messages": [{"role": "candidate", "text": "已交换微信：demo_wx_01"}],
+                    "all_messages": [{"role": "system", "kind": "contact_exchange", "card_type": "wechat_exchange",
+                                      "exchange_state": "exchanged", "card_text": "[交换微信] demo_wx_01"}],
                 },
                 exchange_details={"wechat_exchanged": True, "phone_exchanged": False, "resume_exchanged": False},
             )
