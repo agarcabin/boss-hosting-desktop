@@ -42,6 +42,11 @@ class Reader:
                 with contextlib.suppress(OSError):
                     pipe.close()
 
+    def refresh_surface(self):
+        """Drop only the UIA connection. Every new read must verify the same process and HWND."""
+        self._stop()
+        self.hint = None
+
     def refresh_login(self):
         """Re-enumerate Electron windows in a fresh UIA process after login."""
         self._stop()
@@ -109,7 +114,10 @@ class Reader:
                 if not isinstance(reply, dict) or "result" not in reply:
                     # The QR window can disappear mid-enumeration. Only a
                     # non-bound state read may enumerate again from scratch.
-                    if stage == "state" and not self.identity and attempt == 1:
+                    if attempt == 1 and ((stage == "state" and not self.identity)
+                                         or (self.identity and stage in ("state", "surface", "base", "anomaly"))):
+                        # A transient empty reply can follow a Chromium resize. The new worker
+                        # rechecks pid, process birth and HWND before and after its read.
                         continue
                     raise Unverified()
                 status = "ok"

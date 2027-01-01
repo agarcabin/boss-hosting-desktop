@@ -711,6 +711,7 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             [{"title": "装配岗/7-8K", "city": "示例市", "status": "active"}], [rows[0][0]],
         )), 1)
 
+    @patch("platform_client._china_today_iso", new=lambda: "2026-12-11")
     def test_end_to_end_collect_yesterday_performance_ingest_and_mapping_metrics_sync(self) -> None:
         _PlatformStubHandler.state = {
             "mapping_posts": [],
@@ -987,10 +988,11 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             # 2) Sync yesterday performance via Sidecar RPC -> navigates to 数据, picks 回查2026-12-10,
             #    collects all_jobs + per_job (skipping failing job gracefully), enriches unified IDs,
             #    and POSTs to /api/v1/performance/daily/ingest!
-            perf_res = srv.dispatch(
-                "boss.sync_yesterday_performance",
-                {"stat_date": "2026-12-10", "force": True, "collect_per_job": True},
-            )
+            with patch.object(srv.current_performance, "publish_result", return_value="applied"):
+                perf_res = srv.dispatch(
+                    "boss.sync_yesterday_performance",
+                    {"stat_date": "2026-12-10", "force": True, "collect_per_job": True},
+                )
             self.assertTrue(perf_res["ok"], perf_res)
             self.assertTrue(perf_res["synced"])
             self.assertTrue(perf_res["uploaded"])
@@ -1027,7 +1029,7 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             # 3) Second non-forced sync on same day hits local cache without re-scraping or re-uploading
             cached_res = srv.dispatch(
                 "boss.sync_yesterday_performance",
-                {"stat_date": "2026-12-10", "force": False},
+                {"stat_date": "2026-12-10", "force": False, "backfill_monthly": False},
             )
             self.assertTrue(cached_res["skipped_cached"])
             self.assertEqual(len(_PlatformStubHandler.state["perf_ingests"]), 1)
@@ -1067,11 +1069,23 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             )
             self.assertEqual(repeated["code"], "performance_retry_pending")
             client._enqueue_retry("performance_daily_ingest", {"stat_date": "2026-12-08", "records": [all_rec]}, "")
-            flushed = client.flush_retry_queue()
+            with patch("platform_client._china_today_iso", return_value="2026-12-10"):
+                flushed = client.flush_retry_queue()
             self.assertEqual(flushed["dropped"], 1)
             self.assertEqual(flushed["succeeded"], 1)
             self.assertEqual(len(_PlatformStubHandler.state["perf_ingests"]), 2)
             self.assertEqual(_PlatformStubHandler.state["perf_ingests"][-1]["records"][0]["viewed_by_me"], 128)
+
+            stale = srv.dispatch("boss.sync_yesterday_performance", {"stat_date": "2026-12-08"})
+            self.assertEqual(stale["code"], "performance_invalid_stat_date")
+            _PlatformStubHandler.state["fail_next_ingest_503"] = True
+            old = client.ingest_daily_performance(stat_date="2026-12-08", boss_account_label="示例招聘号",
+                                                  records=[all_rec], enqueue_on_failure=True)
+            self.assertTrue(old["queued"])
+            self.assertEqual(client.flush_retry_queue()["dropped"], 1)
+            self.assertEqual(len(_PlatformStubHandler.state["perf_ingests"]), 2)
+
+            self.assertEqual(len(list(state_dir.glob("daily-*.expired"))), 1)
 
             # 5) Batch mapping metrics sync hits POST /api/v1/mappings/batch
             batch_res = client.sync_daily_mappings_batch(

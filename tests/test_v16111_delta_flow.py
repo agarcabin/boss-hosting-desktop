@@ -106,25 +106,87 @@ class DeltaFlowTests(unittest.TestCase):
         monthly_receipt.update(attempted=True, **response)
         return response["ok"]
 
+    def test_new_year_only_last_day_uses_current_titles_and_rechecks_only_the_gap(self):
+        today = self.today.return_value = self.server._published_jobs_date = "2027-01-01"
+        key = self.server._daily_check_key.return_value = (today, PERSON[0], "platform-session:fixture")
+        self.server._published_jobs_meta = dict(ok=True, partial=True, platform_scoped=True, total_count=12)
+        self.server._published_jobs = [{"title": f"模拟岗位{i}"} for i in range(1, 13)]
+        days = [f"2026-12-{i:02}" for i in range(1, 32)]
+        pending = [days[-1:] for i in range(13)]
+        self.client.boss_monthly_missing.side_effect = lambda *a, **k: deepcopy(pending)
+        queue = Mock(return_value=True)
+
+        def collect(indices):
+            self.collect.return_value = {"scopes": [
+                dict(scope_index=i, items=[row(d) for d in pending[i]],
+                     **({"boss_job_title": f"模拟岗位{i}"} if i else {})) for i in indices]}
+            result = self.run_delta(today=today, yesterday=days[-1], key=key, enqueue=queue)
+            for i in indices:
+                pending[i] = []
+            return result
+
+        first = collect(range(6))
+        self.assertEqual((first["missing"], first["queued"], first["remaining"]), (13, 6, 7))
+        self.assertEqual(first["monthly_jobs_skipped"], 7)
+        self.assertEqual(collect(range(6, 12))["remaining"], 1)
+        self.assertEqual(collect([12])["code"], "queued")
+        self.assertEqual(self.collect.call_args.kwargs["missing_dates"], [[]] * 12 + [days[-1:]])
+        self.assertEqual(queue.call_args.args[1][0]["boss_job_title"], "模拟岗位12")
+        # Both partial reads have time for one retry. Already queued rows
+        # must be filtered out even before the platform records the upload.
+        self.assertEqual((self.collect.call_count, queue.call_count), (5, 3))
+        self.collect.reset_mock()
+        queue.reset_mock()
+        self.assertEqual(collect([])["code"], "monthly_current")
+        self.collect.assert_not_called()
+        queue.assert_not_called()
+        self.saved.assert_not_called()
+
+    def test_leap_day_summary_without_current_jobs_skips_old_inventory(self):
+        today = self.today.return_value = self.server._published_jobs_date = "2028-03-01"
+        key = self.server._daily_check_key.return_value = (today, PERSON[0], "platform-session:fixture")
+        self.server._published_jobs_meta = dict(ok=True, platform_scoped=True)
+        self.server._published_jobs = []
+        self.client.closed_month_titles = Mock(return_value=("历史岗位",))
+        day = "2028-02-29"
+        self.client.boss_monthly_missing.return_value = [[day]]
+        self.collect.return_value = {"scopes": [scope(0, "2028-02-01", day, today)]}
+        queue = Mock(return_value=True)
+        result = self.run_delta(today=today, yesterday=day, key=key, enqueue=queue)
+        self.assertEqual(result["code"], "queued")
+        self.client.closed_month_titles.assert_not_called()
+        self.assertEqual(self.client.boss_monthly_missing.call_args.args, (day, day))
+        self.assertEqual(queue.call_args.args[1][0]["items"], [row(day)])
+        self.assertFalse(self.server._published_jobs)
+
+    def test_out_of_window_input_or_gap_never_read_or_written(self):
+        self.assertEqual(self.run_delta(yesterday=D1)["code"], "scope_changed")
+        self.client.boss_monthly_missing.assert_not_called()
+        for days in ([D1], [YESTERDAY, YESTERDAY], [YESTERDAY, TODAY]):
+            self.client.boss_monthly_missing.return_value = [days, [], []]
+            self.assertEqual(self.run_delta()["code"], "missing_query_failed")
+        self.collect.assert_not_called()
+        self.saved.assert_not_called()
+
     def test_same_day_requeries_gaps_even_if_previous_probe_was_complete(self):
-        self.client.boss_monthly_missing.side_effect = [[[], [], []], [[], [D2], []]]
+        self.client.boss_monthly_missing.side_effect = [[[], [], []], [[], [YESTERDAY], []]]
         before = self.run_delta()
         self.assertTrue(before["ok"] and before["skipped_cached"])
-        self.assertEqual((before["code"], before["history_days"]), ("monthly_current", 3))
+        self.assertEqual((before["code"], before["history_days"]), ("monthly_current", 1))
         self.collect.assert_not_called()
         self.saved.assert_not_called()
         after = self.run_delta()
         self.assertEqual(self.client.boss_monthly_missing.call_count, 2)
         self.assertTrue(after["ok"])
         self.assertEqual((after["requested_scopes"], after["inserted"]), (1, 1))
-        self.assertEqual(self.saved.call_args.args[1], {**ACCOUNT, **SCOPES[1], "items": [row(D2)]})
+        self.assertEqual(self.saved.call_args.args[1], {**ACCOUNT, **SCOPES[1], "items": [row(YESTERDAY)]})
 
     def test_partial_gaps_reach_reader_and_only_those_zero_rows_are_written(self):
-        gaps = [[D1, YESTERDAY], [], [D2]]
+        gaps = [[YESTERDAY], [], [YESTERDAY]]
 
         def query(*args, **kwargs):
             self.assertFalse(self.server._boss_ui_lock.locked())
-            self.assertEqual(args, (D1, YESTERDAY))
+            self.assertEqual(args, (YESTERDAY, YESTERDAY))
             self.assertEqual(kwargs["account_label"], ACCOUNT["boss_account_label"])
             self.assertEqual(kwargs["account_id"], KEY[2])
             self.assertEqual(kwargs["expected_person"], PERSON)
@@ -137,7 +199,7 @@ class DeltaFlowTests(unittest.TestCase):
         self.assertTrue(outcome["ok"] and outcome["monthly_synced"] and outcome["history_complete"])
         self.assertEqual(outcome["code"], "monthly_inserted")
         self.assertEqual([outcome[k] for k in ("missing", "requested_scopes", "read_rows", "submitted",
-                                             "inserted", "existing", "remaining")], [3, 2, 3, 3, 3, 0, 0])
+                                             "inserted", "existing", "remaining")], [2, 2, 2, 2, 2, 0, 0])
         self.assertEqual(outcome["uia_stats"], {"table_scrolls": 1, "page_reads": 2})
         self.collect.assert_called_once()
         args = self.collect.call_args
@@ -146,8 +208,8 @@ class DeltaFlowTests(unittest.TestCase):
         self.assertEqual(args.kwargs["job_account"], (KEY[2], ACCOUNT["boss_account_label"]))
         self.assertIs(args.kwargs["progress"], self.progress)
         self.assertEqual([c.args[1] for c in self.saved.call_args_list],
-                         [{**ACCOUNT, "items": [row(D1), row(YESTERDAY)]},
-                          {**ACCOUNT, **SCOPES[2], "items": [row(D2)]}])
+                         [{**ACCOUNT, "items": [row(YESTERDAY)]},
+                          {**ACCOUNT, **SCOPES[2], "items": [row(YESTERDAY)]}])
         self.yesterday.assert_called_once_with(self.raw)
 
     def test_query_incomplete_or_unavailable_never_opens_or_uploads(self):
@@ -184,7 +246,7 @@ class DeltaFlowTests(unittest.TestCase):
         self.yesterday.assert_not_called()
 
     def test_busy_ui_does_not_hold_or_skip_cloud_probe(self):
-        self.client.boss_monthly_missing.return_value = [[D1], [], []]
+        self.client.boss_monthly_missing.return_value = [[YESTERDAY], [], []]
         with self.server._boss_ui_lock:
             self.assertEqual(self.run_delta()["code"], "boss_ui_busy")
         self.client.boss_monthly_missing.assert_called_once()
@@ -192,21 +254,21 @@ class DeltaFlowTests(unittest.TestCase):
 
     def test_recollect_only_unfilled_job_days_after_summary_and_count_real_zero(self):
         self.client.boss_monthly_missing.side_effect = [
-            [[YESTERDAY], [D1, D2], [YESTERDAY]], [[], [D2], []]]
-        with patch.dict(self.raw, scopes=[scope(0, YESTERDAY), scope(1, D1), scope(2, YESTERDAY)]):
-            self.raw["scopes"][2]["items"][0][next(iter(flow.MONTHLY_METRIC_COLUMNS.values()))] = 2
-            self.collect.side_effect = [self.raw, {**ACCOUNT, "scopes": [scope(1, D1, D2), scope(2, YESTERDAY)]}]
+            [[YESTERDAY], [YESTERDAY], [YESTERDAY]], [[], [YESTERDAY], []]]
+        with patch.dict(self.raw, scopes=[scope(0, YESTERDAY), scope(2, YESTERDAY)]):
+            self.raw["scopes"][1]["items"][0][next(iter(flow.MONTHLY_METRIC_COLUMNS.values()))] = 2
+            self.collect.side_effect = [self.raw, {**ACCOUNT, "scopes": [scope(1, YESTERDAY), scope(2, YESTERDAY)]}]
             result = self.run_delta()
         self.assertTrue(result["history_complete"])
         self.assertEqual(self.collect.call_count, 2)
-        self.assertEqual(self.collect.call_args.kwargs["missing_dates"], [[], [D2], []])
+        self.assertEqual(self.collect.call_args.kwargs["missing_dates"], [[], [YESTERDAY], []])
         self.assertEqual([c.args[0]["items"][0]["stat_date"] for c in self.client.ingest_boss_monthly_missing.call_args_list],
-                         [YESTERDAY, D1, YESTERDAY, D2])
+                         [YESTERDAY] * 3)
         self.assertEqual([result[k] for k in ("job_expected", "job_success", "job_zero", "job_failed",
-                                             "job_retried", "job_recovered", "submitted")], [2, 2, 1, 0, 1, 1, 4])
+                                             "job_retried", "job_recovered", "submitted")], [2, 2, 1, 0, 1, 1, 3])
 
     def test_concurrent_completion_avoids_reopening_or_resending_job(self):
-        self.client.boss_monthly_missing.side_effect = [[[], [D1], []], [[], [], []]]
+        self.client.boss_monthly_missing.side_effect = [[[], [YESTERDAY], []], [[], [], []]]
         self.raw["scopes"] = []
         result = self.run_delta()
         self.assertTrue(result["history_complete"])
@@ -215,7 +277,7 @@ class DeltaFlowTests(unittest.TestCase):
         self.saved.assert_not_called()
 
     def test_low_budget_defers_missing_job_without_an_extra_menu(self):
-        self.client.boss_monthly_missing.return_value = [[], [], [D1]]
+        self.client.boss_monthly_missing.return_value = [[], [], [YESTERDAY]]
         self.raw["scopes"] = []
         result = self.run_delta(deadline=time.monotonic() + 7)
         self.assertFalse(result["history_complete"])
@@ -232,8 +294,8 @@ class DeltaFlowTests(unittest.TestCase):
         self.assertTrue(instance._restore_daily_jobs({"jobs": dict(entry, dropdown_verified=True)})["daily_cached"])
 
     def test_missing_job_rows_keep_history_partial_aggregate_can_be_complete(self):
-        self.client.boss_monthly_missing.return_value = [[], [D2], [YESTERDAY]]
-        self.raw["scopes"] = [scope(1, D2)]
+        self.client.boss_monthly_missing.return_value = [[], [YESTERDAY], [YESTERDAY]]
+        self.raw["scopes"] = [scope(1, YESTERDAY)]
         result = self.run_delta()
         self.assertEqual(result["code"], "history_incomplete")
         self.assertTrue(result["monthly_synced"])
@@ -242,7 +304,7 @@ class DeltaFlowTests(unittest.TestCase):
 
     def test_unconfirmed_receipt_stops_more_requests_and_fresh_probe_prevents_replay(self):
         self.client.boss_monthly_missing.side_effect = [
-            [[YESTERDAY], [D2], []], [[], [D2], []]]
+            [[YESTERDAY], [YESTERDAY], []], [[], [YESTERDAY], []]]
         self.client.ingest_boss_monthly_missing.side_effect = [
             dict(ok=False, code="receipt_unverified"), dict(ok=True, saved_count=1, existing_count=0)]
         result = self.run_delta()
@@ -253,7 +315,7 @@ class DeltaFlowTests(unittest.TestCase):
         self.yesterday.assert_not_called()
         self.assertTrue(self.run_delta()["ok"])
         self.assertEqual([c.args[0]["items"] for c in self.client.ingest_boss_monthly_missing.call_args_list],
-                         [[row(YESTERDAY)], [row(D2)]])
+                         [[row(YESTERDAY)], [row(YESTERDAY)]])
         self.yesterday.assert_not_called()
 
     def test_person_and_date_change_after_query_prevent_read(self):
@@ -263,7 +325,7 @@ class DeltaFlowTests(unittest.TestCase):
             with patch.object(attr, "return_value", attr.return_value):
                 def query(*args, **kwargs):
                     attr.return_value = changed
-                    return [[D1], [], []]
+                    return [[YESTERDAY], [], []]
                 self.client.boss_monthly_missing.side_effect = query
                 self.assertEqual(self.run_delta()["code"], "scope_changed")
         self.collect.assert_not_called()
@@ -280,7 +342,7 @@ class DeltaFlowTests(unittest.TestCase):
 
     def test_job_metadata_without_id_uses_verified_native_key_for_query_and_reader(self):
         self.server._published_jobs_meta["boss_account_id"] = None
-        self.client.boss_monthly_missing.return_value = [[D1], [], []]
+        self.client.boss_monthly_missing.return_value = [[YESTERDAY], [], []]
         result = self.run_delta()
         self.assertEqual(self.client.boss_monthly_missing.call_args.kwargs["account_id"], KEY[2])
         self.assertEqual(self.collect.call_args.kwargs["job_account"], (KEY[2], ACCOUNT["boss_account_label"]))
@@ -297,7 +359,7 @@ class DeltaFlowTests(unittest.TestCase):
         self.server._published_jobs_meta.update(boss_account_id=None, observed_account_label="")
         self.server._effective_boss_account_label = lambda observed: observed or "合成平台用户"
         self.raw.update(boss_account_id=None, boss_account_label="")
-        self.client.boss_monthly_missing.return_value = [[], [D2], []]
+        self.client.boss_monthly_missing.return_value = [[], [YESTERDAY], []]
         result = self.run_delta(key=key)
         self.assertTrue(result["ok"], result)
         query = self.client.boss_monthly_missing.call_args
@@ -306,7 +368,7 @@ class DeltaFlowTests(unittest.TestCase):
         self.assertNotIn(key[2], repr(query))
         self.assertEqual(self.collect.call_args.kwargs["job_account"], ("", ""))
         upload = self.client.ingest_boss_monthly_missing.call_args
-        self.assertEqual(upload.args[0], {"boss_account_label": "合成平台用户", **SCOPES[1], "items": [row(D2)]})
+        self.assertEqual(upload.args[0], {"boss_account_label": "合成平台用户", **SCOPES[1], "items": [row(YESTERDAY)]})
         self.assertNotIn(key[2], repr(upload))
 
     def test_zero_gaps_rechecks_workbench_after_query_before_declaring_complete(self):
@@ -326,20 +388,31 @@ class DeltaFlowTests(unittest.TestCase):
     def test_retry_filters_pending_and_checks_again_before_replaying_unknown_receipt(self):
         body = {**ACCOUNT, **SCOPES[1], "items": [row(D1), row(D2), row(YESTERDAY)]}
         original = deepcopy(body)
-        self.client.boss_monthly_missing.side_effect = [[[D2]], [[]]]
+        self.client.boss_monthly_missing.side_effect = [[[YESTERDAY]], [[]]]
         self.client.ingest_boss_monthly_missing.side_effect = [
             dict(ok=False, code="receipt_unverified")]
         result = flow.retry_pending(self.client, PERSON, body, deadline=self.deadline)
         self.assertFalse(result["ok"])
         self.client.boss_monthly_missing.assert_called_once_with(
-            D1, YESTERDAY, account_label=ACCOUNT["boss_account_label"], account_id=KEY[2],
+            YESTERDAY, YESTERDAY, account_label=ACCOUNT["boss_account_label"], account_id=KEY[2],
             scopes=[SCOPES[1]], expected_person=PERSON, deadline=self.deadline)
         self.client.ingest_boss_monthly_missing.assert_called_once_with(
-            {**body, "items": [row(D2)]}, expected_person=PERSON, deadline=self.deadline)
+            {**body, "items": [row(YESTERDAY)]}, expected_person=PERSON, deadline=self.deadline)
         self.assertEqual(flow.retry_pending(self.client, PERSON, body)["code"], "monthly_current")
         self.assertEqual(body, original)
         self.assertEqual(self.client.boss_monthly_missing.call_count, 2)
         self.client.ingest_boss_monthly_missing.assert_called_once()
+
+    def test_midnight_during_retry_blocks_write(self):
+        body = {**ACCOUNT, "items": [row(YESTERDAY)]}
+        def rollover(*args, **kwargs):
+            self.today.return_value = "2026-12-05"
+            return [[YESTERDAY]]
+        self.client.boss_monthly_missing.side_effect = rollover
+        self.assertFalse(flow.retry_pending(self.client, PERSON, body)["ok"])
+        self.assertEqual(flow.retry_pending(self.client, PERSON, body)["code"], "outside_window")
+        self.client.boss_monthly_missing.assert_called_once()
+        self.client.ingest_boss_monthly_missing.assert_not_called()
 
     def test_foreign_pending_files_do_not_starve_current_owner(self):
         import json
@@ -366,9 +439,9 @@ class DeltaFlowTests(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in root.glob("*.pending.json")), ["a.pending.json", "c.pending.json"])
 
     def test_retry_rejects_unreachable_query_or_changed_person(self):
-        body = {**ACCOUNT, "items": [row(D2)]}
+        body = {**ACCOUNT, "items": [row(YESTERDAY)]}
         self.client.boss_monthly_missing.side_effect = [
-            pc.PlatformClientError("offline", status_code=404), [[D2]]]
+            pc.PlatformClientError("offline", status_code=404), [[YESTERDAY]]]
         self.assertEqual(flow.retry_pending(self.client, PERSON, body)["code"], "missing_query_failed")
         self.client.operation_person_stamp.return_value = ("owner-B", 1)
         self.assertEqual(flow.retry_pending(self.client, PERSON, body)["code"], "performance_owner_changed")

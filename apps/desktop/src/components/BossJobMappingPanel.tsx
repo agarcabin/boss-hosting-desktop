@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Check,
   Edit3,
+  LockKeyhole,
   ExternalLink,
   SlidersHorizontal,
   RefreshCw,
@@ -355,6 +356,32 @@ function manualCard(title: string, key = 'manual:' + crypto.randomUUID()): BossP
     status:'active', status_label:'手动添加' };
 }
 
+type CardSettings = Pick<RowConfigDraft, 'autoReply' | 'autoGreet' | 'autoFollowup' | 'companyId' | 'jobId'> & {
+  // After start the ledger owns the remaining count. Never refill it from an old draft.
+  greetTarget: number | null;
+};
+
+function settingsId(job: BossPublishedJob) {
+  return job.boss_job_id ? 'id:' + job.boss_job_id : 'key:' + (job.boss_job_key || job.key);
+}
+
+function readSettings(key: string): Record<string, CardSettings> {
+  if (!key) return {};
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || '{}');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch { return {}; }
+}
+
+function restoreSettings(row: RowConfigDraft, saved?: CardSettings): RowConfigDraft {
+  if (!saved || row.suggested || !row.jobId || !row.companyId ||
+      saved.companyId !== row.companyId || saved.jobId !== row.jobId ||
+      typeof saved.autoReply !== 'boolean' || typeof saved.autoGreet !== 'boolean' ||
+      typeof saved.autoFollowup !== 'boolean') return row;
+  return { ...row, autoReply: saved.autoReply, autoGreet: saved.autoGreet, autoFollowup: saved.autoFollowup,
+    greetTarget: saved.greetTarget == null ? row.greetTarget : clampGreetTarget(saved.greetTarget) };
+}
+
 function readEdits(key: string): { manualJobs: BossPublishedJob[]; titles: Record<string,string> } {
   try {
     const data = key && JSON.parse(localStorage.getItem(key) || 'null');
@@ -373,8 +400,10 @@ export function compareSavedJobs(
   const verified = !!meta?.ok && !meta.scope_unverified && !!(id || label);
   const exact = id ? lists.find(list => list.account_id === id) : undefined;
   const byLabel = label ? lists.filter(list => list.account_label === label) : [];
-  const previous = !id && !label ? lists[0] : exact ??
-    (byLabel.length === 1 && (!id || !byLabel[0].account_id) ? byLabel[0] : undefined);
+  // Keep the comparison anchored to the scan, even after a platform status refresh.
+  const previous = meta?.previous_job_list !== undefined ? meta.previous_job_list ?? undefined
+    : !id && !label ? lists[0] : exact ??
+      (byLabel.length === 1 && (!id || !byLabel[0].account_id) ? byLabel[0] : undefined);
   const saved = previous?.items ?? [];
   const matched = new Set<SavedJobList['items'][number]>();
   const badges = new Map<string, string>();
@@ -382,7 +411,9 @@ export function compareSavedJobs(
     const key = job.boss_job_key || job.key;
     return String(job.boss_job_id || (key.startsWith('boss-id:') ? key.slice(8) : ''));
   };
-  const names = (job: BossPublishedJob) => [job.title, ...(job.title_aliases ?? [])];
+  const norm = (text: string) => text.normalize('NFKC').replace(/\s+/g, '');
+  const names = (job: BossPublishedJob) => [job.title, ...(job.title_aliases ?? [])].map(norm);
+  const mapped = (item: SavedJobList['items'][number]) => item.mapped ?? Boolean(item.position);
   for (const job of jobs) {
     const manual = job.source === 'manual_mapping';
     const key = job.boss_job_key || job.key;
@@ -393,18 +424,20 @@ export function compareSavedJobs(
     }
     let ambiguous = false;
     if (!hits.length && !manual) {
-      hits = saved.filter(item => !(native && item.id) && names(job).includes(item.title));
-      ambiguous = hits.some(item => jobs.filter(other => names(other).includes(item.title)).length !== 1);
+      // Content equivalence is only for badges. It never transfers a binding or permissions.
+      hits = saved.filter(item => names(job).includes(norm(item.title))
+        && (!job.city || !item.city || norm(job.city) === norm(item.city)));
+      ambiguous = hits.some(item => jobs.filter(other => names(other).includes(norm(item.title))).length !== 1);
     }
-    if (verified && hits.length === 1 && !ambiguous && !matched.has(hits[0])) {
+    if (hits.length === 1 && !ambiguous && !matched.has(hits[0])) {
       matched.add(hits[0]);
-      badges.set(job.key, '上次保存');
-    } else {
-      badges.set(job.key, manual ? '手动添加' : !verified || hits.length ? '待核对'
-        : meta?.daily_cached ? '今日缓存' : '本次新识别');
+      if (job.source === 'retained' && mapped(hits[0])) badges.set(job.key, '上次保存');
+    } else if (!hits.length && previous && verified && !meta?.daily_cached
+               && !manual && job.source !== 'retained') {
+      badges.set(job.key, '本次新增');
     }
   }
-  return { previous, verified, badges, missing: saved.filter(item => !matched.has(item)) };
+  return { previous, verified, badges, missing: saved.filter(item => mapped(item) && !matched.has(item)) };
 }
 
 const EMPTY_CONFIGS: JobConfigItem[] = [];
@@ -530,18 +563,10 @@ function MappingEditor({
 
   const comparison = useMemo(() => {
     const result = compareSavedJobs(openJobs, publishedJobsMeta, platformStatus.saved_job_lists ?? []);
-    const used = new Set<string>();
-    for (const job of openJobs) {
-      if (job.source === 'retained') result.badges.set(job.key, '上次识别');
-      if (job.source === 'manual_mapping') {
-        const added = manualJobs.some(m => m.key === job.key) && !initial.manualJobs.some(m => m.key === job.key);
-        result.badges.set(job.key, added ? '手动添加' : '上次手动添加');
-      }
-      used.add(job.key);
-    }
+    const used = new Set(openJobs.map(job => job.key));
     result.missing = result.missing.filter(i => !used.has(i.key));
     return result;
-  }, [openJobs, publishedJobsMeta, platformStatus.saved_job_lists, manualJobs, initial]);
+  }, [openJobs, publishedJobsMeta, platformStatus.saved_job_lists]);
 
   const titleCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -638,6 +663,22 @@ function MappingEditor({
     return map;
   }, [companies]);
 
+  const settingsKey = storageKey && 'card-settings:' + storageKey;
+  const [settings, setSettings] = useState(() => readSettings(settingsKey));
+  const persistSettings = (values: Record<string, CardSettings>) => {
+    setSettings(values);
+    if (!settingsKey) return;
+    try { localStorage.setItem(settingsKey, JSON.stringify(values)); }
+    catch { onNotify('本机保存失败，本次修改仅在当前页面有效', 'warn'); }
+  };
+
+  const rememberSettings = (values: Record<string, CardSettings>, job: BossPublishedJob, row: RowConfigDraft, started = false) => {
+    if (row.suggested || !row.companyId || !row.jobId) return;
+    const { companyId, jobId, autoReply, autoGreet, autoFollowup } = row;
+    values[settingsId(job)] = { companyId, jobId, autoReply, autoGreet, autoFollowup,
+      greetTarget: started && autoGreet ? null : clampGreetTarget(row.greetTarget) };
+  };
+
   // Hydrate row drafts from backend jobConfigs / saved mappings / smart suggestions
   // Also sync live decremented greet_target when backend updates jobConfigs (e.g. during/after run pause)
   const hydrateDrafts = React.useCallback(
@@ -724,32 +765,30 @@ function MappingEditor({
             dirty: false,
           };
         }
+        if (!isHostingRunning && !next[bJob.key].dirty) {
+          next[bJob.key] = restoreSettings(next[bJob.key], settings[settingsId(bJob)]);
+        }
       }
       return next;
-    }, [openJobs, configByJobKey, savedMappingByTitle, titleCounts, companies, isHostingRunning],
+    }, [openJobs, configByJobKey, savedMappingByTitle, titleCounts, companies, isHostingRunning, settings],
   );
   const [drafts, setDrafts] = useState(() => hydrateDrafts({}));
   useEffect(() => { setDrafts(hydrateDrafts); }, [hydrateDrafts]);
 
   const updateDraft = (jobKey: string, updater: (cur: RowConfigDraft) => RowConfigDraft) => {
-    setDrafts((prev) => {
-      const cur: RowConfigDraft = prev[jobKey] ?? {
-        companyId: null,
-        jobId: null,
-        autoReply: false,
-        autoFollowup: false,
-        autoGreet: false,
-        greetTarget: 0,
-        greetCompleted: 0,
-        error: null,
-        suggested: false,
-        dirty: false,
-      };
-      return {
-        ...prev,
-        [jobKey]: { ...updater(cur), dirty: true },
-      };
-    });
+    const job = openJobs.find(j => j.key === jobKey);
+    const current = drafts[jobKey];
+    if (!job || !current) return;
+    const next = { ...updater(current), dirty: true };
+    const values = { ...settings };
+    if (next.jobId !== current.jobId || next.companyId !== current.companyId) {
+      delete values[settingsId(job)];
+      next.greetTarget = 0;
+    } else {
+      rememberSettings(values, job, next);
+    }
+    persistSettings(values);
+    setDrafts(prev => ({ ...prev, [jobKey]: next }));
   };
 
   const mappedJob = (draft?: { companyId: number | null; jobId: number | null }) => {
@@ -890,7 +929,11 @@ function MappingEditor({
     setMappingOverride(true);
   };
 
+  const locked = cloudBlocked || isHostingRunning || mappingLocked;
+  const lockedHint = '终止托管后可修改岗位配置';
+
   const commitJobReorder = (fromIndex: number, insertSlot: number) => {
+    if (locked) return;
     // Pending jobs are pinned for display only. Reorder the original slots of the
     // dragged group, leaving other jobs at their original execution positions.
     const ready = fromIndex >= split;
@@ -925,7 +968,6 @@ function MappingEditor({
     }
   };
 
-  const locked = cloudBlocked || isHostingRunning || mappingLocked;
   useEffect(() => {
     if (!locked) return;
     setPicker(null);
@@ -1002,6 +1044,12 @@ function MappingEditor({
     }
     const accLabel = publishedJobsMeta?.account_label || '当前BOSS账号';
     if (await onStartHosting(payload, accLabel) === false) return;
+    const values = { ...settings };
+    for (const job of openJobs) {
+      const row = drafts[job.key];
+      if (row) rememberSettings(values, job, row, true);
+    }
+    persistSettings(values);
     setDrafts((prev) => {
       const next: Record<string, RowConfigDraft> = {};
       for (const [k, v] of Object.entries(prev)) {
@@ -1029,6 +1077,7 @@ function MappingEditor({
   };
 
   const saveTitleOverride = (job?: BossPublishedJob) => {
+    if (locked) return;
     const title = editingTitleValue.trim();
     if (!title || openJobs.some(j => j.key !== job?.key &&
       (j.title === title || displayFor(j) === title || j.title_aliases?.includes(title)))) {
@@ -1050,6 +1099,9 @@ function MappingEditor({
     setDeleting(true);
     try {
       await onDeleteCard(job);
+      const values = { ...settings };
+      delete values[settingsId(job)];
+      persistSettings(values);
       setManualJobs(prev => prev.filter(item => item.key !== job.key && item.title !== job.title &&
         !job.title_aliases?.includes(item.title)));
       setTitleOverrides(prev => { const next = { ...prev }; delete next[job.key]; return next; });
@@ -1077,7 +1129,7 @@ function MappingEditor({
     </div>
   ) : (
     <div className="boss-map-row__title-line" style={{ flex: 1 }}>
-      <FocusSafeInput className="boss-map-row__title-edit" value={editingTitleValue}
+      <FocusSafeInput className="boss-map-row__title-edit" disabled={locked} value={editingTitleValue}
         autoFocus maxLength={120} placeholder={job ? '仅修改本地显示名称' : '输入 BOSS 上的完整岗位名称'} aria-label="编辑本地岗位名称"
         onChange={e => setEditingTitleValue(e.target.value)}
         onKeyDown={e => {
@@ -1198,7 +1250,7 @@ function MappingEditor({
           <span>
             {locked
               ? '岗位配置已锁定，终止托管后可修改。'
-              : pending.length ? '待映射岗位优先显示，配置后可开启回复和招呼。' : '开始托管时自动保存岗位配置。'}
+              : pending.length ? '待映射岗位优先显示，配置后可开启回复和招呼。' : '勾选和招呼次数自动保存在本机。'}
           </span>
         </div>
         <WordbookVersionNotice
@@ -1213,8 +1265,8 @@ function MappingEditor({
           </div>
         )}
         {!publishedJobsLoading && comparison.previous && comparison.missing.length > 0 && (
-          <details className="job-history" key={comparison.previous.saved_at} open={!openJobs.length}>
-            <summary>上次保存 · {comparison.verified && !publishedJobsMeta?.daily_cached ? '本次未识别' : '待核对'} {comparison.missing.length} 岗</summary>
+          <details className="job-history" key={comparison.previous.saved_at} open>
+            <summary>上次保存 · 本次未识别 {comparison.missing.length} 岗</summary>
             <div className="job-history__note">
               {[comparison.previous.account_label, comparison.previous.saved_at?.slice(0, 16).replace('T', ' ')]
                 .filter(Boolean).join(' · ')}
@@ -1266,7 +1318,6 @@ function MappingEditor({
             <div className="boss-mapping-list">
               {displayJobs.map((bJob, idx) => {
                 const rowTitle = displayFor(bJob);
-                const origin = comparison.badges.get(bJob.key);
                 const ambiguous = titleCounts.get(bJob.title) !== 1;
                 const draft: RowConfigDraft = drafts[bJob.key] ?? {
                   companyId: null,
@@ -1294,24 +1345,28 @@ function MappingEditor({
                 const state = mappingStates.get(bJob.key);
                 const mapped = state === 'mapped';
                 const saved = mapped || state === 'unverified' || state === 'invalid';
+                const origin = bJob.source === 'retained' && saved ? '上次保存' : comparison.badges.get(bJob.key);
                 const mappedCompany = selectedCloudComp?.company_name || draft.companyName ||
                   (draft.companyId == null ? '企业待核对' : `企业 #${draft.companyId}`);
                 const mappedPosition = selectedCloudJob?.title || draft.jobName || `岗位 #${draft.jobId}`;
                 const mappingHint = state === 'unverified' ? '云端目录未加载，请刷新' :
                   state === 'invalid' ? `当前目录未找到该${selectedCloudComp ? '岗位' : '企业'}，请重新配置` : '';
                 const controlsDisabled = locked || ambiguous || !mapped;
+                // The number is a preset. Only the checkbox adds it to the next run.
+                const targetDisabled = controlsDisabled || !hasBook;
                 const targetInputId = `${idPrefix}-target-${encodeURIComponent(bJob.key)}`;
                 return (
                   <div key={bJob.key} id={idPrefix + '-job-' + encodeURIComponent(bJob.key)} tabIndex={-1}
                       data-job-key={bJob.boss_job_key || bJob.key}
                       style={{ '--company-color': tint } as React.CSSProperties}
                     className={`boss-map-row${mapped ? '' : ' is-pending'}${editing ? ' is-editing' : ''}`}>
+                    {origin && <span className="job-origin" data-origin={origin}>{origin}</span>}
                     <div className={editingTitleKey === bJob.key ? "boss-map-row__head editing-name" : "boss-map-row__head"}>
                       <div className="boss-map-row__title-line">
                         {editingTitleKey === bJob.key ? titleEditor(bJob) : <>
                           <span className="boss-map-row__title" title={rowTitle}>{rowTitle}</span>
                           <button type="button" className="boss-map-row__edit-title"
-                            aria-label={'编辑 ' + rowTitle + ' 名称'} title="只修改显示名称，保留 BOSS 原名、岗位映射和开关"
+                            aria-label={'编辑 ' + rowTitle + ' 名称'} title={locked ? lockedHint : '只修改显示名称，保留 BOSS 原名、岗位映射和开关'}
                             disabled={locked}
                             onClick={() => { setConfirmKey(null); setPicker(null); setEditingTitleKey(bJob.key); setEditingTitleValue(rowTitle); }}>
                             <Edit3 size={12} />
@@ -1319,7 +1374,7 @@ function MappingEditor({
                         </>}
                       </div>
                       <button type="button" className="mapping-toggle" aria-expanded={!!editing}
-                        title={mappingHint || (mapped ? [mappedCompany, mappedPosition, selectedCloudJob?.status === 'paused' && '临时停招', '点击修改映射'].filter(Boolean).join(' · ') : '配置映射')}
+                        title={locked ? lockedHint : mappingHint || (mapped ? [mappedCompany, mappedPosition, selectedCloudJob?.status === 'paused' && '临时停招', '点击修改映射'].filter(Boolean).join(' · ') : '配置映射')}
                         disabled={locked || ambiguous || editingTitleKey !== null}
                         onClick={() => {
                           setMappingOverride(true);
@@ -1330,7 +1385,7 @@ function MappingEditor({
                           state === 'invalid' ? <>映射失效<b>配置</b></> :
                           state === 'unverified' ? '待核验' :
                           <>{draft.suggested ? <><Sparkles size={12} />AI匹配</> : '待映射'}<b>配置</b></>}
-                        {!ambiguous && <ChevronDown size={13} />}
+                        {locked ? <LockKeyhole size={13} aria-hidden="true" /> : !ambiguous && <ChevronDown size={13} />}
                       </button>
                       <button type="button" className="boss-map-drag-handle"
                         data-testid={`job-drag-handle-${idx}`}
@@ -1346,7 +1401,6 @@ function MappingEditor({
                     </div>
                     {rowTitle !== bJob.title && <span className="boss-map-row__meta">BOSS 原名 · {bJob.title}</span>}
                     <div className="boss-map-row__pair">
-                      <span className="job-origin" data-origin={origin}>{origin}</span>
                       {saved && <>
                         {!mapped && <span>上次映射</span>}
                         <span title={'企业 · ' + mappedCompany}><CompanyDot color={companyColor(selectedCloudComp?.company_color)} />
@@ -1359,7 +1413,7 @@ function MappingEditor({
                           <span className="sselect__inline-badge sselect__inline-badge--warn">临时停招</span>}
                       </>}
                     </div>
-                    {bJob.source !== 'manual_mapping' && bJob.status_label && bJob.status_label !== '开放中' && bJob.status_label !== origin &&
+                    {bJob.source !== 'manual_mapping' && bJob.source !== 'retained' && bJob.status_label && bJob.status_label !== '开放中' && bJob.status_label !== origin &&
                       <span className="boss-map-row__meta">{bJob.status_label}</span>}
                     {subtitleParts.length > 0 && (
                       <span className="boss-map-row__meta">{subtitleParts.join(' · ')}</span>
@@ -1473,8 +1527,8 @@ function MappingEditor({
                             <span title="跟进回复">跟进</span>
                           </label>
 
-                          <div className={`greet-target-control ${!hasBook || !draft.autoGreet ? 'is-disabled' : ''}`}>
-                            <label className="greet-target-control__label" htmlFor={targetInputId} title="本轮剩余目标，每成功招呼一人减一">
+                          <div className={`greet-target-control ${targetDisabled ? 'is-disabled' : ''}`}>
+                            <label className="greet-target-control__label" htmlFor={targetInputId} title={locked ? lockedHint : draft.autoGreet || targetDisabled ? '本轮剩余目标，每成功招呼一人减一' : '可预先填写次数，勾选招呼后生效'}>
                               招呼次数
                             </label>
                             <div className="greet-stepper">
@@ -1487,7 +1541,7 @@ function MappingEditor({
                                 step={1}
                                 className="greet-stepper__input"
                                 aria-label={`${bJob.title} 招呼次数`}
-                                disabled={controlsDisabled || !hasBook || !draft.autoGreet}
+                                disabled={targetDisabled}
                                 value={String(hasBook ? draft.greetTarget : 0)}
                                 onChange={(e) => handleGreetTargetInput(bJob, e.target.value)}
                               />
@@ -1497,7 +1551,7 @@ function MappingEditor({
                                   className="greet-stepper__btn"
                                   aria-label={`增加 ${bJob.title} 招呼次数`}
                                   title="增加 1"
-                                  disabled={controlsDisabled || !hasBook || !draft.autoGreet || draft.greetTarget >= 500}
+                                  disabled={targetDisabled || draft.greetTarget >= 500}
                                   onClick={() => handleGreetTargetStep(bJob, 1)}
                                 >
                                   <ChevronUp size={13} strokeWidth={2.5} aria-hidden="true" />
@@ -1507,7 +1561,7 @@ function MappingEditor({
                                   className="greet-stepper__btn"
                                   aria-label={`减少 ${bJob.title} 招呼次数`}
                                   title="减少 1"
-                                  disabled={controlsDisabled || !hasBook || !draft.autoGreet || draft.greetTarget <= 0}
+                                  disabled={targetDisabled || draft.greetTarget <= 0}
                                   onClick={() => handleGreetTargetStep(bJob, -1)}
                                 >
                                   <ChevronDown size={13} strokeWidth={2.5} aria-hidden="true" />

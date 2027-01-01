@@ -134,7 +134,7 @@ class HostingImprovements(unittest.TestCase):
             pc.current_performance_request(person, "GET", "status")
         pc._request_json.assert_called_once()
 
-    def test_only_self_check_can_autosync_and_backfill_prior_dates(self):
+    def test_only_self_check_queues_yesterday_and_ignores_prior_dates(self):
         srv = self.server()
         client = srv.platform_client
         client._user = dict(id=101, username="synthetic", role="recruiter")
@@ -159,21 +159,26 @@ class HostingImprovements(unittest.TestCase):
         client.ingest_daily_performance = Mock(return_value={"ok": True})
         srv._published_jobs_date, srv._published_jobs_meta = today, {"ok":True}
         srv._daily_check_key = Mock(return_value=(today, client.operation_person_stamp()[0], "bound"))
-        client.boss_monthly_missing = Mock(return_value=[sorted(days)])
-        client.ingest_boss_monthly_missing = Mock(return_value={"ok":True,"saved_count":2,"existing_count":0})
+        client.boss_monthly_missing = Mock(return_value=[[yesterday]])
+        client.ingest_boss_monthly_missing = Mock(return_value={"ok":True,"saved_count":1,"existing_count":0})
         client.ingest_boss_history = Mock(side_effect=AssertionError("no upserts"))
         self.assertFalse(srv.schedule_background_yesterday_performance_sync(delay_seconds=0, force=True))
         srv._self_check_in_progress = 0
         self.assertTrue(srv._sync_self_check_history(threading.Event())["skipped"])
         srv.boss.collect_monthly_performance.assert_not_called()
         srv._self_check_in_progress = 1
+        srv._queue_monthly_batch = Mock(return_value=True)
         result = srv._sync_self_check_history(threading.Event())
-        self.assertTrue(result["uploaded"], result)
+        self.assertEqual(result["code"], "queued")
+        self.assertFalse(result["uploaded"])
+        self.assertEqual(client.boss_monthly_missing.call_args.args, (yesterday, yesterday))
         srv._self_check_in_progress = 0
         client.ingest_daily_performance.assert_not_called()
         client.ingest_boss_history.assert_not_called()
-        client.ingest_boss_monthly_missing.assert_called_once()
-        self.assertEqual([r["stat_date"] for r in client.ingest_boss_monthly_missing.call_args.args[0]["items"]], days)
+        client.ingest_boss_monthly_missing.assert_not_called()
+        srv._queue_monthly_batch.assert_called_once()
+        bodies = srv._queue_monthly_batch.call_args.args[1]
+        self.assertEqual([[r["stat_date"] for r in body["items"]] for body in bodies], [[yesterday]])
         self.assertFalse(srv.schedule_background_yesterday_performance_sync(delay_seconds=0))
         srv.boss.collect_monthly_performance.assert_called_once()
 
@@ -198,7 +203,7 @@ class HostingImprovements(unittest.TestCase):
         client.boss_monthly_missing = Mock(return_value=[["2026-12-29"]])
         clock = [100.]
         def slow(*args, **kwargs):
-            clock[0] += 64.219
+            clock[0] += 104.219
             return {}
         srv.boss.collect_monthly_performance = Mock(side_effect=slow)
         with srv._performance_sync_lock:
@@ -208,17 +213,18 @@ class HostingImprovements(unittest.TestCase):
         with patch("hosting_sidecar.server.time.monotonic", side_effect=lambda: clock[0]):
             result = srv._sync_self_check_history(threading.Event())
         self.assertEqual(result["code"], "monthly_timeout")
-        self.assertEqual(result["monthly_ms"], 64219)
+        self.assertEqual(result["monthly_ms"], 104219)
         srv.boss.collect_daily_performance.assert_not_called()
         srv._self_check_in_progress = 0
 
+    @patch("platform_client._china_today_iso", new=lambda: "2026-12-29")
     def test_monthly_cache_persists_only_for_successful_scope(self):
         srv = self.server()
         client = srv.platform_client
         client._user = dict(id=101, username="synthetic", role="recruiter")
         client._access_token = "fake"
         client._offline_mode = False
-        key = (_china_today_iso(), client.operation_person_stamp()[0], "scope-a")
+        key = ("2026-12-29", client.operation_person_stamp()[0], "scope-a")
         client.boss_monthly_day = Mock(return_value=None)
         srv._daily_check_key = Mock(return_value=key)
         srv._update_self_check_step = Mock()

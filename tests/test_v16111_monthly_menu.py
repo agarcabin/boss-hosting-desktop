@@ -159,6 +159,55 @@ class MonthlyMenuTests(TestCase):
         self.assertEqual(self.chosen, [self.option, self.aggregate])
         self.assertEqual(result["scopes"][1]["boss_job_id"], "ABC")
 
+    def historical(self, history=True):
+        return self.collect([{"title": "临时工普工", "monthly_history_only": history}],
+                            job_account=None, missing_dates=[[], ["2026-12-01"]])
+
+    def test_history_reads_closed_label_without_city_salary_or_badge(self):
+        self.option.CurrentName = ""
+        self.option.children = [_Node(be.CT_TEXT, name=t)
+                                for t in ("临时工普工(关闭)", "集", "温州", " (6000-7000元)")]
+        self.selected_text = "临时工普工（关闭）"
+        result = self.historical()
+        self.assertEqual(self.chosen, [self.option, self.aggregate])
+        self.assertEqual(result["scopes"], [{"boss_job_title": "临时工普工", "scope_index": 1,
+                                             "items": [{"stat_date": "2026-12-01", "value": 2}]}])
+
+    def test_history_does_not_require_status_in_header(self):
+        self.option.CurrentName = "临时工普工(已关闭)"
+        self.selected_text = "临时工普工"
+        self.assertEqual(len(self.historical()["scopes"]), 1)
+
+    def test_closed_job_unavailable_to_normal_read(self):
+        self.option.CurrentName = "临时工普工(关闭)"
+        self.assertFalse(self.historical(False)["scopes"])
+        self.assertFalse(self.chosen)
+
+    def test_history_no_attribution_if_header_stays_aggregate(self):
+        self.option.CurrentName = "临时工普工(关闭)"
+        self.selected_text = "全部职位"
+        result = self.historical()
+        self.assertFalse(result["scopes"])
+        self.assertEqual(result["skip_reasons"], {"unverified_table": 1})
+
+    def test_history_checks_clipped_duplicate_before_selecting(self):
+        self.option.CurrentName = "临时工普工(关闭)"
+        other = self.row("临时工普工（关闭）")
+        other.CurrentBoundingRectangle["y"] = 430
+        self.menu.children.append(other)
+        result = self.historical()
+        self.assertEqual(result["skip_reasons"], {"option_duplicate_title": 1})
+        self.assertFalse(self.chosen)
+
+    def test_history_reuses_open_popup_after_interruption(self):
+        self.option.CurrentName = "临时工普工(关闭)"
+        self.opened = self.now
+        with patch.object(be, "_monthly_anchored_popup",
+                          side_effect=lambda *args: self.menu if self.opened is not None else None):
+            self.assertEqual(len(self.historical()["scopes"]), 1)
+        self.assertEqual(self.triggers, 1)
+        self.assertEqual(self.chosen, [self.option, self.aggregate])
+
     def test_cancel_during_load_never_clicks_a_job(self):
         self.delay = .22
         self.collect(cancel=lambda: self.now > .42)

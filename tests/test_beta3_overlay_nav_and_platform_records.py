@@ -376,7 +376,8 @@ class Beta3HistoryAndPlatformRecordsTests(unittest.TestCase):
                     }],
                 }],
             }
-            server._save_monthly_backfill(monthly, person, "2026-12-18")
+            with patch("platform_client._china_today_iso", return_value="2026-12-18"):
+                server._save_monthly_backfill(monthly, person, "2026-12-18")
             self.assertFalse(any("boss_history_account_unverified" in m for _, _, m in logs))
             server.platform_client.ingest_boss_history.assert_not_called()
             server.platform_client.ingest_boss_monthly_missing.assert_called_once()

@@ -1691,7 +1691,8 @@ class ElectronAutoReplyController:
             self._sleep(.25)
             self.boss.detect_state(ax_timeout_s=.4)
 
-    def _emit_queue_event(self, *, pending_count: int = 0, candidate_label: str | None = None) -> None:
+    def _emit_queue_event(self, *, pending_count: int = 0, candidate_label: str | None = None,
+                          notice_skipped: bool = False) -> None:
         with self._state_lock:
             self._active_candidate_label = candidate_label
             self._health_pending = max(0, int(pending_count))
@@ -1715,6 +1716,7 @@ class ElectronAutoReplyController:
                         "stop_reason": stop_reason,
                         "stats": stats_copy,
                         "last_activity": last_act,
+                        "notice_skipped": notice_skipped,
                     },
                 )
             except Exception:
@@ -4331,6 +4333,7 @@ class ElectronAutoReplyController:
             }
 
         if _notice_at_end(dialog) and (force or last_kind != "contact_exchange"):
+            log_request(ok=False, reason="system_notice")
             return {"ok": True, "action": "skipped", "reason": "system_notice"}
         question = extract_latest_candidate_question(clean_messages, allow_fallback=force)
         last_text_role = clean_messages[-1].get("role") if clean_messages else None
@@ -6143,7 +6146,8 @@ class ElectronAutoReplyController:
                         targets.insert(idx+1, {**follow, "_pane_turn": new_turn})
                         selected_detected += 1
 
-            self._emit_queue_event(pending_count=0, candidate_label=None)
+            self._emit_queue_event(pending_count=0, candidate_label=None,
+                                   notice_skipped=bool(outcomes and outcomes[-1].get("reason") == "system_notice"))
             # On a partial screen the sum of per-thread message counts can
             # accidentally equal the number of unread threads across all pages.
             retained_badge = 0

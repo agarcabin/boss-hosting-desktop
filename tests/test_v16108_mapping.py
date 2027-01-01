@@ -41,6 +41,106 @@ class Mapping108(TestCase):
     def save(self, *items):
         return self.srv._rpc_platform_job_configs_save({"items": list(items)})
 
+    def test_platform_label_upgrade_allows_quota_save_and_keeps_receipts(self):
+        c, s = self.client, self.srv
+        c._user.update(display_name="示例用户")
+        s._published_jobs_meta.update(account_label="示例用户", boss_account_id=None, partial=True)
+        row = config(self.job, auto_greet=True, greet_target=20)
+        title = self.job["title"]
+        legacy = dict(row, boss_account_label="当前BOSS账号", boss_original_title=title)
+        c._daily_mappings = {title: legacy}
+        account = s._quota_account()
+        key = s._quota_job(account, "cloud:22", title)
+        s.greeting_quotas.set_target(account, key, 20)
+        token, reason = s.greeting_quotas.reserve(account, key, "synthetic")
+        self.assertIsNone(reason)
+        s.greeting_quotas.resolve(account, token, "sent")
+        c._daily_mappings["account:duplicate"] = dict(legacy, boss_account_label="示例用户")
+        snap = self.save(row)
+        self.assertTrue(snap["mapping_check"]["ok"])
+        self.assertEqual(len(c.daily_mappings_list()), 1)
+        self.assertEqual(s._quota_job(account, "cloud:22", title), key)
+        self.assertEqual(s.greeting_quotas.snapshot(account, key)["completed"], 1)
+        self.assertEqual(len(s._selected_hosting_jobs([row])), 1)
+        self.assertTrue(s._save_job_configs_internal([row])["mapping_check"]["ok"])
+
+    def test_legacy_title_only_and_other_owner_are_isolated(self):
+        c, s = self.client, self.srv
+        c._user.update(display_name="示例用户")
+        s._published_jobs_meta.update(account_label="示例用户", boss_account_id=None)
+        self.job.update(key="boss:one", boss_job_id=None)
+        row = config(self.job, auto_greet=True, greet_target=8)
+        title = self.job["title"]
+        c._daily_mappings = {title: dict(row, boss_account_label="当前BOSS账号"),
+                              "other": dict(row, boss_account_label="其他用户", boss_account_id="other")}
+        self.assertTrue(self.save(row)["mapping_check"]["ok"])
+        self.assertEqual({r["boss_account_label"] for r in c.daily_mappings_list()}, {"示例用户", "其他用户"})
+        self.assertEqual(s._quota_mapping("cloud:22", title)["boss_account_label"], "示例用户")
+        with self.assertRaisesRegex(protocol.ProtocolError, "quota_job_mapping_unavailable"):
+            s._quota_mapping("cloud:99", title)
+
+    def test_partial_month_with_eleven_upgraded_bindings_starts_dry_run(self):
+        c, s = self.client, self.srv
+        self.assertFalse(s._should_run_loop)
+        s._published_jobs_meta.update(account_label=c.user["display_name"], boss_account_id=None,
+                                      partial=True, platform_scoped=True)
+        s._published_jobs = [card(f"模拟岗位{i}", f"pub{i}") for i in range(12)]
+        rows = [config(j, auto_greet=True, greet_target=3, job_id=100+i, cloud_job_id=100+i)
+                for i, j in enumerate(s._published_jobs)]
+        for i, row in enumerate(rows[:11]):
+            title = row["boss_published_title"]
+            c._daily_mappings[title] = dict(row, boss_account_label="当前BOSS账号", boss_original_title=title)
+            c._daily_mappings[f"account:{i}"] = dict(row, boss_account_label=c.user["display_name"])
+        s._self_check_state.update(ok=True, complete=False, running=False,
+            items=[dict(id="monthly_data", status="passed", monthly_outcome="partial")])
+        s.boss.read_current_recommend_job_title = Mock(return_value="")
+        s._startup_wordbook = Mock(return_value={"job_id": 100, "job_title": "模拟岗位0",
+            "cache_path": str(next(s.provider.configs_root.rglob("*.md")))})
+        snap = self.save(*rows)
+        self.assertEqual(len(c.daily_mappings_list()), 12)
+        self.assertEqual(snap["mapping_check"]["checked"], 12)
+        self.assertTrue(snap["mapping_check"]["ok"])
+        result = s._rpc_run_start({"job_configs": rows, "dry_run": True})
+        self.assertEqual(result["phase"], "running")
+        self.assertEqual(result["target_count"], 36)
+        c._request_json.assert_not_called()
+
+    def test_four_greetings_and_twelve_replies_with_shared_cloud_job(self):
+        c, s = self.client, self.srv
+        self.assertFalse(s._should_run_loop)
+        s._published_jobs_meta.update(account_label=c.user["display_name"], boss_account_id=None,
+                                      partial=True, platform_scoped=True)
+        s._published_jobs = [dict(title=f"模拟岗位{i}", key=f"boss:{i}", boss_job_id=None, status="active")
+                             for i in range(12)]
+        rows = [config(j, auto_greet=i < 4, auto_reply=True, auto_followup=True,
+                       greet_target=75 if i < 4 else 0, job_id=100+(i%11), cloud_job_id=100+(i%11))
+                for i, j in enumerate(s._published_jobs)]
+        s._self_check_state.update(ok=True, complete=True, running=False,
+            items=[dict(id="monthly_data", status="passed", monthly_outcome="cached")])
+        s.boss.read_current_recommend_job_title = Mock(return_value="")
+        s._startup_wordbook = Mock(return_value={"job_id": 100, "job_title": "模拟岗位0",
+            "cache_path": str(next(s.provider.configs_root.rglob("*.md")))})
+        snap = self.save(*rows)
+        self.assertEqual(len(c.daily_mappings_list()), 12)
+        self.assertEqual(snap["mapping_check"]["checked"], 12)
+        self.assertTrue(snap["mapping_check"]["ok"])
+        result = s.dispatch("run.start", {"job_configs": rows, "dry_run": True})
+        self.assertEqual(result["phase"], "running")
+        self.assertEqual(result["target_count"], 300)
+        c._request_json.assert_not_called()
+
+
+    def test_start_failure_logged_without_private_payload(self):
+        s = self.srv
+        err = protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title", {"message": "private-title"})
+        with patch.object(s, "_dispatch_for_client", side_effect=[err, ValueError("private-value")]):
+            for method in ("platform.job_configs.save", "run.start"):
+                s._execute_and_write_rpc(Mock(), 7, method, {}, desktop_wire=True)
+        text = s._feedback_snapshot()[1]
+        self.assertIn("method=platform.job_configs.save reason=ambiguous_boss_job_title", text)
+        self.assertIn("method=run.start reason=ValueError", text)
+        self.assertNotIn("private-", text)
+
     def test_last_verified_inventory_is_not_a_runnable_snapshot(self):
         c = self.client
         c._bind_mapping_owner(c.base_url, c._user, "demo")
@@ -111,6 +211,18 @@ class Mapping108(TestCase):
         self.assertEqual(srv._selected_hosting_jobs([config(self.job)]), [])
         srv._published_jobs_meta.update(ok=False, boss_account_id="other")
         self.assertEqual(srv._selected_hosting_jobs([config(self.job)]), [])
+
+    def test_previous_scan_freezes_mapped_status_before_refresh(self):
+        c = self.client
+        c._bind_mapping_owner(c.base_url, c._user, "demo")
+        self.save(config(self.job))
+        meta = self.srv._published_jobs_meta
+        previous = c.previous_job_list(meta, c.operation_person_stamp())
+        self.assertTrue(previous["items"][0]["mapped"])
+        self.assertIsNone(c.previous_job_list(meta, ("other", 5)))
+        self.assertIsNone(c.previous_job_list(dict(meta, boss_account_id="other"), c.operation_person_stamp()))
+        self.srv._remember_scanned_cards([card("新增检测员", "j2")], meta, c.operation_person_stamp())
+        self.assertNotEqual(previous["items"][0]["title"], "新增检测员")
 
     def test_inventory_owner_scope_deletion_and_legacy_import(self):
         c = self.client

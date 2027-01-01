@@ -5739,6 +5739,11 @@ def _extract_data_recruit_dropdown_elements(
                 and (any(c.isdigit() for c in child_texts[-1]) or child_texts[-1] == "面议")
                 and not is_closed_job_title(cand) and not _NON_OPEN_JOB_TITLE_TAG_RE.search(cand)):
             cand = " ".join(child_texts[:-2])
+        # Historical monthly options expose e.g. ["普工(关闭)", "集", "温州",
+        # " (6000-7000元)"]. Keep the status for parsing, not the metadata.
+        if (include_closed and child_texts and is_closed_job_title(child_texts[0])
+                and (not name or name.startswith(child_texts[0]))):
+            cand = child_texts[0]
         parsed = parse_boss_job_dropdown_option(
             cand,
             child_texts if name else None,
@@ -15048,13 +15053,18 @@ class BossElectronAdapter:
                 return _overview_filter(doc, walker, date_filter=False) if doc is not None else None
 
         month = last[:7]
+        # Finish small gaps first on slow machines. Keep the original scope indexes
+        # for both the UIA table checks and the upload batches.
+        order = sorted((i for i in range(1, len(targets)) if targets[i]),
+                       key=lambda i: (bool(jobs[i - 1].get("monthly_history_only")), len(targets[i]))) if incremental else []
+        following_scope = dict(zip([0, *order], order))
 
         def row_days(scope_index):
             if not incremental:
                 return None
             # Include the next requested dates in the current baseline so
             # reused tables can prove a change without a second full read.
-            following = next((days for days in targets[scope_index + 1:] if days), set())
+            following = targets[following_scope[scope_index]] if scope_index in following_scope else set()
             days = targets[scope_index] | following
             return {int(d[-2:]) for d in days} if len(days) < closed_days else None
 
@@ -15070,8 +15080,11 @@ class BossElectronAdapter:
                     return None
                 current = _overview_filter(doc, walker, date_filter=False)
                 selected = _overview_filter_label(current, walker) if current is not None else ""
-                expected, expected_id = scope if isinstance(scope, tuple) else (scope, "")
-                if not selected or (expected is not None and _monthly_scope_key(selected) != _monthly_scope_key(expected)):
+                expected, expected_id, closed_option = scope if isinstance(scope, tuple) else (scope, "", False)
+                # Some clients retain "(关闭)" on the selected label. Only a
+                # verified historical selection can accept that suffix.
+                actual = clean_boss_job_title(selected)[0] if closed_option and is_closed_job_title(selected) else selected
+                if not selected or (expected is not None and _monthly_scope_key(actual) != _monthly_scope_key(expected)):
                     return None
                 if expected_id:
                     selected_id = _JOB_ID_RE.fullmatch(_element_automation_id(current))
@@ -15143,9 +15156,15 @@ class BossElectronAdapter:
             # the previous UIA element. Save its identity before dispatch.
             selector_rect = _element_bounds(trigger)
             selector_label = _overview_filter_label(trigger, walker) if trigger is not None else ""
-            if not click(trigger):
-                return None
-            stats["menu_opens"] += 1
+            history = bool(incremental and job and job.get("monthly_history_only"))
+            # An interrupted read can leave this exact dropdown open. Clicking
+            # the selector again would close it and start an empty-menu loop.
+            with uia_observation(self) as tree:
+                already_open = _monthly_anchored_popup(tree, trigger, walker, selector_rect) is not None
+            if not already_open:
+                if not click(trigger):
+                    return None
+                stats["menu_opens"] += 1
 
             def menu_wait(delay):
                 if blocked or (cancel and cancel()) or jobs_expired():
@@ -15168,7 +15187,20 @@ class BossElectronAdapter:
                         return None, None
                     menu = menus[0] if menus else None
                     root = menu if menu is not None else doc
-                    pairs = _extract_data_recruit_dropdown_elements(root, walker=walker, keep_duplicates=True)
+                    # Only historical requests may select inactive rows. Inspect
+                    # clipped siblings too so two identical closed titles cannot
+                    # be mistaken for one just because one is offscreen.
+                    pairs = _extract_data_recruit_dropdown_elements(
+                        root, walker=walker, keep_duplicates=True,
+                        include_closed=history or (job is None and not discovery),
+                        include_offscreen=history)
+                    if history:
+                        pairs = [p for p in pairs if p[0]["status"] in ("active", "inactive")]
+                        _, reason = _monthly_option(job, pairs)
+                        if reason in ("option_duplicate_title", "option_duplicate_id", "option_id_conflict"):
+                            option_reason = reason
+                            return None, menu
+                        pairs = [p for p in pairs if not _element_is_offscreen(p[1])]
                     if menu is None and pairs and callable(getattr(walker, "GetParentElement", None)):
                         # Classless Chromium menus expose the *full* list including clipped
                         # rows. Only its enclosing viewport, anchored to the selector that
@@ -15340,7 +15372,10 @@ class BossElectronAdapter:
                         popup = tree.bind(menu) if tree is not None and hasattr(menu, "BuildUpdatedCache") else menu
                         if job is not None:
                             options = _extract_data_recruit_dropdown_elements(
-                                popup, walker=walker, keep_duplicates=True, include_offscreen=True)
+                                popup, walker=walker, keep_duplicates=True, include_offscreen=True,
+                                include_closed=history)
+                            if history:
+                                options = [p for p in options if p[0]["status"] in ("active", "inactive")]
                             target_row, _ = _monthly_option(job, options)
                             target_node = target_row[1] if target_row else None
                         else:
@@ -15526,7 +15561,7 @@ class BossElectronAdapter:
                 elif click(node, doc, *((menu,) if menu is not None else ())):
                     if job is None:
                         return scope
-                    return item["title"], _monthly_job_id(job) or item_id
+                    return item["title"], _monthly_job_id(job) or item_id, history and item.get("status") == "inactive"
                 else:
                     option_reason = "option_click_unavailable"
             if not jobs_expired() and (menu is not None or option_reason not in (
@@ -15608,7 +15643,7 @@ class BossElectronAdapter:
             if not incremental:
                 stats["scopes_requested"] = len(jobs) + 1
                 stats["dates_requested"] = (len(jobs) + 1) * (closed_days)
-            requested = [i for i in range(len(jobs)) if not incremental or targets[i + 1]]
+            requested = [i - 1 for i in order] if incremental else list(range(len(jobs)))
             for position, index in enumerate(requested):
                 if blocked:
                     break
@@ -21959,7 +21994,7 @@ def extract_current_chat_dialog(
             if (not {"item-friend", "item-myself"}.intersection(all_cls)
                     and re.fullmatch(
                         r"(?:该职位[是为]集招职位[，,]?回复需消耗沟通权益[。.]?)?"
-                        r"(?:该牛人通过企业VIP曝光职位(?:对|向)您发起(?:沟通|咨询|招呼|求职|会话)[，,。]?)?"
+                        r"(?:该牛人通过企业VIP曝光职位(?:对您开聊|(?:对|向)您发起(?:沟通|咨询|招呼|求职|会话))[，,。]?)?"
                         r"(?:使用)?企业VIP回复[，,]?本条消息不消耗权益[。.]?",
                         re.sub(r"\s+", "", body), re.I)):
                 continue

@@ -902,9 +902,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '1.6.127',
+        app_version: '1.6.133',
         release_channel: 'stable',
-        sidecar_version: '1.6.127',
+        sidecar_version: '1.6.133',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -2202,7 +2202,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '1.6.127',
+        current_version: '1.6.133',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -2226,18 +2226,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '1.6.127',
+        current_version: '1.6.133',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '1.6.127',
+        latest_version: '1.6.133',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v1.6.127（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v1.6.133（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -2245,12 +2245,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '1.6.127',
+        current_version: '1.6.133',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '1.6.127',
+        latest_version: '1.6.133',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -2260,7 +2260,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '1.6.127',
+        version: '1.6.133',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -2278,7 +2278,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '1.6.127',
+        app_version: '1.6.133',
         release_channel: 'stable',
         pending_count: 0,
         online_ready: true,
@@ -3397,7 +3397,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '1.6.127',
+      app_version: '1.6.133',
       release_channel: 'stable',
       sidecar_connected: true,
       legacy_conflicts: [],

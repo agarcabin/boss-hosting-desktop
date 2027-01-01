@@ -513,6 +513,8 @@ export function HostingTab({
   const hostingSession = busyAction === 'start' || busyAction === 'force_start' || isActiveRun
     || runStatus.phase === 'stopping' || Boolean(scheduleStatus?.armed)
     || (runStatus.phase === 'error' && !!(runStatus.active_alert || runStatus.run_id));
+  const canStopHosting = isActiveRun || Boolean(scheduleStatus?.armed)
+    || (runStatus.phase === 'error' && !!(runStatus.active_alert || runStatus.run_id));
   const mappingLocked = hostingSession || stopping;
   const hudSession = useRef(false);
   useEffect(() => {
@@ -1081,6 +1083,7 @@ export function HostingTab({
     const checkId = crypto.randomUUID();
     const revision = stopRevision.current;
     activeCheckRef.current = checkId;
+    startupSession.noteCheckStart();
     if (collapseTimerRef.current !== null) {
       window.clearTimeout(collapseTimerRef.current);
       collapseTimerRef.current = null;
@@ -1249,6 +1252,26 @@ export function HostingTab({
     startupSelfCheckStarted.current = true;
     void handleSelfCheck(true);
   }, [startupSelfCheckStarted, isPlatformOnline, isGuestOnline, isActiveRun, busyAction]);
+
+  // A desktop left open overnight does not go through the login check again.
+  // Share the same guard with manual checks and resume after a suspended timer.
+  const monthCheck = useRef<() => void>(() => {});
+  useLayoutEffect(() => {
+    monthCheck.current = () => {
+      if (!isPlatformOnline || isGuestOnline || mappingLocked || scheduleSaving || busyAction !== null ||
+          isSelfCheckRunning || activeCheckRef.current || !startupSession.previousMonthDue()) return;
+      void handleSelfCheck();
+    };
+  });
+  useEffect(() => {
+    const tick = () => monthCheck.current();
+    const timer = window.setInterval(tick, 60_000);
+    window.addEventListener('focus', tick);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', tick);
+    };
+  }, []);
 
   const handleDownloadUpdate = async () => {
     setBusyAction('update_download');
@@ -1754,8 +1777,7 @@ export function HostingTab({
   };
 
   const handleStop = async () => {
-    if (stopping) return;
-    const closeManualHud = !hostingSession && hudVisible;
+    if (stopping || !canStopHosting) return;
     ++stopRevision.current;
     const check = latestBackendSelfCheckRef.current;
     if (activeCheckRef.current && check) {
@@ -1781,8 +1803,6 @@ export function HostingTab({
       if (next.code === 'termination_failed') {
         onNotify('终止未完成，请检查托管状态和日志', 'error');
       } else {
-        // Stop can also be pressed in idle with a manually opened HUD.
-        if (closeManualHud) void onToggleHudBar?.(false);
         onNotify('托管已终止，当前进度已保留', 'info');
       }
     } catch (err) {
@@ -2592,6 +2612,15 @@ export function HostingTab({
                       {item.detail}
                     </div>
                   )}
+                  {item.id === 'monthly_data' && item.monthly_outcome === 'partial' && !isSelfCheckRunning && (
+                    <div className="selfcheck-row__actions">
+                      <button type="button" className="btn btn-secondary btn-xs"
+                        disabled={bossNavigationDisabled || mappingLocked}
+                        onClick={() => void handleSelfCheck()}>
+                        <RefreshCw size={12} /> 重新自检补采月报
+                      </button>
+                    </div>
+                  )}
                   {item.id === 'xiaoba' && item.status === 'failed' && (
                     <div className="selfcheck-row__actions">{reminderRetry}</div>
                   )}
@@ -2608,7 +2637,7 @@ export function HostingTab({
                 {pendingCheck.scope_unverified ? '请重新登录平台后自检。' :
                   pendingCheck.jobs_partial ? '还有岗位未读取，可刷新本地岗位。月报进度请查看「月报数据」。' :
                   pendingCheck.monthly_outcome === 'queued' ? '月报正在后台上传，可继续使用托管。' :
-                  pendingCheck.monthly_outcome === 'partial' ? '月报汇总已同步，部分岗位明细不完整。' :
+                  pendingCheck.monthly_outcome === 'partial' ? '可先启动托管，空闲时再自检补采月报。' :
                   '请查看上方自检明细，仍可使用托管。'}
               </div>
             )}
@@ -3147,8 +3176,8 @@ export function HostingTab({
 
             <button
               type="button"
-              className="btn btn-danger"
-              disabled={stopping}
+              className="btn btn-danger hosting-stop"
+              disabled={!canStopHosting || stopping}
               onClick={() => void handleStop()}
             >
               <Square size={13} />

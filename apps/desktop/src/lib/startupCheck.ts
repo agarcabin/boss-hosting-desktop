@@ -38,12 +38,23 @@ export type StartupData = Pick<SelfCheckResult, 'selector_catalog' | 'daily_mapp
 // invalidates only the old catalog, while a mapping edit invalidates its configs too.
 export class StartupSession {
   private epoch = 0;
+  private lastCheckDay = '';
+
+  noteCheckStart(now = new Date()) {
+    this.lastCheckDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(now);
+  }
+
+  previousMonthDue(now = new Date()) {
+    const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(now);
+    return Boolean(this.lastCheckDay && day.endsWith('-01') && this.lastCheckDay < day);
+  }
   private catalog = 0;
   private mappings = 0;
   marks?: LoginMilestones;
 
   reset(marks?: LoginMilestones) {
     this.epoch++;
+    this.lastCheckDay = '';
     this.marks = marks;
   }
 

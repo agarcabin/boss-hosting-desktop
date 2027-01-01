@@ -44,7 +44,7 @@ class BossHistoryTests(unittest.TestCase):
         rows[-1].pop("exchanged_wechat")
         self.assertFalse(_monthly_zero_tail(rows, "2026-12-23"))
 
-    def test_history_requires_calendar_coverage_and_upload_receipt(self):
+    def test_history_requires_yesterday_and_upload_receipt(self):
         server = Mock()
         server._save_boss_history.return_value = True
         rows = [{"stat_date": f"2026-12-{day:02d}", **dict.fromkeys(MONTHLY_METRIC_COLUMNS.values(), 0)}
@@ -52,9 +52,10 @@ class BossHistoryTests(unittest.TestCase):
         def save(items):
             return SidecarServer._save_monthly_backfill(
                 server, {"scopes": [{"items": items}]}, ("synthetic", 1), "2026-12-24")
-        self.assertFalse(save(rows[-1:]))
+        self.assertTrue(save(rows[-1:]))
         self.assertFalse(save(rows[:-1]))
         self.assertTrue(save(rows))
+        self.assertEqual(server._save_boss_history.call_args.args[1]["items"], rows[-1:])
         self.assertTrue(SidecarServer._save_monthly_backfill(
             server, {"scopes": [{"items": rows}], "skipped_count": 5}, ("synthetic", 1), "2026-12-24"))
         server._save_boss_history.return_value = False

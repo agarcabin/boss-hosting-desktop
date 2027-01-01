@@ -1,4 +1,4 @@
-"""Read only missing closed BOSS days. Never infer a zero or overwrite an existing row."""
+"""Read only yesterday's missing BOSS data (Beijing time). Never infer a zero or overwrite an existing row."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import threading
 import time
 import uuid
+from datetime import date, timedelta
 from collections import Counter
 from contextlib import contextmanager
 
@@ -127,16 +128,31 @@ def _lookup(client, person, account, scopes, first, last, deadline):
         scopes=scopes, expected_person=person, deadline=deadline)
 
 
+def _yesterday(today):
+    return (date.fromisoformat(today) - timedelta(days=1)).isoformat()
+
+
+def _yesterday_gaps(client, person, account, scopes, day, deadline):
+    groups = _lookup(client, person, account, scopes, day, day, deadline)
+    if (not isinstance(groups, list) or len(groups) != len(scopes)
+            or any(group not in ([], [day]) for group in groups)):
+        raise ValueError("invalid_yesterday_gaps")
+    return groups
+
+
 def retry_pending(client, person, body, *, deadline=None):
-    """Older pending files also contain previously synced rows. Reconcile on every retry."""
+    """Recheck old multi-day files without widening the current collection window."""
     try:
-        dates = [r["stat_date"] for r in body["items"]]
-        scope = {k: body[k] for k in ("boss_job_title", "boss_job_id") if body.get(k)}
-        gaps, = _lookup(client, person, body, [scope], min(dates), max(dates), deadline)
-        if person != client.operation_person_stamp():
-            return {"ok": False, "code": "performance_owner_changed"}
-        items = [r for r in body["items"] if r["stat_date"] in gaps]
+        today = platform_client._china_today_iso()
+        day = _yesterday(today)
+        items = [r for r in body["items"] if r["stat_date"] == day]
         if not items:
+            return {"ok": True, "code": "outside_window", "saved_count": 0, "existing_count": 0}
+        scope = {k: body[k] for k in ("boss_job_title", "boss_job_id") if body.get(k)}
+        gaps, = _yesterday_gaps(client, person, body, [scope], day, deadline)
+        if person != client.operation_person_stamp() or today != platform_client._china_today_iso():
+            return {"ok": False, "code": "performance_owner_changed"}
+        if not gaps:
             return {"ok": True, "code": "monthly_current", "saved_count": 0, "existing_count": 0}
         return client.ingest_boss_monthly_missing({**body, "items": items}, expected_person=person,
                                                   deadline=deadline)
@@ -234,24 +250,22 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
             return finish("jobs_unverified")
     except ValueError:
         return finish("jobs_unverified")
-    first = yesterday[:8] + "01"
-    days = int(yesterday[-2:])
+    if yesterday != _yesterday(today):
+        return finish("scope_changed")
     try:
-        gaps = _lookup(client, person, account, scopes, first, yesterday, min(deadline, time.monotonic() + 4))
+        gaps = _yesterday_gaps(client, person, account, scopes, yesterday, min(deadline, time.monotonic() + 4))
     except (ValueError, OSError, platform_client.PlatformClientError):
         stats["query_ms"] = round((time.monotonic() - started) * 1000)
         return finish("scope_changed" if stale() else "missing_query_failed")
     stats["query_ms"] = round((time.monotonic() - started) * 1000)
     if stale():
         return finish("scope_changed")
-    if not isinstance(gaps, list) or len(gaps) != len(scopes) or not all(isinstance(g, list) for g in gaps):
-        return finish("missing_query_failed")
     original = [frozenset(s) for s in gaps]
     pending = [set(s) for s in gaps]
     required.update(i for i in range(1, len(pending)) if pending[i])
     stats.update(missing=sum(map(len, gaps)), requested_scopes=sum(bool(g) for g in gaps))
     stats["remaining"] = stats["missing"]
-    result["history_days"] = days - len(pending[0])
+    result["history_days"] = int(not pending[0])
     if not stats["missing"]:
         if key != server._daily_check_key() or person != client.operation_person_stamp() or cancelled(check_budget=False):
             return finish("scope_changed")
@@ -268,14 +282,11 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
                 return finish("scope_changed")
             query_start = time.monotonic()
             try:
-                fresh = _lookup(client, person, account, scopes, first, yesterday, min(deadline, query_start + 4))
+                fresh = _yesterday_gaps(client, person, account, scopes, yesterday, min(deadline, query_start + 4))
             except (ValueError, OSError, platform_client.PlatformClientError):
                 break
             finally:
                 stats["query_ms"] += round((time.monotonic() - query_start) * 1000)
-            if (not isinstance(fresh, list) or len(fresh) != len(scopes)
-                    or not all(isinstance(group, list) for group in fresh)):
-                break
             if stale() or key != server._daily_check_key():
                 return finish("scope_changed")
             for i in required:
@@ -293,8 +304,8 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
                 return finish("scope_changed")
             if in_check:
                 server._update_self_check_step("monthly_data", status="running",
-                    detail=(f"正在补采 {len(retried)} 个岗位的缺失明细…" if attempt else
-                            f"需补 {stats['missing']} 条月报，正在读取缺失日期…"))
+                    detail=(f"正在补采昨日 {len(retried)} 个岗位的缺失明细…" if attempt else
+                            f"正在读取昨日缺失的 {stats['missing']} 条数据…"))
             read_start = time.monotonic()
             with _monthly_viewport(server.boss):
                 raw = server.boss.collect_monthly_performance(
@@ -311,7 +322,8 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
                                   "menu_unverified", "wheel_unverified")}
             for reason, count in (raw.get("skip_reasons") or {}).items():
                 if reason in ("option_scroll_unverified", "option_click_unavailable", "option_not_found",
-                              "option_menu_empty", "missing_dates", "budget", "unverified_table",
+                              "option_menu_empty", "option_duplicate_title", "option_duplicate_id",
+                              "option_id_conflict", "missing_dates", "budget", "unverified_table",
                               "ambiguous_title", "ambiguous_id", "read_error") and type(count) is int:
                     observations["skipped_" + reason] = count
             for name, value in observations.items():
@@ -396,11 +408,11 @@ def reconcile(server, *, person, today, yesterday, key, deadline, in_check, coll
         return finish("scope_changed")
     complete = not stats["remaining"]
     if queued:
-        result.update(collection_complete=complete, history_days=days-len(pending[0]),
+        result.update(collection_complete=complete, history_days=int(not pending[0]),
                       monthly_jobs_skipped=sum(map(bool, pending[1:])))
         return finish("queued" if complete else "queued_partial")
     result.update(ok=complete, monthly_synced=not pending[0], history_complete=complete,
-                  history_days=days-len(pending[0]), monthly_jobs_skipped=sum(map(bool, pending[1:])),
+                  history_days=int(not pending[0]), monthly_jobs_skipped=sum(map(bool, pending[1:])),
                   uploaded=complete and bool(stats["submitted"]))
     if complete:
         return finish("monthly_inserted")
@@ -481,6 +493,8 @@ class MonthlyOutbox:
                 self.log("warn", "startup", f"monthly queue_unreadable error={type(exc).__name__}")
                 continue
             saved = 0
+            target = _yesterday(platform_client._china_today_iso())
+            expired = any(row.get("stat_date") != target for body in batches for row in body["items"])
             for body in batches:
                 if client.operation_person_stamp() != person:
                     return
@@ -488,7 +502,13 @@ class MonthlyOutbox:
                 if not receipt.get("ok"):
                     self.log("warn", "startup", f"monthly upload deferred saved={saved}")
                     return
+                expired |= receipt.get("code") == "outside_window"
                 saved += receipt.get("saved_count", 0)
+            if expired:
+                # Keep the encrypted evidence outside the active queue. Never issue a false receipt.
+                path.rename(path.with_suffix(".expired"))
+                self.log("info", "startup", f"monthly upload expired inserted={saved}")
+                continue
             path.unlink(missing_ok=True)
             if self.on_confirm and item.get("ticket") and client.operation_person_stamp() == person:
                 self.on_confirm(person, item["ticket"])

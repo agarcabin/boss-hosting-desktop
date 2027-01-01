@@ -50,6 +50,16 @@ class YesterdayCheck(unittest.TestCase):
         self.c._request_json.assert_called_once()
         self.s._sync_self_check_history.assert_not_called()
 
+    def test_platform_first_checks_full_month_despite_daily_cache_and_no_open_jobs(self):
+        self.key = (*self.key[:2], "platform-session:fixture")
+        self.s._sync_self_check_history.return_value = dict(code="monthly_current", incremental=True,
+            history_days=31, monthly_synced=True, history_complete=True)
+        result = self.check(dict(uploaded=True, server_stat_date="2026-12-31"))
+        self.s._sync_self_check_history.assert_called_once_with(self.cancel, self.key)
+        self.assertEqual(result["code"], "monthly_current")
+        self.c._request_json.assert_not_called()
+        self.assertIn("2026-12", self.s._update_self_check_step.call_args.kwargs["detail"])
+
     def test_native_owner_and_observed_label(self):
         self.key = (*self.key[:2], "current-id")
         self.s._daily_check_key.return_value = self.key

@@ -1161,8 +1161,11 @@ class SidecarServer:
         if not step or step.get("monthly_outcome") != "queued":
             return False
         count, partial = state.pop("monthly_receipt")
+        period = state.pop("monthly_period", "")
+        remaining = state.pop("monthly_remaining", "")
+        suffix = (remaining or "，仍有明细待补采") if partial else "，同步完成"
         step.update(monthly_outcome="partial" if partial else "complete",
-                    detail=f"平台已确认 {count} 条月报" + ("，仍有明细待补采" if partial else "，同步完成"))
+                    detail=period + f"平台已确认 {count} 条数据" + suffix)
         return True
 
     def _monthly_outbox(self):
@@ -1184,8 +1187,8 @@ class SidecarServer:
                 perf = {"code": "account_unverified", "uploaded": False}
                 detail = "请登录平台后重新自检"
             elif key and eligible and client.is_authenticated and not client.offline_mode and not client.is_guest:
-                # On day one, a live job list can reconcile the previous month as well.
-                first = key[0].endswith("-01") and not report.get("published_jobs")
+                # Only legacy daily-only callers lack a platform inventory on month boundaries.
+                first = key[0].endswith("-01") and not monthly_sync.platform_scope(key) and not report.get("published_jobs")
                 yesterday = (datetime.fromisoformat(key[0]).date() - timedelta(days=1)).isoformat()
                 prior = cached.get("monthly") or {}
                 if cancel.is_set() or platform_mod._china_today_iso() != key[0]:
@@ -1220,7 +1223,7 @@ class SidecarServer:
                 else:
                     outcome = "incomplete"
                     self._update_self_check_step("monthly_data", status="running",
-                        detail="正在读取昨日数据…" if first else "正在查询各岗位缺失日期…", boss_window=window)
+                        detail="正在核对昨日汇总和岗位明细…", boss_window=window)
                     self.log("info", "startup", "monthly begin mode=self_check")
                     self._monthly_reading.set()
                     try:
@@ -1235,7 +1238,7 @@ class SidecarServer:
                         self._daily_check_key() if complete and not cancel.is_set() else None)
                     if perf.get("code") in ("queued", "queued_partial"):
                         outcome = "queued"
-                        detail = f"已采集 {perf['queued']} 条月报，后台上传中"
+                        detail = f"已采集 {perf['queued']} 条昨日数据，后台上传中"
                         if not perf.get("summary_collected"):
                             detail += "，汇总待补采"
                         if perf.get("monthly_jobs_skipped"):
@@ -1245,15 +1248,15 @@ class SidecarServer:
                     elif complete and not cancel.is_set() and confirmed_key == key and client.operation_person_stamp()[0] == key[1]:
                         if partial:
                             outcome = "partial"
-                            detail = (f"汇总已齐，{perf['monthly_jobs_skipped']} 个岗位仍缺明细，下次只补缺失日期")
+                            detail = (f"汇总已齐，{perf['monthly_jobs_skipped']} 个岗位仍缺明细，今天可重新自检补采")
                         elif perf.get("code") == "monthly_current":
-                            outcome, detail = "cached", f"平台月报已齐，共 {perf['history_days']} 天，已跳过读取和上传"
+                            outcome, detail = "cached", "昨日数据已齐，已跳过读取和上传"
                         else:
                             outcome = "complete"
                             if first:
                                 perf = {**perf, "code": "daily_only", "monthly_synced": False, "history_complete": False}
                             detail = "本月暂无已结束日期，已同步昨日业绩" if first else (
-                                f"月报已补 {perf['inserted']} 条，共 {perf['history_days']} 天"
+                                f"昨日数据已补 {perf['inserted']} 条"
                                 if perf.get("incremental") else f"月报已同步 {perf.get('history_days', 0)} 天")
                             if not perf.get("incremental"):
                                 saved = self._daily_check_save(key, "monthly", {
@@ -1275,7 +1278,7 @@ class SidecarServer:
                                "account_unverified": "平台登录状态已变化",
                                "performance_busy": "其他业绩同步正在运行", "hosting_requested": "托管启动，月报已中断",
                                "scope_changed": "账号或日期已变化", "safety_alert": "检测到异常提示",
-                               "missing_query_failed": "平台缺失日期未核实，已跳过月报读取和上传",
+                               "missing_query_failed": "昨日数据缺口未核实，已跳过月报读取和上传",
                                "jobs_unverified": "月报岗位范围待核实",
                                "job_budget": "岗位核对超时"}.get(perf.get("code"), "月报未完整同步")
                         detail = why + "，下次自检重试"
@@ -1301,11 +1304,23 @@ class SidecarServer:
                  f"uploaded={bool(perf.get('submitted') and perf.get('inserted')) if perf.get('incremental') else bool(perf.get('uploaded') and not perf.get('daily_cached'))} "
                  f"skipped_jobs={perf.get('monthly_jobs_skipped', 0)} cached={bool(perf.get('daily_cached'))} "
                  f"elapsed_ms={elapsed}")
+        if key and perf.get("incremental"):
+            period = (datetime.fromisoformat(key[0]).date() - timedelta(days=1)).isoformat()
+            detail = f"{period} · {detail}"
         if outcome in ("complete", "incomplete", "partial", "queued") and not perf.get("daily_cached"):
             detail += f" · {elapsed / 1000:.1f} 秒"
         if outcome == "queued":
             with self._lock:
                 self._self_check_state["monthly_receipt"] = (perf["queued"], perf["code"] == "queued_partial")
+                if key and perf.get("incremental"):
+                    self._self_check_state["monthly_period"] = f"{period} · "
+                if perf.get("remaining"):
+                    jobs = perf.get("monthly_jobs_skipped", 0)
+                    scopes = ([f"{jobs} 个岗位"] if jobs else [])
+                    if not perf.get("summary_collected"):
+                        scopes.insert(0, "汇总")
+                    self._self_check_state["monthly_remaining"] = (
+                        f"，{'和'.join(scopes)}还缺 {perf['remaining']} 条。今天可重新自检补采，可继续托管")
         # Keep the optional step non-blocking for hosting. Show its sync result separately.
         self._update_self_check_step("monthly_data", status="passed", detail=detail,
                                      duration_ms=elapsed, boss_window=window, monthly_outcome=outcome)
@@ -1931,21 +1946,40 @@ class SidecarServer:
         *,
         desktop_wire: bool,
     ) -> None:
+        def record_failure(exc):
+            if method not in ("platform.job_configs.save", "run.start", "schedule.config.save"):
+                return
+            # The feedback file contains logs, not RPC responses. Never log raw exception data.
+            known = {
+                "boss_job_list_changed", "boss_account_changed", "ambiguous_boss_job_title",
+                "job_mapping_check_failed", "cloud_job_binding_required", "invalid_greet_target",
+                "quota_job_mapping_unavailable", "quota_account_unavailable", "greeting_target_changed",
+                "job_quota_reached", "no_hosting_action_selected", "run_already_active", "run_stopping",
+                "cloud_check_required", "guest_role_not_permitted", "greeting_receipt_pending",
+                "wordbook_not_found", "wordbook_empty", "session_changed", "job_id_or_profile_required",
+            }
+            code = str(exc.code) if isinstance(exc, platform_mod.PlatformClientError) else str(exc)
+            reason = code if code in known else type(exc).__name__
+            self.log("warn", "run", f"hosting_request_failed method={method} reason={reason}")
+
         try:
             result = self._dispatch_for_client(method, params, desktop_wire=desktop_wire)
             if req_id is not None:
                 conn.write_line(protocol.encode_message(protocol.make_response(req_id, result)))
         except protocol.ProtocolError as exc:
+            record_failure(exc)
             with contextlib.suppress(OSError, BrokenPipeError):
                 conn.write_line(
                     protocol.encode_message(protocol.make_error(req_id, exc.code, exc.message, exc.data))
                 )
         except FileNotFoundError as exc:
+            record_failure(exc)
             with contextlib.suppress(OSError, BrokenPipeError):
                 conn.write_line(
                     protocol.encode_message(protocol.make_error(req_id, protocol.NOT_FOUND, str(exc)))
                 )
         except platform_mod.PlatformClientError as exc:
+            record_failure(exc)
             err_code = protocol.AUTH_REQUIRED if exc.status_code == 401 else protocol.INTERNAL_ERROR
             with contextlib.suppress(OSError, BrokenPipeError):
                 conn.write_line(
@@ -1954,11 +1988,13 @@ class SidecarServer:
                     )
                 )
         except ValueError as exc:
+            record_failure(exc)
             with contextlib.suppress(OSError, BrokenPipeError):
                 conn.write_line(
                     protocol.encode_message(protocol.make_error(req_id, protocol.INVALID_PARAMS, str(exc)))
                 )
         except Exception as exc:
+            record_failure(exc)
             self._safe_auto_report(
                 trigger_stage=error_reporter_mod.infer_stage_from_rpc_method(
                     method if isinstance(method, str) else ""
@@ -2886,14 +2922,10 @@ class SidecarServer:
         today_iso = platform_mod._china_today_iso()
         yesterday = (datetime.fromisoformat(today_iso).date() - timedelta(days=1)).isoformat()
         target_date = requested_date or yesterday
-        try:
-            valid_date = datetime.strptime(target_date, "%Y-%m-%d").date().isoformat() == target_date
-        except ValueError:
-            valid_date = False
-        if not valid_date or target_date > yesterday:
+        if target_date != yesterday:
             return {
                 "ok": False, "synced": False, "uploaded": False, "stat_date": target_date,
-                "code": "performance_invalid_stat_date", "message": "回查日期必须为昨天或更早的日期",
+                "code": "performance_invalid_stat_date", "message": "仅采集北京时间昨天的数据",
             }
         self.current_performance.expire_lease()
         with self._lock:
@@ -2962,9 +2994,9 @@ class SidecarServer:
             self.log("info", "startup", f"monthly job={index}/{total} elapsed_ms={round((time.monotonic()-month_started)*1000)}")
             self._update_self_check_step(
                 "monthly_data", status="running",
-                detail=f"正在核对月报，岗位 {index}/{total}…",
+                detail=f"正在查找第 {index} 个岗位，共 {total} 个…",
             )
-            self._overlay_progress("self_check", f"月报 {index}/{total}",
+            self._overlay_progress("self_check", f"查找岗位 {index}/{total}",
                                    fraction=0.15 + 0.74 * (index - 1) / total,
                                    remaining_ms=max(1800, (total - index + 1) * 2300))
 
@@ -3003,7 +3035,7 @@ class SidecarServer:
         # An explicit daily-only collection remains available without a verified job list.
         # Automatic self-check must never fall back to scanning unrelated pages.
         if (backfill_monthly and allow_navigation and target_date == yesterday
-                and (not today_iso.endswith("-01") or (in_check and self._published_jobs))
+                and (not today_iso.endswith("-01") or (in_check and (platform_monthly or self._published_jobs)))
                 and (in_check or self._published_jobs_date == today_iso)):
             def on_yesterday(raw):
                 # Only verified metrics from the same session may update the local dashboard.
@@ -3023,7 +3055,7 @@ class SidecarServer:
                 progress=report_job, on_yesterday=on_yesterday,
                 enqueue=self._queue_monthly_batch if in_check else None)
             if delta["ok"]:
-                delta.update(synced=True, message="月报已补齐" if delta["submitted"] else "平台月报已齐")
+                delta.update(synced=True, message="昨日数据已补齐" if delta["submitted"] else "平台昨日数据已齐")
             return delta
 
         for attempt in range(2):
@@ -3032,7 +3064,9 @@ class SidecarServer:
                 # recalculate the Beijing date and collect once more before reporting a failure.
                 today_iso = platform_mod._china_today_iso()
                 yesterday = (datetime.fromisoformat(today_iso).date() - timedelta(days=1)).isoformat()
-                target_date = requested_date or yesterday
+                if requested_date and requested_date != yesterday:
+                    return stopped()
+                target_date = yesterday
             acquired_ui = self._boss_ui_lock.acquire(blocking=not non_blocking_ui_lock)
             if not acquired_ui:
                 return {
@@ -3235,17 +3269,7 @@ class SidecarServer:
         if clean and clean != "当前BOSS账号":
             return clean
         user = getattr(getattr(self, "platform_client", None), "user", None)
-        if isinstance(user, dict):
-            for key in ("display_name", "employee_name", "full_name", "username"):
-                val = str(user.get(key) or "").strip()
-                if val:
-                    return val[:64]
-            uid = user.get("id")
-            if isinstance(uid, int) and not isinstance(uid, bool):
-                return f"platform:{uid}"
-            if isinstance(uid, str) and uid.strip():
-                return f"platform:{uid.strip()}"[:64]
-        return "当前BOSS账号"
+        return platform_mod.platform_job_label(user)
 
     def _rpc_boss_performance_sync_status(self, _params: dict[str, Any]) -> dict[str, Any]:
         origin = self.operation_counts.observe()
@@ -3481,7 +3505,8 @@ class SidecarServer:
                           if kind == "monthly" else
                           self.platform_client.ingest_boss_history(kind, cached_body, expected_person=person))
                 if upload.get("ok"):
-                    uploaded += 1
+                    if upload.get("code") != "outside_window":
+                        uploaded += 1
                     with contextlib.suppress(OSError):
                         pending_path.unlink(missing_ok=True)
                 else:
@@ -3566,22 +3591,19 @@ class SidecarServer:
             body["items"] = [
                 {key: row[key] for key in ("stat_date", *MONTHLY_METRIC_COLUMNS.values())}
                 for row in scope["items"]
-                if isinstance(row.get("stat_date"), str) and row["stat_date"] < today
-                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", row["stat_date"])
+                if row.get("stat_date") == yesterday
             ]
             if not body["items"]:
                 continue
             if not scope.get("boss_job_title"):
                 days.update(row["stat_date"] for row in body["items"])
-            if not self._save_boss_history("monthly", body, person, today[:7],
+            if not self._save_boss_history("monthly", body, person, yesterday[:7],
                                            **({"upload_deadline": upload["deadline"]} if upload is not None else {})):
                 saved = False
                 if upload is not None:
                     upload.update(deferred=True, deadline=0.0)
         self.log("info", "performance", f"月报有效日期数={len(days)} scopes={len(monthly.get('scopes', []))} uploaded={saved and bool(days)}")
-        expected = {f"{today[:8]}{day:02d}" for day in range(1, int(today[-2:]))}
-        # Completeness of the daily aggregate is independent of optional job details.
-        return saved and yesterday in days and expected.issubset(days)
+        return saved and yesterday in days
 
     def _load_timings(self, path: Path) -> list[int]:
         try:
@@ -3916,10 +3938,11 @@ class SidecarServer:
                     filter_settling = False
                     reopened = False
                     mismatches = 0
+                    retry_empty = False
                     readers = []
 
                     def fetch_once():
-                        nonlocal attempt, skip_scans, final_reader, reopened, mismatches, compare_startup
+                        nonlocal attempt, skip_scans, final_reader, reopened, mismatches, compare_startup, retry_empty
                         attempt += 1
                         prefix = f"{trigger_source} attempt={attempt}/{len(FAST_READS) if fast else 4}"
                         started = time.monotonic()
@@ -3931,8 +3954,11 @@ class SidecarServer:
                             # A mixed-status document can persist across short-lived
                             # workers. Replace one repeat with a fresh, guarded entry;
                             # legitimate partial pages keep their usual reader order.
-                            reopen = (mismatches >= 2 and not reopened and mode != "ocr"
+                            # A blank frame can survive repeated reads. Re-enter once within the existing budget.
+                            reopen = ((mismatches >= 2 or retry_empty) and not reopened and mode != "ocr"
                                       and not skip_scans and (not checking or startup_window))
+                            if reopen and person != self.platform_client.operation_person_stamp():
+                                return dict(ok=False, code="boss_account_changed", jobs=[], total_count=0)
                             if reopen:
                                 mode = "uia_reopen"
                             if checking:
@@ -4010,7 +4036,12 @@ class SidecarServer:
                                 options.update(timeout=9, reopen_jobs=False, msaa_fallback=True, visual_fallback=False)
                                 readers.append("msaa_restore")
                             pg = snapshot.get("paging") or {}
-                            if (checking and mode in ("uia_initial", "uia_recheck") and snapshot.get("ok")
+                            # Keep the short legacy self-check's UIA / MSAA comparison window.
+                            retry_empty = ((not checking or platform_check)
+                                           and not snapshot.get("jobs") and not snapshot.get("management_confirmed")
+                                           and snapshot.get("code") in ("no_published_jobs_found", "job_list_unverified",
+                                                                         "no_jobs", "reader_timeout", "timeout"))
+                            if (checking and mode in ("uia_initial", "uia_recheck", "uia_reopen") and snapshot.get("ok")
                                     and snapshot.get("source") == "job_management" and snapshot.get("rows_verified")
                                     and pg.get("method") == "uia3" and pg.get("_open_page")
                                     and _open_job_evidence(snapshot, pg["_open_page"], 0)):
@@ -4029,6 +4060,7 @@ class SidecarServer:
                                      f"complete={pg.get('complete')} reason={pg.get('reason', snapshot.get('code'))}")
                             return snapshot
                         except (TimeoutError, subprocess.TimeoutExpired):
+                            retry_empty = not checking
                             skip_scans = checking
                             self.log("warn", "boss_jobs", f"{prefix} worker_timeout elapsed_ms={int((time.monotonic()-started)*1000)}")
                             raise
@@ -4141,6 +4173,12 @@ class SidecarServer:
                     and not before_fetch[2].startswith("workbench:")
                     and person == self.platform_client.operation_person_stamp()):
                 result["boss_account_id"] = before_fetch[2]
+            if result.get("ok") and not include_closed and not result.get("scope_unverified"):
+                previous_list = getattr(self.platform_client, "previous_job_list", None)
+                if callable(previous_list):
+                    previous = previous_list(result, person)
+                    if previous is None or isinstance(previous, dict):
+                        result["previous_job_list"] = previous
             with self._lock:
                 self._published_jobs = published_jobs
                 self._published_jobs_meta = {k: v for k, v in result.items() if k != "jobs"}
@@ -4822,7 +4860,7 @@ class SidecarServer:
             elif reason in ("process_changed", "root_owner", "window_changed"):
                 detail = "BOSS 工作台窗口或进程已经变化。请保持一个工作台可见后重新自检。"
             else:
-                detail = "无法确认 BOSS 工作台，本次未读取岗位。请从 BOSS 打开「沟通」或「职位」后重新自检。"
+                detail = "重新读取后仍未能确认 BOSS 工作台。请保持「沟通」或「职位」页面可见后再自检。"
         elif self._render_startup_status == "render_timeout":
             detail = "读取 BOSS 后台渲染参数超时，自动复查仍超时。请保持 BOSS 运行后重新自检。"
         elif self._render_startup_status == "render_unverified":
@@ -5016,6 +5054,8 @@ class SidecarServer:
                  f"workbench_probe stage={stage} status={result} elapsed_ms={elapsed}"
                  + (f" reason={reason}" if reason else ""))
         if error is not None:
+            if stage in ("stable", "retry", "before_cache", "cache_retry") and not isinstance(error, startup_uia.ReadTimeout):
+                return self._fresh_surface(key, "unknown")
             raise error
         return result
 
@@ -5024,6 +5064,32 @@ class SidecarServer:
                 and not self.has_active_loop() and (read_only or not getattr(self, "_check_mask_blocked", False))
                 and not self._has_blocking_anomaly_for_schedule()
                 and self._tray_metrics.get("surface_reason") not in ("root_owner", "process_changed"))
+
+    def _fresh_surface(self, key, status):
+        """Give a settling Electron window a new reader without losing the pinned identity."""
+        reader = startup_uia.current()
+        if (not reader or not reader.identity or reader.identity[:2] != key or not reader.identity[2]
+                or status not in ("unknown", "stale") or self._tray_metrics.get("fresh_surface_attempts")
+                or not self._retry_surface_allowed(read_only=True)):
+            return status
+        self._update_self_check_step("boss_proc", status="running", detail="正在重新读取 BOSS 工作台…")
+        self._pause_check_overlay()
+        reader.refresh_surface()
+        for attempt, delay in enumerate((.6, 1., 1.5), 1):
+            self._presence_stop.wait(delay)
+            if not self._retry_surface_allowed(read_only=True):
+                return "unknown"
+            self._tray_metrics["fresh_surface_attempts"] = attempt
+            try:
+                status = self._read_surface(key, "fresh_surface")
+            except startup_uia.ReadTimeout:
+                return "unknown"
+            except startup_uia.Unverified:
+                status = "unknown"
+            if status in ("ready", "protected"):
+                self._tray_metrics["fresh_surface_recovered"] = int(status == "ready")
+                break
+        return status
 
     def _cache_surface(self, window):
         key = (window.get("pid"), window.get("hwnd"))
@@ -5036,12 +5102,14 @@ class SidecarServer:
             if not self._retry_surface_allowed() or self._confirmed_workbench != key:
                 return "unknown"
             status = self._read_surface(key, "cache_retry")
-        return status
+        return self._fresh_surface(key, status)
 
     def _confirm_surface(self, key, *, allow_recovery):
         """Require a usable client surface, including on a daily-cache hit."""
         import boss_startup
         status = self._read_surface(key, "stable")
+        if status == "stale":
+            status = self._fresh_surface(key, status)
         if status == "ready":
             return "ready"
         if status == "protected":
@@ -5090,6 +5158,13 @@ class SidecarServer:
                 self._render_startup_status = "surface_protected"
                 return "failed"
             stale_count = stale_count + 1 if status == "stale" else 0
+        if status == "unknown" and can_retry():
+            status = self._fresh_surface(key, status)
+            if status == "ready":
+                return "ready"
+            if status == "protected":
+                self._render_startup_status = "surface_protected"
+                return "failed"
         if not can_retry():
             self._render_startup_status = ("surface_unverified" if self._tray_metrics.get("surface_reason")
                                            in ("root_owner", "process_changed") else "busy")
@@ -6254,7 +6329,7 @@ class SidecarServer:
 
                 if sync_perf_flag and allow_nav:
                     self._update_self_check_step("monthly_data", status="running",
-                        detail="正在核对月报缺失日期…", boss_window=boss_win_rect)
+                        detail="正在核对昨日数据…", boss_window=boss_win_rect)
                     self._check_monthly(report, daily_key, cached,
                         pub_ok and live_ready and monthly_sync.usable_scope(report["published_jobs_meta"]),
                         monthly_cancel, boss_win_rect)
@@ -8738,7 +8813,9 @@ class SidecarServer:
             return result
         matches = for_title(daily) or for_title([active])
         if len(matches) != 1 or not title:
-            raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "quota_job_mapping_unavailable")
+            reason = "存在多条映射" if len(matches) > 1 else "未找到有效映射"
+            raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "quota_job_mapping_unavailable",
+                                         {"message": f"岗位「{title}」{reason}，请刷新本地岗位并重新选择云端岗位。"})
         return matches[0]
 
     def _quota_job(self, account: str, ref: str, title: str) -> str:
@@ -8753,12 +8830,16 @@ class SidecarServer:
             raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
         native_id = published[0].get("boss_job_id") if published else None
         label = str(mapping.get("boss_account_label") or "")
-        alias = hashlib.sha256(json.dumps([label, ref, title], ensure_ascii=False).encode()).hexdigest()
-        publication = (
-            hashlib.sha256(json.dumps([label, str(native_id)], ensure_ascii=False).encode()).hexdigest()
-            if native_id else None
-        )
-        return self.greeting_quotas.job_key(account, alias, publication)
+        def keys(owner):
+            alias = hashlib.sha256(json.dumps([owner, ref, title], ensure_ascii=False).encode()).hexdigest()
+            publication = (hashlib.sha256(json.dumps([owner, str(native_id)], ensure_ascii=False).encode()).hexdigest()
+                           if native_id else None)
+            return alias, publication
+
+        legacy = None
+        if not mapping.get("boss_account_id") and label != "当前BOSS账号" and label == self._effective_boss_account_label():
+            legacy = keys("当前BOSS账号")
+        return self.greeting_quotas.job_key(account, *keys(label), legacy=legacy)
 
     def _quota_scope_from_params(self, params: dict[str, Any]) -> tuple[str, str]:
         self._assert_not_guest_for_reply()

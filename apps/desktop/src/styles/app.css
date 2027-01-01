@@ -3447,7 +3447,7 @@ button.stat-tile:hover .stat-val { color: var(--brand-hover); }
   cursor: pointer;
 }
 
-.boss-map-row__edit-title:hover {
+.boss-map-row__edit-title:hover:not(:disabled) {
   color: var(--brand, #0f9f95);
   background: rgba(15, 159, 149, 0.1);
 }
@@ -7367,13 +7367,16 @@ body.is-hud-window #root {
   font-size: 12px; line-height: 1.45; color: #42546b;
 }
 .boss-map-row__pair > span { display: inline-flex; gap: 4px; max-width: 100%; overflow-wrap: anywhere; }
-.boss-map-row__pair .job-origin {
-  align-self: center; border-radius: 4px; padding: 1px 5px;
-  color: #435468; background: #edf1f5; font-size: 11px; font-weight: 600;
+.boss-map-row:has(> .job-origin) { position: relative; margin-top: 9px; padding-top: 13px; overflow: visible; }
+.boss-map-row > .job-origin {
+  position: absolute; inset: -9px auto auto 10px; padding: 0 6px;
+  border-radius: 5px; font-size: 11px; font-weight: 600; line-height: 17px;
+  background: #d3f5ec; color: #056657; pointer-events: none;
 }
-.job-origin[data-origin="本次新识别"] { background: #d3f5ec; color: #056657; }
-.job-origin[data-origin="上次保存"], .job-origin[data-origin="上次识别"],
-.job-origin[data-origin="上次手动添加"] { background: #e4edff; color: #2f5391; }
+.job-origin[data-origin="上次保存"] { background: #e4edff; color: #2f5391; }
+.hosting-stop.btn-danger:disabled {
+  background: #f5f6f8; color: #8791a1; border-color: #dce1e7; cursor: not-allowed;
+}
 .job-history {
   background: #f7f9fc; border: 1px solid var(--border); border-radius: 8px;
   color: #4b5d71; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere;
@@ -7402,8 +7405,12 @@ body.is-hud-window #root {
 }
 .mapping-toggle[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
 .mapping-toggle:not(:disabled):hover { filter: brightness(.9); }
-.mapping-toggle:disabled { cursor: default; }
 .is-pending .mapping-toggle { background: #af570e; }
+.boss-map-row__edit-title:disabled,
+.boss-map-row .mapping-toggle:disabled,
+.boss-map-drag-handle:disabled { cursor: not-allowed; }
+.boss-map-row__edit-title:disabled { color: #94a3b8; }
+.boss-map-row .mapping-toggle:disabled { background: #e2e8f0; color: #526278; }
 .mapping-toggle b { border-left: 1px solid #ffffff99; padding-left: 6px; margin-left: 2px; }
 .mapping-editor { border-top: 1px solid var(--border); padding-top: 10px; }
 .mapping-editor .boss-map-row__selectors { display: flex; flex-direction: column; margin: 0; }

@@ -87,6 +87,24 @@ class StartupReceipts(unittest.TestCase):
 
 
 class CloudBindings(unittest.TestCase):
+    @patch.object(pc, "_china_today_iso", return_value="2028-03-01")
+    def test_closed_month_uses_only_own_open_observations(self, today):
+        c = pc.PlatformClient(in_memory=True)
+        c._user = dict(id=12, username="synthetic", display_name="test", role="recruiter")
+        c._access_token = "fixture"
+        row = dict(recruiter_id=12, mapping_date="2028-02-29", boss_published_title="A",
+                   company_id=1, job_id=13, boss_job_status="开放中")
+        c._selector_get = Mock(return_value={"items": [
+            dict(row, recruiter_id=23, boss_published_title="other"), row, row,
+            dict(row, boss_published_title="B", mapping_date="2028-01-31"),
+            dict(row, boss_published_title="C", boss_job_status="手动添加")]})
+        owner = c.operation_person_stamp()
+        c.get_daily_mappings()
+        self.assertEqual(c.closed_month_titles(owner, "2028-02"), ("A",))
+        self.assertEqual(c.closed_month_titles(owner, "2028-01"), ())
+        self.assertEqual(c.closed_month_titles(("other", 8), "2028-02"), ())
+        self.assertFalse(c.daily_mappings_list())
+
     def test_restore_latest_own_exact_job_without_enabling_actions(self):
         c = pc.PlatformClient(in_memory=True)
         c._user = dict(id=12, username="synthetic", display_name="test", role="recruiter")

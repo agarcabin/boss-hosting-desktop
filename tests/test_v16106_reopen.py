@@ -19,6 +19,25 @@ class RecoveryTests(unittest.TestCase):
     setUp = _Base.setUp
     fetch = _Base.fetch
 
+    def test_blank_job_frame_reenters_once_then_uses_independent_reader(self):
+        empty = dict(ok=True, code="no_published_jobs_found", jobs=[], management_confirmed=False,
+                     source="none", source_counts={"job_management": 0})
+        self.key = (*self.key[:2], "platform-session:fixture")
+        self.s._daily_check_key.return_value = self.key
+        result, calls = self.fetch([empty, empty, full()])
+        self.assertEqual(result["job_readers"], ["uia_initial", "uia_reopen", "msaa"])
+        self.assertEqual([bool(c.get("reopen_jobs")) for c in calls], [False, True, False])
+        self.assertTrue(result["ok"])
+
+    def test_manual_timeout_reopens_before_ocr(self):
+        from hosting_sidecar.server import SidecarServer
+        with patch("job_paging.time.sleep"), patch("job_paging.isolated_fetch",
+                side_effect=[TimeoutError(), full()]) as worker:
+            result = SidecarServer._rpc_boss_fetch_published_jobs(self.s, {})
+        self.assertTrue(result["ok"])
+        self.assertTrue(worker.call_args_list[1].kwargs["reopen_jobs"])
+        self.assertEqual(result["job_readers"], ["uia_initial", "uia_reopen"])
+
     def test_two_mixed_observations_reopen_once(self):
         result, calls = self.fetch([mixed(), mixed(), full()])
         self.assertEqual([bool(c.get("reopen_jobs")) for c in calls], [False, False, True])

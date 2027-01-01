@@ -7,6 +7,22 @@ import type { BossWindowEvent } from '../src/types/ipc';
 import { readFileSync } from 'node:fs';
 const source = (file: string) => readFileSync(new URL('../src/' + file, import.meta.url), 'utf8');
 
+test('a session crossing Shanghai midnight on the first checks the closed month once when idle', () => {
+  const session = new StartupSession();
+  const before = new Date('2026-12-31T15:59:59Z');
+  const after = new Date('2026-12-31T16:00:00Z');
+  assert.equal(session.previousMonthDue(after), false);
+  session.noteCheckStart(before);
+  assert.equal(session.previousMonthDue(before), false);
+  assert.equal(session.previousMonthDue(after), true);
+  session.noteCheckStart(after);
+  assert.equal(session.previousMonthDue(new Date('2027-01-01T15:59:59Z')), false);
+  assert.equal(session.previousMonthDue(new Date('2027-01-01T16:00:00Z')), false);
+  assert.equal(session.previousMonthDue(new Date('2027-02-01T03:34:00Z')), true);
+  session.reset();
+  assert.equal(session.previousMonthDue(after), false);
+});
+
 test('startup timings split login preferences, login RPC, BOSS wait and render without identity data', () => {
   const timing = frontendTiming({
     login: { submitted: 100, rpcStarted: 110 }, authenticated: 260, dockReady: 690,

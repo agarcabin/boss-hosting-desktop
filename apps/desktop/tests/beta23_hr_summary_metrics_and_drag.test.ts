@@ -401,16 +401,20 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
       const meta = { ok: true, boss_account_id: 'a', account_label: '示例账号' };
       const jobs = [{ key: 'boss-id:1', title: '合成改名' }, { key: 'boss-id:3', title: '合成乙' }];
       const items = [{ key: 'boss-id:1', title: '合成甲', id: '1' },
-        { key: 'boss-id:2', title: '合成乙', id: '2', display: '本机旧岗位' }];
+        { key: 'boss-id:2', title: '合成丙', id: '2', display: '本机旧岗位', mapped:true }];
       const lists = [{ account_id: 'a', account_label: meta.account_label, items, saved_at: '' }];
       const compare = (changes = {}) => compareSavedJobs(jobs, { ...meta, ...changes }, lists);
-      assert.deepEqual([...compare().badges.values()], ['上次保存', '本次新识别']);
+      assert.deepEqual([...compare().badges], [['boss-id:3', '本次新增']]);
+      assert.equal(compareSavedJobs(jobs, meta, []).badges.size, 0);
+      assert.equal(compareSavedJobs([{key:'new',title:'合成 丙'}], meta, lists).badges.size, 0);
+      assert.deepEqual(compareSavedJobs([], meta, lists).missing, [items[1]]);
+      assert.equal(compareSavedJobs(jobs, {...meta,previous_job_list:lists[0]}, []).badges.get('boss-id:3'), '本次新增');
       assert.deepEqual(compare().missing, [items[1]]);
       assert.deepEqual(compare({boss_account_id:'b'}).missing, []);
-      assert.equal(compare({daily_cached:true}).badges.get('boss-id:3'), '今日缓存');
-      assert.equal(compare({scope_unverified:true}).badges.get('boss-id:1'), '待核对');
-      const duplicate = compareSavedJobs([{key:'x', title:'合成乙'}, {key:'y', title:'合成乙'}], meta, lists);
-      assert.deepEqual([...duplicate.badges.values()], ['待核对','待核对']);
+      assert.equal(compare({daily_cached:true}).badges.size, 0);
+      assert.equal(compare({scope_unverified:true}).badges.size, 0);
+      const duplicate = compareSavedJobs([{key:'x', title:'合成丙'}, {key:'y', title:'合成丙'}], meta, lists);
+      assert.equal(duplicate.badges.size, 0);
       const platformStatus = { ...makePlatformStatus(), saved_job_lists: lists };
       const render = (publishedJobs: unknown[], publishedJobsMeta: unknown) => renderToStaticMarkup(
         createElement(BossJobMappingPanel, { platformStatus, publishedJobs, publishedJobsMeta, open:true }));
@@ -419,14 +423,16 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
       assert.match(html, /本机旧岗位/);
       assert.equal((html.match(/data-job-key=/g) || []).length, 2);
       const offline = render([], null);
-      assert.equal((offline.match(/data-origin="上次识别"/g) || []).length, 2);
+      assert.equal((offline.match(/data-origin="上次保存"/g) || []).length, 1);
+      assert.equal((html.match(/data-origin="本次新增"/g) || []).length, 1);
+      assert.doesNotMatch(html, /boss-map-row__pair"><span class="job-origin"/);
       assert.equal((offline.match(/data-job-key=/g) || []).length, 2);
       assert.match(offline, /本机旧岗位/);
       assert.doesNotMatch(render([], {...meta, ok:false, boss_account_id:'b'}), /data-job-key=/);
       const partial = render(jobs.slice(0,1), {...meta, partial:true});
       assert.equal((partial.match(/data-job-key=/g) || []).length, 2);
-      assert.match(partial, /data-origin="上次识别"/);
-      assert.equal((render(jobs, {...meta, partial:true}).match(/data-job-key=/g) || []).length, 2);
+      assert.match(partial, /data-origin="上次保存"/);
+      assert.equal((render(jobs, {...meta, partial:true}).match(/data-job-key=/g) || []).length, 3);
     } finally {
       await vite.close();
     }
@@ -449,7 +455,7 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
         BossJobMappingPanel, { platformStatus, open: true, publishedJobs: [], jobConfigs: [] },
       ));
       const result = render(account);
-      assert.equal((result.match(/data-origin="上次手动添加"/g) || []).length, 1);
+      assert.doesNotMatch(result, /data-origin=/);
       assert.match(result, /合成岗位草稿/);
       assert.match(result, /data-job-key="manual:/);
       assert.match(result, /boss-map-drag-handle/);

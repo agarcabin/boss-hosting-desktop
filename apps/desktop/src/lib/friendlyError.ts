@@ -63,6 +63,27 @@ export function formatFriendlyError(raw: unknown): string {
     return '未找到 BOSS 客户端窗口，请先打开或唤起 BOSS 后重试';
   }
 
+  if (text.includes('quota_job_mapping_unavailable') && !text.includes('岗位「')) {
+    return '招呼次数无法匹配到唯一岗位，请刷新本地岗位并确认云端映射后再启动。';
+  }
+
+  const startErrors: Record<string, string> = {
+    boss_job_list_changed: '当前在招岗位已变化，请刷新本地岗位，再核对勾选项。',
+    boss_account_changed: '岗位记录与当前登录账号不一致，请重新自检后再启动。',
+    ambiguous_boss_job_title: '有同名岗位，无法确定托管对象，请核对 BOSS 岗位原名和映射。',
+    job_mapping_check_failed: '岗位映射反查失败，请核对本机岗位与云端绑定。',
+    cloud_job_binding_required: '勾选的岗位尚未绑定云端岗位，请先完成映射。',
+    invalid_greet_target: '请把每个岗位的招呼次数设为 0 到 500 的整数。',
+    greeting_target_changed: '本次设置与剩余招呼次数不一致，请刷新本地岗位并重新确认次数。',
+    job_quota_reached: '当前岗位的招呼次数已用完，请确认剩余次数。',
+    quota_account_unavailable: '无法读取当前账号的招呼次数，请重新登录平台。',
+    no_hosting_action_selected: '请勾选回复，或勾选招呼并填写大于 0 的招呼次数。',
+    run_already_active: '托管已经启动，请查看运行看板。',
+    run_stopping: '上次托管正在终止，结束后可重新启动。',
+    cloud_check_required: '请先完成云端岗位同步，再启动托管。',
+  };
+  if (Object.hasOwn(startErrors, text)) return startErrors[text];
+
   if (text.includes('hosting_run_active')) {
     return '托管运行中，请先暂停后再执行此操作';
   }

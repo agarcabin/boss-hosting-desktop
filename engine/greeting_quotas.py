@@ -50,12 +50,34 @@ class GreetingQuotas:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    def job_key(self, account, alias, publication):
+    def job_key(self, account, alias, publication, *, legacy=None):
         """Remember the native ID across restarts and retain any pre-discovery goal."""
         with self.transaction() as db:
             previous = db.execute(
                 "SELECT publication, job FROM job_aliases WHERE account=? AND alias=?", (account, alias),
             ).fetchone()
+            if legacy and not previous:
+                # Prefer existing platform goals. Reuse a placeholder key only for
+                # this account and the same listing, keeping its dispatch receipts.
+                old_alias, old_publication = legacy
+                old = db.execute("SELECT publication, job FROM job_aliases WHERE account=? AND alias=?",
+                                 (account, old_alias)).fetchone()
+                if old_publication:
+                    known_old = db.execute("SELECT job FROM publication_keys WHERE account=? AND publication=?",
+                                           (account, old_publication)).fetchone()
+                    old_job = known_old[0] if known_old else None if old else old_alias
+                else:
+                    old_job = old[1] if old else old_alias
+                if old_job and db.execute(
+                    "SELECT 1 FROM goals WHERE account=? AND job=? "
+                    "AND NOT EXISTS (SELECT 1 FROM goals WHERE account=? AND job=?) "
+                    "AND NOT EXISTS (SELECT 1 FROM publication_keys WHERE account=? AND publication=?)",
+                    (account, old_job, account, alias, account, publication),
+                ).fetchone():
+                    if publication:
+                        db.execute("INSERT INTO publication_keys VALUES (?, ?, ?)", (account, publication, old_job))
+                    db.execute("INSERT INTO job_aliases VALUES (?, ?, ?, ?)", (account, alias, publication, old_job))
+                    return old_job
             if not publication or (previous and previous[0] == publication):
                 return previous[1] if previous else alias
             known = db.execute(

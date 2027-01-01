@@ -247,6 +247,20 @@ def boss_native_job_id(row):
     return str(row.get("boss_job_id") or (key[8:] if key.startswith("boss-id:") else "")).strip()
 
 
+def platform_job_label(user):
+    if isinstance(user, dict):
+        for key in ("display_name", "employee_name", "full_name", "username"):
+            val = str(user.get(key) or "").strip()
+            if val:
+                return val[:64]
+        uid = user.get("id")
+        if isinstance(uid, int) and not isinstance(uid, bool):
+            return f"platform:{uid}"
+        if isinstance(uid, str) and uid.strip():
+            return f"platform:{uid.strip()}"[:64]
+    return "当前BOSS账号"
+
+
 def mapping_account_matches(left, right):
     a, b = (str(r.get("boss_account_id") or "").strip() for r in (left, right))
     if a and b:
@@ -1149,6 +1163,7 @@ class PlatformClient:
                 (base != self._base_url or not self._mapping_username or self._mapping_username != username)):
             self._clear_job_state()
         self._mapping_owner, self._mapping_username = owner, username
+        self._upgrade_job_labels(user)
         # Upgrade only locally saved listings from the same verified platform login.
         # Do not seed history from a fetch, an AI suggestion or a daily cloud refresh.
         if owner not in self._saved_job_lists:
@@ -1174,6 +1189,7 @@ class PlatformClient:
                     title=str(row.get("boss_original_title") or row["boss_published_title"]),
                     display=str(row.get("boss_display_title") or ""),
                     city=str(row.get("boss_city") or ""), company=str(row.get("company_name") or ""),
+                    mapped=bool(row.get("job_id") or row.get("cloud_job_id")),
                     position=str(row.get("cloud_job_name") or row.get("job_title") or ""))
 
     def saved_job_lists(self):
@@ -1181,6 +1197,33 @@ class PlatformClient:
             if not self.is_authenticated or self.is_guest or not self._mapping_owner:
                 return []
             return self._saved_job_lists.get(self._mapping_owner, [])
+
+    def previous_job_list(self, meta, person):
+        """Freeze the preceding inventory before this scan replaces it."""
+        with self._lock:
+            if not person[0] or person != self.operation_person_stamp():
+                return None
+            account, label = self._inventory_scope(meta.get("boss_account_id"),
+                                                  meta.get("observed_account_label") or meta.get("account_label"))
+            old = next((entry for entry in self.saved_job_lists() if
+                        (entry["account_id"] == account if account else
+                         not entry["account_id"] and label and entry["account_label"] == label)), None)
+            if not old:
+                return None
+            items = []
+            for saved in old["items"]:
+                item = dict(saved)
+                matches = [m for m in self._daily_mappings.values()
+                           if (not m.get("boss_account_id") or str(m["boss_account_id"]) == account)
+                           and (not m.get("boss_account_label") or m["boss_account_label"] in (label, "当前BOSS账号"))
+                           and (item["id"] == boss_native_job_id(m) if item["id"] and boss_native_job_id(m)
+                                else item["title"] == m.get("boss_published_title"))]
+                if len(matches) == 1:
+                    current = self._inventory_item(matches[0])
+                    for field in ("company", "position", "mapped"):
+                        item[field] = current[field]
+                items.append(item)
+            return {**old, "items": items}
 
     def remember_job_list(self, rows, meta, person, *, delete_key="", from_scan=False):
         """A scan contributes card identities, never mappings or action switches."""
@@ -1217,6 +1260,7 @@ class PlatformClient:
                             if prior:
                                 for field in ("display", "company", "position"):
                                     item[field] = prior[field]
+                                item["mapped"] = prior.get("mapped", bool(prior["position"]))
                     keys = {item["key"] for item in items}
                     ids = {item["id"] for item in items if item["id"]}
                     names = {item["title"] for item in items}
@@ -2530,6 +2574,34 @@ class PlatformClient:
             self._job_sort_order = [item for item in self._job_sort_order if item not in tokens]
             self._persist_session()
 
+    def _upgrade_job_labels(self, user):
+        """Fold legacy placeholders only inside the verified platform owner's inventory."""
+        label = platform_job_label(user)
+        if label == "当前BOSS账号":
+            return
+        current = {r.get("boss_published_title"): r for r in self._daily_mappings.values()
+                   if r.get("boss_account_label") == label and not r.get("boss_account_id")}
+        for slot, row in list(self._daily_mappings.items()):
+            if row.get("boss_account_label") != "当前BOSS账号" or row.get("boss_account_id"):
+                continue
+            title = row.get("boss_published_title")
+            newer = current.get(title)
+            if newer is not None:
+                a, b = boss_native_job_id(row), boss_native_job_id(newer)
+                if (a and b and a != b) or any(str(row.get(k)) != str(newer.get(k))
+                                              for k in ("company_id", "job_id")):
+                    continue
+                # An explicit local edit takes precedence over cloud-only defaults.
+                if row.get("boss_original_title") and not newer.get("boss_original_title"):
+                    newer.update(row, boss_account_label=label)
+                del self._daily_mappings[slot]
+            else:
+                row["boss_account_label"] = label
+                current[title] = row
+        active = self._active_mapping
+        if active and not active.get("boss_account_id") and active.get("boss_account_label") == "当前BOSS账号":
+            active["boss_account_label"] = label
+
     def _mapping_slot(self, title, row):
         """Keep the legacy title key unless another BOSS account already owns it."""
         previous = self._daily_mappings.get(title)
@@ -2544,6 +2616,8 @@ class PlatformClient:
         return "account:" + archive_id("boss-job", account, title)
 
     def _cloud_mapping_slot(self, title, row):
+        if row.get("boss_account_label") == "当前BOSS账号" and not row.get("boss_account_id"):
+            row["boss_account_label"] = platform_job_label(self._user)
         slot = self._mapping_slot(title, row)
         prev = self._daily_mappings.get(slot) or {}
         # A cloud row may lack native IDs. It cannot reactivate a locally
@@ -2570,12 +2644,15 @@ class PlatformClient:
         saved: list[dict[str, Any]] = []
         new_order_keys: list[str] = []
         with self._lock:
+            self._upgrade_job_labels(self._user)
             for sort_idx, cfg in enumerate(configs or []):
                 if not isinstance(cfg, dict):
                     continue
                 title = str(cfg.get("boss_published_title") or "").strip()
                 if not title:
                     continue
+                if cfg.get("boss_account_label") == "当前BOSS账号" and not cfg.get("boss_account_id"):
+                    cfg = dict(cfg, boss_account_label=platform_job_label(self._user))
                 slot = self._mapping_slot(title, cfg)
                 prev = dict(self._daily_mappings.get(slot) or {})
                 native = boss_native_job_id(cfg)
@@ -2636,6 +2713,14 @@ class PlatformClient:
                 self._active_wordbook = None
             self._persist_session()
         return saved
+
+    def closed_month_titles(self, person, month):
+        with self._lock:
+            snapshot = getattr(self, "_closed_month_jobs", None)
+            if (snapshot and snapshot[:2] == (self.reply_session_stamp(), month)
+                    and person == self.operation_person_stamp() and person[0]):
+                return snapshot[2]
+            return ()
 
     def restore_cloud_bindings(self, jobs, label, person):
         """Use the latest saved binding of this platform user for each unique open title."""
@@ -2720,6 +2805,16 @@ class PlatformClient:
                             else:
                                 today_rows.append(row)
                         self._recent_cloud_jobs = (stamp, recent)
+                        # Only live observations from this platform user count for a
+                        # closed month. Never restore a historical row into today's editor.
+                        if target_date.endswith("-01"):
+                            month = (date.fromisoformat(target_date) - timedelta(days=1)).isoformat()[:7]
+                            titles = dict.fromkeys(
+                                str(row.get("boss_published_title") or "").strip() for row in raw_items
+                                if str(row.get("mapping_date") or "").startswith(month + "-")
+                                and str(row.get("recruiter_id") or row.get("recruiter_user_id")) == str(uid)
+                                and row.get("boss_job_status") in ("开放中", "招聘中", "在招", "active"))
+                            self._closed_month_jobs = (stamp, month, tuple(t for t in titles if 0 < len(t) <= 180))
                         raw_items = today_rows
                     if hasattr(startup_timings, "can_apply"):
                         startup_timings.raw_mappings = {
@@ -5324,6 +5419,23 @@ class PlatformClient:
                     if owner != self._performance_owner():
                         deferred_tasks.append(task)
                         deferred += 1
+                        continue
+
+                    yesterday = (date.fromisoformat(_china_today_iso()) - timedelta(days=1)).isoformat()
+                    if performance_body.get("stat_date") != yesterday:
+                        # An old daily snapshot must not repopulate a historical gap.
+                        if self._retry_queue_path is not None:
+                            try:
+                                data = json.dumps(self._serialize_retry_task_for_disk(task)).encode()
+                                key = hashlib.sha256(data).hexdigest()
+                                _atomic_write_json_bytes(self._retry_queue_path.with_name(f"daily-{key}.expired"),
+                                                         data, prefix=".daily-")
+                            except OSError:
+                                deferred_tasks.append(task)
+                                deferred += 1
+                                continue
+                        dropped += 1
+                        processed += 1
                         continue
 
                 if task.kind == "candidate_asset" and (

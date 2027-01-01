@@ -105,6 +105,28 @@ class ReviewTests(unittest.TestCase):
         self.identity = self.enterContext(patch.object(startup, "tray_identity", return_value=self.instance))
         self.ensure = self.enterContext(patch.object(startup, "ensure_rendering", return_value="ready"))
 
+    def test_transient_shell_reopens_reader_with_same_identity(self):
+        reader = startup_uia.Reader({}, self.s.log, lambda: False)
+        self.addCleanup(reader.close)
+        reader.identity = (13, 2, 7)
+        reader.read = Mock(side_effect=["unknown:window_unverified"] * 9 + ["ready"])
+        reader.refresh_surface = Mock(wraps=reader.refresh_surface)
+        self.s._pause_check_overlay = Mock()
+        self.assertEqual(self.s._confirm_surface(self.key, allow_recovery=True), "ready")
+        self.assertEqual(reader.identity, (13, 2, 7))
+        reader.refresh_surface.assert_called_once()
+        self.ensure.assert_not_called()
+
+    def test_fresh_surface_stops_on_protection(self):
+        reader = startup_uia.Reader({}, self.s.log, lambda: False)
+        self.addCleanup(reader.close)
+        reader.identity = (13, 2, 7)
+        reader.read = Mock(side_effect=["stale", "protected"])
+        self.s._pause_check_overlay = Mock()
+        self.assertEqual(self.s._confirm_surface(self.key, allow_recovery=True), "failed")
+        self.assertEqual(self.s._render_startup_status, "surface_protected")
+        self.ensure.assert_not_called()
+
     def test_late_visible_gets_full_review(self):
         self.s._workbench_probe.side_effect = ["unknown:link_missing"] * 3 + ["ready"]
         self.assertEqual(self.s._confirm_surface(self.key, allow_recovery=True), "ready")

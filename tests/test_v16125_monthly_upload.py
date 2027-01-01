@@ -20,7 +20,7 @@ class ClosedMonth(TestCase):
         self.ft.setUp()
         self.addCleanup(self.ft.doCleanups)
         self.queue = Mock(return_value=True)
-        self.ft.client.boss_monthly_missing.return_value = [[fx.YESTERDAY], [fx.D1], [fx.D2]]
+        self.ft.client.boss_monthly_missing.return_value = [[fx.YESTERDAY], [fx.YESTERDAY], [fx.YESTERDAY]]
 
     def test_full_deadline_no_network_write_or_early_confirmation(self):
         r = self.ft.run_delta(enqueue=self.queue)
@@ -38,9 +38,11 @@ class ClosedMonth(TestCase):
         f.server._daily_check_key.return_value = key
         f.server._published_jobs_meta.pop("boss_account_id")
         f.raw.pop("boss_account_id")
+        f.client.boss_monthly_missing.return_value = [["2026-12-31"] for _ in range(3)]
+        f.raw["scopes"] = [fx.scope(i, fx.D1, "2026-12-31") for i in range(3)]
         r = f.run_delta(today=key[0], yesterday="2026-12-31", key=key, enqueue=self.queue)
-        self.assertEqual(r["history_days"], 31)
-        self.assertEqual(f.client.boss_monthly_missing.call_args.args, ("2026-12-01", "2026-12-31"))
+        self.assertEqual(r["history_days"], 1)
+        self.assertEqual(f.client.boss_monthly_missing.call_args.args, ("2026-12-31", "2026-12-31"))
         self.assertNotIn("workbench:", str(self.queue.call_args))
         self.assertFalse(f.client.boss_monthly_missing.call_args.kwargs["account_id"])
 
@@ -65,6 +67,7 @@ class ClosedMonth(TestCase):
 
 class UploadQueue(TestCase):
     def setUp(self):
+        self.clock = self.enterContext(patch("platform_client._china_today_iso", return_value="2026-12-02"))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.enterContext(patch.dict(os.environ, {"BOSS_HOSTING_DESKTOP_STATE_DIR": tmp.name}))
@@ -75,6 +78,17 @@ class UploadQueue(TestCase):
         self.q = flow.MonthlyOutbox(self.client, Mock())
         self.body = dict(fx.ACCOUNT, items=[fx.row(fx.D1)])
         self.files = lambda: list(Path(tmp.name).rglob("*.bin"))
+
+    def test_old_file_is_archived_without_confirmation_or_cloud_writes(self):
+        self.clock.return_value = fx.TODAY
+        self.q.on_confirm = Mock()
+        self.assertTrue(self.q.enqueue(fx.PERSON, [self.body], ticket="old"))
+        self.assertTrue(self.q.idle.wait(5))
+        self.assertFalse(self.files())
+        self.assertEqual(len(list(self.q._folder(fx.PERSON).glob("*.expired"))), 1)
+        self.q.on_confirm.assert_not_called()
+        self.client.boss_monthly_missing.assert_not_called()
+        self.client.ingest_boss_monthly_missing.assert_not_called()
 
     def test_upload_waits_without_holding_foreground_and_queue_is_encrypted(self):
         block, entered = threading.Event(), threading.Event()
@@ -182,7 +196,7 @@ class ForegroundBudget(TestCase):
         s = f.s
         s._daily_check_key.return_value = (*f.key[:2], "workbench:synthetic")
         s._sync_self_check_history.return_value = dict(
-            code="queued_partial", queued=31, submitted=0, monthly_jobs_skipped=2,
+            code="queued_partial", queued=31, submitted=0, monthly_jobs_skipped=2, remaining=7,
             summary_collected=True, incremental=True, uploaded=False)
         report = f.check()
         self.assertEqual(report["monthly_outcome"], "queued")
@@ -190,6 +204,11 @@ class ForegroundBudget(TestCase):
         self.assertFalse(f.metrics()["account_verified"])
         self.assertEqual(f.metrics()["account_reason"], "workbench_only")
         self.assertEqual(f.metrics()["monthly_delta"]["queued"], 31)
+        s._self_check_state["monthly_pending"] = set()
+        self.assertTrue(s._finish_monthly_receipts(s._self_check_state))
+        step = next(i for i in s._self_check_state["items"] if i["id"] == "monthly_data")
+        self.assertEqual(step["monthly_outcome"], "partial")
+        self.assertIn("2 个岗位还缺 7 条", step["detail"])
         s._has_yesterday_monthly.assert_not_called()
 
 

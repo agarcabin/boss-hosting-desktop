@@ -70,6 +70,19 @@ class IncrementalMonthlyTests(TestCase):
         self.scroller.assert_not_called()
         progress.assert_called_once_with(1, 1)
 
+    def test_small_gap_first_keeps_original_scope_and_dates(self):
+        # The first job has no menu entry. Its failure must not strand the short gap.
+        selected = []
+        match = be._monthly_option
+        def observe(job, pairs):
+            selected.append(job["title"])
+            return match(job, pairs)
+        with patch.object(be, "_monthly_option", side_effect=observe):
+            result = self.read([[], [day(1), day(2), day(3)], [day(3)]], [self.other, self.job])
+        self.assertEqual(selected[0], self.job["title"])
+        self.assertEqual(result["scopes"], [{"scope_index": 2, "boss_job_title": self.job["title"],
+                                             "items": [row(3, 0)]}])
+
     def test_only_older_day_needed_no_yesterday_requirement(self):
         self.detail = [row(1, 0)]
         result = self.read([[], [day(1)]])

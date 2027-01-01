@@ -73,6 +73,53 @@ class OpenPaneTests(unittest.TestCase):
             self.assertTrue(dialog["messages"])
             self.assertEqual(be.chat_ends_with_notice(dialog), blocked, notice)
 
+    def _entitlement_dialog(self, notice):
+        from test_beta11_auto_reply_identity import Node, Walker
+        greeting = "希望得到贵公司的垂青，感谢！"
+        doc = Node(be.CT_DOCUMENT, children=[
+            Node(be.CT_GROUP, class_name="message-item item-friend", name=greeting),
+            Node(be.CT_GROUP, class_name="message-item item-system", name=notice),
+            Node(be.CT_EDIT, class_name="boss-chat-editor-input")])
+        walker = Walker()
+        parsed = be.extract_current_chat_dialog(walker.link(doc), walker=walker)
+        for key in ("messages", "all_messages", "archive_messages"):
+            self.d[key] = parsed[key]
+        self.row["preview"] = greeting
+
+    def test_open_chat_vip_banner_replies_once_after_badge_disappears(self):
+        self._entitlement_dialog("该职位是集招职位，回复需消耗沟通权益。该牛人通过企业VIP曝光职位对您开聊，"
+                                 "使用企业VIP回复，本条消息不消耗权益")
+        self.assertEqual([m["role"] for m in self.d["all_messages"]], ["candidate"])
+        result = self.poll()
+        self.assertEqual(result["replied_count"], 1, result)
+        self.assertEqual(self.poll()["replied_count"], 0)
+        self.assertEqual(len(self.boss.sent_batches), 1)
+        self.query.assert_called_once()
+
+    def test_unread_with_open_chat_vip_banner_does_not_need_second_scan(self):
+        self._entitlement_dialog("该职位是集招职位，回复需消耗沟通权益。该牛人通过企业VIP曝光职位对您开聊，"
+                                 "使用企业VIP回复，本条消息不消耗权益")
+        self.row.update(conversation_id=self.a, is_unread=True, unread_count=1)
+        result = self.poll()
+        self.assertEqual(result["replied_count"], 1, result)
+        self.assertEqual(self.poll()["replied_count"], 0)
+        self.assertEqual(len(self.boss.sent_batches), 1)
+        self.query.assert_called_once()
+
+    def test_open_chat_fee_warning_logs_skip_and_notifies_hud(self):
+        self._entitlement_dialog("该职位是集招职位，回复需消耗沟通权益。该牛人通过企业VIP曝光职位对您开聊")
+        self.assertTrue(be.chat_ends_with_notice(self.d))
+        self.row.update(conversation_id=self.a, is_unread=True, unread_count=1)
+        events, logs = [], []
+        self.ctrl._on_event = lambda k, v: events.append((k, v))
+        self.ctrl._on_log = lambda level, msg: logs.append(msg)
+        result = self.poll()
+        self.assertEqual(result["replied_count"], 0)
+        self.assertFalse(self.boss.sent_batches)
+        self.query.assert_not_called()
+        self.assertTrue(any(k == "event.reply_queue" and v.get("notice_skipped") for k,v in events), result)
+        self.assertTrue(any('"reason":"system_notice"' in line for line in logs))
+
     def test_combined_badge_waits_for_pane(self):
         read = self.boss.read_current_chat_dialog
         read.side_effect = lambda **kw: ({} if read.call_count == 1 else deepcopy(self.d))

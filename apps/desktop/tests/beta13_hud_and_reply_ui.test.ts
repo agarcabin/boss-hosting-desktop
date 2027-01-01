@@ -71,6 +71,11 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
       assert.equal(done.sweeping, false);
       assert.equal(greetingEstimate({ ...run, phase: 'paused' }).sweeping, false);
       const replyRun = { ...run, hosting_mode: 'reply_only', run_id: null, target_count: 0 };
+      const { describeHud } = await vite.ssrLoadModule('/src/components/HudBarApp.tsx');
+      assert.equal(describeHud(replyRun, null, null, true).detail, '会话末尾有系统提示，已跳过');
+      assert.equal(describeHud({ ...replyRun, reply_processing: true }, null, null, true).detail, '正在回复');
+      assert.equal(describeHud(replyRun, null).detail, '等待新消息');
+      assert.doesNotMatch(describeHud(replyRun, makeAlert(), null, true).detail, /已跳过/);
       assert.equal(greetingEstimate(replyRun).percent, 100);
       assert.equal(greetingEstimate(replyRun).replyState, 'waiting');
       assert.equal(greetingEstimate({ ...replyRun, reply_processing: true }).replyState, 'busy');

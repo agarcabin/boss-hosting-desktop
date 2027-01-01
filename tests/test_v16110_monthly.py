@@ -144,6 +144,7 @@ class UploadDeadlineTests(unittest.TestCase):
         self.assertEqual(c._enqueue_retry.call_args.args[1]["owner"], c._performance_owner())
         c._request_json.assert_not_called()
 
+    @patch("platform_client._china_today_iso", new=lambda: "2027-01-02")
     def test_first_failed_receipt_defers_remaining_scopes_under_same_owner(self):
         s = SidecarServer.__new__(SidecarServer)
         s._boss_history_lock = threading.Lock()

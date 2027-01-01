@@ -84,7 +84,7 @@ class PlatformStartupTests(TestCase):
         key = (*flow.KEY[:2], "platform-session:1")
         f.server._daily_check_key.return_value = key
         f.server._effective_boss_account_label = lambda label: label or "platform user"
-        f.client.boss_monthly_missing.return_value = [[flow.YESTERDAY], [flow.D1], [flow.D2]]
+        f.client.boss_monthly_missing.return_value = [[flow.YESTERDAY] for _ in range(3)]
         sink = Mock(return_value=True)
         report = f.run_delta(key=key, enqueue=sink)
         self.assertEqual(report["queued"], 3)

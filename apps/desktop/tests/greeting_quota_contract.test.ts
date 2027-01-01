@@ -176,6 +176,55 @@ describe('per-job daily greeting quota contracts', () => {
     }
   });
 
+  it('restores card choices only for the same user and binding, retaining live remaining counts', async () => {
+    const vite = await createServer({ server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true } });
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    try {
+      const { BossJobMappingPanel: Panel } = await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx');
+      const base = 'https://demo.test';
+      const saved = { jobId: 1, companyId: 10, autoReply: false, autoGreet: false, autoFollowup: true, greetTarget: 75 };
+      const key = 'card-settings:mapping-v2:' + JSON.stringify([base, 1, 'tester', null, null]);
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+        getItem: (k: string) => k === key ? JSON.stringify({ 'key:card': saved }) : null,
+      } });
+      const render = (id = 1, jobId = 1, running = false) => renderToStaticMarkup(createElement(Panel, {
+        platformStatus: { authenticated: true, base_url: base, user: {id, username: 'tester'} },
+        open: true, isHostingRunning: running,
+        publishedJobs: [{key:'card', title:'合成岗位', status:'active'}],
+        jobConfigs: [{boss_job_key:'card', boss_published_title:'合成岗位', company_id:10,
+          cloud_job_id:jobId, auto_reply:true, auto_followup:false, auto_greet:true, greet_target:68}],
+        catalog: {items:[{ company_id:10, company_name:'示例', jobs:[{ job_id:jobId, title:'示例岗位',
+          wordbook:{id:3}, rag_ready:true }] }]},
+      }));
+      const off = render();
+      assert.match(off, /aria-label="合成岗位 跟进"[^>]*checked=""/);
+      assert.match(off, /aria-label="合成岗位 招呼次数"[^>]*value="75"/);
+      assert.match(off, /暂未启用有效任务/);
+      const target = (html: string) => html.match(/<input[^>]*aria-label="合成岗位 招呼次数"[^>]*>/)?.[0] ?? '';
+      assert.doesNotMatch(target(off), /disabled/);
+      for (const label of ['增加', '减少']) {
+        const button = off.match(new RegExp('<button[^>]*aria-label="' + label + ' 合成岗位 招呼次数"[^>]*>'))?.[0];
+        assert.ok(button && !button.includes('disabled'));
+      }
+      const active = render(1, 1, true);
+      assert.match(target(active), /disabled/);
+      assert.match(active, /class="boss-map-row__edit-title"[^>]*disabled/);
+      assert.match(active, /class="mapping-toggle"[^>]*disabled/);
+      assert.match(active, /lucide-lock-keyhole/);
+      assert.match(active, /class="boss-map-drag-handle"[^>]*disabled/);
+      assert.doesNotMatch(off, /lucide-lock-keyhole/);
+      for (const page of [render(2), render(1, 2), render(1, 1, true)]) {
+        assert.match(page, /aria-label="合成岗位 招呼次数"[^>]*value="68"/);
+        assert.doesNotMatch(page, /aria-label="合成岗位 跟进"[^>]*checked=""/);
+      }
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'localStorage', original);
+      else Reflect.deleteProperty(globalThis, 'localStorage');
+      await vite.close();
+    }
+  });
+
   it('renders Step 2 open jobs with independent auto-reply/auto-greet checkboxes and target stepper without yesterday 8 metrics', async () => {
     const vite = await createServer({
       server: { middlewareMode: true, ws: false, watch: null },

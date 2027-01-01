@@ -200,9 +200,9 @@ describe('0.3.1-beta.16 multi-slot schedule, clear manual reminders, and UI guar
       assert.doesNotMatch(changeJob, /\schecked/);
       assert.doesNotMatch(switches[3], /\schecked/);
       assert.doesNotMatch(draftHtml, /默认在前台启动|自动隐藏 BOSS 窗口和任务栏图标。点击|启动自检时，如果|运行满 5 分钟|schedule-notice-hint/);
-      const stopButton = draftHtml.match(/<button[^>]*class="btn btn-danger"[^>]*>[\s\S]*?终止<\/button>/)?.[0];
+      const stopButton = draftHtml.match(/<button[^>]*class="btn btn-danger hosting-stop"[^>]*>[\s\S]*?终止<\/button>/)?.[0];
       assert.ok(stopButton);
-      assert.doesNotMatch(stopButton, /\sdisabled/);
+      assert.match(stopButton, /\sdisabled/);
       assert.match(draftHtml, /尚未启动，点击「开始托管」后生效/);
       assert.doesNotMatch(draftHtml, /schedule-slot-(greet|reply)-|等待下个时段|当前定时运行中/);
       const footer = draftHtml.slice(draftHtml.indexOf('step2-start-footer'), draftHtml.indexOf('hosting-schedule-panel'));

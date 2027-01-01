@@ -28,6 +28,10 @@ const DESKTOP_ROOT = process.cwd();
 
 describe('0.3.1-beta.17 UI consolidation, de-jargonizing, schedule placement & 1s bootstrap step', () => {
   it('Req 4: translates raw RPC timeout and transport errors into HR-friendly Chinese', () => {
+    assert.match(formatFriendlyError('quota_job_mapping_unavailable'), /招呼次数.*岗位.*映射/);
+    assert.match(formatFriendlyError('ambiguous_boss_job_title'), /同名岗位/);
+    assert.match(formatFriendlyError('greeting_target_changed'), /次数/);
+    assert.match(formatFriendlyError('boss_job_list_changed'), /刷新本地岗位/);
     const schedTimeout = formatFriendlyError('RPC `schedule.config.save` timed out after 30s');
     assert.match(schedTimeout, /定时运行/);
     assert.doesNotMatch(schedTimeout, /RPC|timed out|schedule\.config/i);
@@ -185,10 +189,12 @@ describe('0.3.1-beta.17 UI consolidation, de-jargonizing, schedule placement & 1
       const idleControls = hostingHtml.slice(dashControlsIdx);
       assert.match(idleControls, /自动招呼.*剩余.*人.*自动回复.*开始托管.*终止.*后台运行.*看板数据.*强制继续.*悬浮看板/s);
       assert.doesNotMatch(idleControls, /剩余时长|剩余招呼/);
+      assert.match(idleControls, /hosting-stop"[^>]*disabled/);
       for (const phase of ['running', 'paused', 'stopping'] as const) {
         const html = renderHosting({ ...runStatus, phase, run_id: 'test-run' });
         const controls = html.slice(html.indexOf('data-testid="dashboard-controls-section"'));
         assert.match(controls, /剩余招呼.*剩余时长/s);
+        assert.equal(/hosting-stop"[^>]*disabled/.test(controls), phase === 'stopping');
         assert.doesNotMatch(controls, /hosting-job-summary/);
       }
       assert.equal(hostingHtml.match(/step2-start-btn/g)?.length, 1);

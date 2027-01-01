@@ -93,7 +93,7 @@ export function resolveHudStatus(
   };
 }
 
-export function describeHud(run: RunStatusResult, alert: ActiveAlert | null, schedule?: HostingScheduleStatus | null) {
+export function describeHud(run: RunStatusResult, alert: ActiveAlert | null, schedule?: HostingScheduleStatus | null, noticeSkipped = false) {
   const base = resolveHudStatus(run, alert);
   const title = run.active_job_title?.trim() || '';
   // A cached step can outlive a pause/resume. It is never a source of run state.
@@ -115,7 +115,8 @@ export function describeHud(run: RunStatusResult, alert: ActiveAlert | null, sch
       const followup = run.current_step?.includes('跟进');
       const allDay = plan?.reply_scope === 'all_day' && plan.active;
       return { ...base, label: followup ? '回复跟进中' : allDay ? '全天回复中' : '仅回复中',
-        detail: plan?.notice || nextGreet || (plan?.active && plan.in_window ? plan.window_label : run.reply_processing ? '正在回复' : '等待新消息'),
+        detail: plan?.notice || (run.reply_processing ? '正在回复' : noticeSkipped && !followup ? '会话末尾有系统提示，已跳过'
+          : nextGreet || (plan?.active && plan.in_window ? plan.window_label : '等待新消息')),
         ticker: followup ? title : '' };
     }
     const label = run.hosting_mode === 'combined' ? '招呼 + 回复'
@@ -160,6 +161,16 @@ export function HudBarApp({
   const [bossVisible, setBossVisible] = useState<boolean | null>(initialBossVisible ?? null);
   const [health, setHealth] = useState(initialRunStatus?.health);
   const [expanded, setExpanded] = useState<boolean>(initialExpanded);
+  const [noticeSkipped, setNoticeSkipped] = useState(false);
+  useEffect(() => {
+    if (!noticeSkipped) return;
+    if (runStatus.phase !== 'running' || runStatus.hosting_mode !== 'reply_only') {
+      setNoticeSkipped(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setNoticeSkipped(false), 20000);
+    return () => window.clearTimeout(timer);
+  }, [noticeSkipped, runStatus.phase, runStatus.hosting_mode]);
   const [viewportHeight, setViewportHeight] = useState<number>(() => {
     if (typeof initialViewportHeight === 'number') return initialViewportHeight;
     if (typeof window !== 'undefined' && typeof window.innerHeight === 'number' && window.innerHeight > 0) {
@@ -238,7 +249,9 @@ export function HudBarApp({
           }
         },
         onReplyQueue: (q) => {
-          if (active) setRunStatus(prev => prev.hosting_mode === 'reply_only'
+          if (!active) return;
+          if (q.active_candidate_label || q.notice_skipped) setNoticeSkipped(!!q.notice_skipped);
+          setRunStatus(prev => prev.hosting_mode === 'reply_only'
             ? { ...prev, reply_processing: !!q.active_candidate_label } : prev);
         },
         onRunState: (st) => {
@@ -334,7 +347,7 @@ export function HudBarApp({
     return () => { active = false; window.clearInterval(timer); };
   }, [expanded, runStatus.phase]);
 
-  const resolved = describeHud(runStatus, activeAlert, schedule);
+  const resolved = describeHud(runStatus, activeAlert, schedule, noticeSkipped);
   const { tone: statusTone, label: statusText, detail: jobLabel, isCriticalAlert } = resolved;
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';

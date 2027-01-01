@@ -282,7 +282,7 @@ export interface SavedJobList {
   account_id: string;
   account_label: string;
   saved_at: string;
-  items: Array<{ key: string; id: string; title: string; display: string; city: string; company: string; position: string }>;
+  items: Array<{ key: string; id: string; title: string; display: string; city: string; company: string; position: string; mapped?: boolean }>;
 }
 
 export interface JobConfigsSnapshot {
@@ -303,6 +303,7 @@ export interface JobConfigsSnapshot {
 }
 
 export interface BossPublishedJobsResult {
+  previous_job_list?: SavedJobList | null;
   platform_scoped?: boolean;
   jobs_missing?: boolean;
   daily_cached?: boolean;
@@ -949,6 +950,7 @@ export interface RunStatusResult {
 }
 
 export interface ReplyQueueEvent {
+  notice_skipped?: boolean;
   pending_count: number;
   silence_remaining_sec: number;
   silence_total_sec: number;
