@@ -68,7 +68,7 @@ test('login hands off a single combined check before passive config and reminder
   assert.match(tab, /setVisualQueue\(createSettledVisualQueue\(finalItems\)\)/);
   assert.doesNotMatch(tab, /advanceVisualQueue|SELF_CHECK_STEP_ANIMATION_MS/);
   assert.match(tab, /\}, SELF_CHECK_ALL_PASSED_DWELL_MS\);/);
-  assert.match(tab, /if \(busyAction === 'check'\) return;\s+if \(isPlatformOnline && jobConfigs\.some\(c => c\.auto_reply[^}]+!jobConfigs\.some\(c => c\.auto_greet[^}]+await startMapping\.current\?\.\(\);\s+return;\s+}\s+const jobId = resolveOfflineOrActiveJobId\(true\)/);
+  assert.match(tab, /if \(busyAction === 'check'\) return;\s+if \(isPlatformOnline && jobConfigs\.some\(c => c\.auto_reply[^}]+!jobConfigs\.some\(c => c\.auto_greet[^}]+await startMapping\.current\?\.\(\);\s+return \(await ipc\.runStatus\(\)\)\.phase === 'running';\s+}\s+const jobId = resolveOfflineOrActiveJobId\(true\)/);
   assert.match(source('components/BossJobMappingPanel.tsx'), /if \(!catalog\) \{\s+revealMapping\(\);\s+await handleCatalogClick\(\);\s+return;/);
 });
 

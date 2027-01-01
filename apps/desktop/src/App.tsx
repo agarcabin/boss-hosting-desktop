@@ -501,6 +501,9 @@ export function App(): React.JSX.Element {
         onLog: (entry) => {
           if (active) {
             logFeed.append(entry);
+            if (/简历关闭重试未成功|沟通简历或当前候选人未确认/.test(entry.message)) {
+              notify(entry.message.split(' skip_issue=')[0], 'warn');
+            }
             if (entry.stage === 'platform' && entry.message.includes('session_invalid')) {
               void ipc.platformStatus().then((status) => {
                 if (!active || status.authenticated) return;
@@ -1047,7 +1050,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '1.6.139';
+  const appVersion = hostInfo?.app_version ?? '1.6.145';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,

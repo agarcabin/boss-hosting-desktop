@@ -100,6 +100,86 @@ class PendingTests(unittest.TestCase):
         self.assertFalse(self.s._rpc_reply_handoff_resolve(dict(self.params, token=old["token"]))["resolved"])
         self.assertEqual(len(self.rows()), 1)
 
+    def test_duplicate_details_refresh_without_resetting_mute_or_creating_a_second_task(self):
+        from test_v16108_mapping import card, config, platform_mod
+        title = self.row["job_title"]
+        a, b = card(title, "one"), card(title, "two")
+        self.s._published_jobs = [a, b]
+        self.s._published_jobs_date = platform_mod._china_today_iso()
+        self.s._published_jobs_meta = dict(ok=True, source="job_management", management_confirmed=True)
+        saved = self.s.platform_client._daily_mappings = {
+            "a": config(a, company_name="模拟甲", auto_reply=False),
+            "b": config(b, company_name="模拟乙", auto_reply=False)}
+        self.submit("ambiguous_job_title")
+        self.assertFalse(self.rows())
+        saved["a"]["auto_reply"] = True
+        self.submit("ambiguous_job_title")
+        first, = self.rows()
+        self.assertIn("模拟甲", first["reason"])
+        self.assertIn("模拟乙", first["reason"])
+        self.assertNotIn("备忘不可入库", first["reason"])
+        self.s._rpc_reminders_clear_manual(dict(self.params, scope="all"))
+        saved["b"]["company_name"] = "示例丙"
+        self.submit("ambiguous_job_title")
+        again, = self.rows(dashboard_metric="pending_takeover")
+        self.assertTrue(again["muted"])
+        self.assertEqual(first["token"], again["token"])
+        self.assertIn("示例丙", again["reason"])
+        self.assertNotIn("模拟乙", again["reason"])
+
+    def test_two_exact_rows_in_large_pool_scan_and_open_are_distinct(self):
+        import json
+        from test_v16108_mapping import card, config, platform_mod
+        case = fixture.ManualCooldownTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.rows.pop()
+        ctrl = case.ctrl
+        log = []
+        ctrl._on_log = lambda level, msg: log.append(msg)
+        def records(stage):
+            data = [json.loads(m.split(" ", 1)[1]) for m in log if m.startswith("reply_job_diagnostic ")]
+            return [d for d in data if d["stage"] == stage]
+
+        title = case.rows[0]["job_title"]
+        live = card(title, "mock-live")
+        old = card(title, "mock-old")
+        self.s._published_jobs_date = platform_mod._china_today_iso()
+        self.s._published_jobs_meta = dict(ok=True, partial=True)
+        self.s._published_jobs = [live]
+        ctrl.project_reply_mapping = self.s._project_reply_mapping
+        ctrl.reply_title_cards = self.s._reply_title_cards
+        ctrl.boss_job_recruiting_status = self.s._boss_job_recruiting_status
+        client = ctrl.platform_client
+        client.active_mapping = {}
+        saved = config(live, auto_reply=False)
+        client._daily_mappings = [config(old, job_id=333), saved] + [
+            config(card(f"合成岗位{i}", f"example-{i}")) for i in range(151)]
+        for _ in range(2):
+            case.now += 180
+            ctrl.process_unread_round(trigger="after_candidate")
+        self.assertFalse(case.boss.opened_conv_ids)
+        self.assertFalse(case.boss.sent_batches)
+        self.assertEqual(ctrl._stats["handoffs"], 0)
+        self.assertFalse(records("open_result"))
+        first, second = records("conversation_row")
+        self.assertEqual(first["thread_ref"], second["thread_ref"])
+        self.assertNotIn(case.a, first["thread_ref"])
+        result = records("row_mapping")[0]
+        counts = result["candidates"]
+        self.assertEqual(counts["daily"]["count"], 153)
+        self.assertEqual((counts["before_card_filter"], counts["after_card_filter"]), (2, 1))
+        self.assertEqual([(r["kept"],r["enabled"]) for r in counts["matched_rows"]],
+                         [(False,True),(True,False)])
+        self.assertNotIn("mock-live", str(result))
+        saved["auto_reply"] = True
+        case.now += 180
+        ctrl.process_unread_round(trigger="after_candidate")
+        self.assertEqual(case.boss.opened_conv_ids, [case.a])
+        opened, = records("open_result")
+        self.assertTrue(opened["ok"])
+        self.assertEqual(opened["trace_id"], records("row_mapping")[-1]["trace_id"])
+
     def test_diagnostics_do_not_contain_input(self):
         logs = []
         self.ctrl._on_log = lambda _, msg: logs.append(msg)

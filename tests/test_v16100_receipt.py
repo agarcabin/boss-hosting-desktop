@@ -53,7 +53,7 @@ class DetachedReceiptTests(unittest.TestCase):
             age = clock.now - self.clicks[0][0]
             self.observations.append(age)
             i = len(self.observations)
-            selected = mode == "stable" or (mode == "repaint" and i >= 2)
+            selected = mode in ("stable", "recall_after_first") or (mode == "repaint" and i >= 2)
             d = dict(before, draft=draft, selected_row_id="conv-original" if selected else "",
                      chat_diagnostics=dict(selected_row_count=int(selected), same_header_identity_count=int(selected)))
             if mode.startswith("native_"):
@@ -70,6 +70,9 @@ class DetachedReceiptTests(unittest.TestCase):
                 d.update(messages=[], all_messages=[])
             if mode == "card_changed":
                 d["all_messages"] = [dict(events[0], card_text="其他卡片")]
+            if mode == "recall_after_first" and self.receipt.called:
+                d["all_messages"] = events + [{"role": "system", "text": "你撤回了一条消息"}]
+                return d
             if age >= delay:
                 bubble = dict(role="recruiter", id=f"aid:{i}" if mode=="unstable" else "aid:new",
                               kind="text", text=text if mode!="mismatch" else text+"！")
@@ -92,6 +95,12 @@ class DetachedReceiptTests(unittest.TestCase):
         self.assertEqual(len(self.clicks), 0 if mode == "before_submit" else 1)
         self.assertEqual(self.writes, [text])
         return out
+
+    def test_manual_recall_after_first_segment(self):
+        result = self.exercise(mode="recall_after_first", history=True, multiple=True)
+        self.receipt.assert_called_once()
+        self.assertEqual(result.get("detail_reason", result["reason"]), "message_recalled")
+        self.assertEqual(len(result["sent_texts"]), 1)
 
     def test_two_slow_stable_reads_allow_exactly_one_more_observation(self):
         for delay in (13, 60):

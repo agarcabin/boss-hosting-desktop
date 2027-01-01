@@ -533,8 +533,8 @@ class TestBeta20BossWindowLostCheckToggle(unittest.TestCase):
 
 class TestBeta20VersionAlignment(unittest.TestCase):
     def test_beta_version_alignment(self):
-        expected = "1.6.139"
-        expected_manifest = "1.6.139.0"
+        expected = "1.6.145"
+        expected_manifest = "1.6.145.0"
 
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_json["version"], expected)

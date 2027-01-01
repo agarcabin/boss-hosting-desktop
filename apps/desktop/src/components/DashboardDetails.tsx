@@ -215,7 +215,7 @@ export function DashboardDetails({ metric, scope, account, count, onBack, onConf
                 <time>{r.time}</time>
               </span>
               {r.job && <span className="record-card__job">岗位：{r.job}</span>}
-              {r.detail && <span className="metric-text">{metric === 'replied' ? '对方：' : ''}{r.detail}</span>}
+              {r.detail && <span className={r.takeover?.issue_kind === 'ambiguous_job_title' ? 'metric-text reply-conflict' : 'metric-text'}>{metric === 'replied' ? '对方：' : ''}{r.detail}</span>}
               {r.answer && <span className="metric-text metric-answer">回复：{r.answer}</span>}
             </button>
             {r.takeover && <ReplyIssueActions account={account} item={r.takeover}

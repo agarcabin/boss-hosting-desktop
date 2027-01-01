@@ -116,6 +116,7 @@ class VisualAdapterTests(unittest.TestCase):
             server = Mock(_use_job_worker=True, boss=adapter_for(), _boss_ui_lock=threading.Lock(),
                           _lock=threading.Lock())
             server.has_active_loop.return_value = False
+            server._daily_check_key.return_value = None
             server._fetch_jobs_timing_stats.return_value = dict(sample_count=0, recommended_duration_ms=3000)
             with patch("job_paging.time.sleep"), patch("job_paging.isolated_fetch", side_effect=[
                     TimeoutError(), TimeoutError(), TimeoutError(), dict(ok=False, code="job_ocr_unverified", jobs=[])

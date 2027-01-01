@@ -378,7 +378,35 @@ function restoreSettings(row: RowConfigDraft, saved?: CardSettings): RowConfigDr
     greetTarget: saved.greetTarget == null ? row.greetTarget : clampGreetTarget(saved.greetTarget) };
 }
 
-function readEdits(key: string): { manualJobs: BossPublishedJob[]; titles: Record<string,string> } {
+type HistoryItem = SavedJobList['items'][number];
+type LocalCard = BossPublishedJob & { restoredFrom?: HistoryItem };
+
+// A restored listing is an editable local card, never evidence that a BOSS job is open.
+// Reuse a verified pair, or require one exact company + position match for older snapshots.
+export function restoredBinding(
+  item: HistoryItem, companies: SelectorCompanyGroup[],
+  rows: Array<JobConfigItem | NonNullable<PlatformStatusResult['active_mapping']>>,
+  account: Pick<SavedJobList, 'account_id' | 'account_label'>,
+) {
+  const pairs = new Map<string, {companyId: number; jobId: number}>();
+  for (const row of rows) {
+    if (row.boss_account_id ? String(row.boss_account_id) !== account.account_id :
+        row.boss_account_label && row.boss_account_label !== '当前BOSS账号' &&
+        row.boss_account_label !== account.account_label) continue;
+    const native = row.boss_job_id || (row.boss_job_key?.startsWith('boss-id:') && row.boss_job_key.slice(8));
+    if (native && item.id ? String(native) !== item.id : !item.key || row.boss_job_key !== item.key) continue;
+    const companyId = Number(row.company_id);
+    const jobId = Number(('cloud_job_id' in row && row.cloud_job_id) || row.job_id);
+    if (companyId && jobId) pairs.set(companyId + ':' + jobId, {companyId, jobId});
+  }
+  if (pairs.size) return pairs.size === 1 ? [...pairs.values()][0] : null;
+  if (!item.company || !item.position) return null;
+  const hits = companies.filter(c => c.company_name === item.company).flatMap(c =>
+    c.jobs.filter(j => j.title === item.position).map(j => ({companyId:c.company_id, jobId:j.job_id})));
+  return hits.length === 1 ? hits[0] : null;
+}
+
+function readEdits(key: string): { manualJobs: LocalCard[]; titles: Record<string,string> } {
   try {
     const data = key && JSON.parse(localStorage.getItem(key) || 'null');
     if (Array.isArray(data?.manualJobs) && data.manualJobs.every((j: BossPublishedJob) =>
@@ -393,7 +421,7 @@ export function compareSavedJobs(
 ) {
   const id = String(meta?.boss_account_id || '');
   const label = meta?.observed_account_label || (meta?.account_label !== '当前BOSS账号' && meta?.account_label) || '';
-  const verified = !!meta?.ok && !meta.scope_unverified && !!(id || label);
+  const verified = !!meta?.ok && !meta.scope_unverified && meta.code !== 'boss_account_changed' && !!(id || label);
   const exact = id ? lists.find(list => list.account_id === id) : undefined;
   const byLabel = label ? lists.filter(list => list.account_label === label) : [];
   // Keep the comparison anchored to the scan, even after a platform status refresh.
@@ -501,7 +529,8 @@ function MappingEditor({
     return { manualJobs: cards.filter((j,i) => cards.findIndex(c => c.title === j.title) === i),
       titles:{...unbound?.titles, ...edits.titles}, migrated: !!unbound };
   });
-  const [manualJobs, setManualJobs] = useState<BossPublishedJob[]>(initial.manualJobs);
+  const [manualJobs, setManualJobs] = useState<LocalCard[]>(initial.manualJobs);
+  const restoreTarget = React.useRef<string | null>(null);
   const [titleOverrides, setTitleOverrides] = useState<Record<string, string>>(initial.titles);
   const [editingTitleKey, setEditingTitleKey] = useState<string | null>(null);
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
@@ -517,11 +546,11 @@ function MappingEditor({
     } catch { onNotify('本地保存失败，本次修改仅在当前页面有效', 'warn'); }
   }, [manualJobs, titleOverrides, storageKey]);
 
-  const openJobs = useMemo<BossPublishedJob[]>(() => {
+  const openJobs = useMemo<LocalCard[]>(() => {
     // A display edit never changes BOSS identity, aliases or sort keys.
     const names = new Set(publishedJobs.flatMap(job => [job.title, ...(job.title_aliases ?? [])]));
-    const cards: BossPublishedJob[] = [...publishedJobs];
-    const append = (job: BossPublishedJob) => {
+    const cards: LocalCard[] = [...publishedJobs];
+    const append = (job: LocalCard) => {
       if (names.has(job.title) || cards.some(c => c.key === job.key ||
           (job.boss_job_id && job.boss_job_id === c.boss_job_id))) return;
       cards.push(job);
@@ -531,10 +560,19 @@ function MappingEditor({
     const blocked = meta?.scope_unverified || meta?.code === 'boss_account_changed';
     const incomplete = !blocked && (!meta?.ok || meta.partial || meta.paging?.complete === false);
     const previous = compareSavedJobs(publishedJobs, meta, platformStatus.saved_job_lists ?? []).previous;
+    const replaced = new Set<string>();
+    if (!blocked) for (const card of manualJobs) {
+      const prior = card.restoredFrom;
+      if (!prior) continue;
+      if (publishedJobs.some(j => j.key === prior.key || j.boss_job_key === prior.key ||
+          (prior.id && (j.boss_job_id === prior.id || j.key === 'boss-id:' + prior.id)))) {
+        replaced.add(card.key);
+      } else append(card);
+    }
     for (const saved of jobConfigs) {
       const key = saved.boss_job_key;
       const title = saved.boss_published_title?.trim();
-      if (!title || !key || blocked) continue;
+      if (!title || !key || blocked || replaced.has(key)) continue;
       if (meta?.boss_account_id && saved.boss_account_id && String(saved.boss_account_id) !== String(meta?.boss_account_id)) continue;
       if (key.startsWith('manual:') && !saved.boss_job_id) append(manualCard(title, key));
       else if (saved.boss_job_status === '上次识别' && incomplete)
@@ -542,10 +580,10 @@ function MappingEditor({
           status_label:'上次识别', source:'retained'});
     }
     if (!blocked) {
-      for (const job of manualJobs) append(job);
+      for (const job of manualJobs) if (!job.restoredFrom) append(job);
       if (incomplete) for (const j of incoming) append({...j, status_label:'上次识别', source:'retained'});
       for (const item of previous?.items ?? []) {
-        if (!item.key || !item.title) continue;
+        if (!item.key || !item.title || replaced.has(item.key)) continue;
         if (item.key.startsWith('manual:')) append(manualCard(item.title, item.key));
         else if (incomplete && !hasFullScan && previous?.items.filter(i => i.title === item.title).length === 1)
           append({key:item.key, title:item.title, boss_job_id:item.id || null, city:item.city,
@@ -557,10 +595,24 @@ function MappingEditor({
 
   const comparison = useMemo(() => {
     const result = compareSavedJobs(openJobs, publishedJobsMeta, platformStatus.saved_job_lists ?? []);
-    const used = new Set(openJobs.map(job => job.key));
+    const used = new Set(openJobs.flatMap(job => [job.key, job.restoredFrom?.key]));
     result.missing = result.missing.filter(i => !used.has(i.key));
     return result;
   }, [openJobs, publishedJobsMeta, platformStatus.saved_job_lists]);
+
+  // Display names and historical aliases are not current BOSS publications.
+  const duplicateTitles = useMemo(() => {
+    const groups = new Map<string, Set<string>>();
+    for (const job of openJobs) {
+      if (job.status !== 'active' || job.source === 'retained') continue;
+      const title = job.title.trim().replace(/\s+/g, ' ');
+      if (!title) continue;
+      const ids = groups.get(title) ?? new Set<string>();
+      ids.add(job.boss_job_id ? 'boss-id:' + job.boss_job_id : job.boss_job_key || job.key);
+      groups.set(title, ids);
+    }
+    return groups;
+  }, [openJobs]);
 
   const titleCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -582,16 +634,16 @@ function MappingEditor({
     return map;
   }, [jobConfigs, publishedJobsMeta?.boss_account_id]);
 
-  const configFor = (job: BossPublishedJob) => {
+  const configFor = (job: LocalCard) => {
     const config = configByJobKey.get(job.boss_job_key || job.key) ??
-      (titleCounts.get(job.title) === 1 ? configByJobKey.get('title:' + job.title) : undefined);
+      (!job.restoredFrom && titleCounts.get(job.title) === 1 ? configByJobKey.get('title:' + job.title) : undefined);
     if (config?.boss_job_id && job.boss_job_id && String(config.boss_job_id) !== String(job.boss_job_id)) return;
     return config;
   };
 
-  const displayFor = (job: BossPublishedJob) =>
+  const displayFor = (job: LocalCard) =>
     (titleOverrides[job.key] ?? configFor(job)?.boss_display_title ??
-      comparison.previous?.items.find(i => i.key === job.key)?.display) || job.title;
+      job.restoredFrom?.display ?? comparison.previous?.items.find(i => i.key === job.key)?.display) || job.title;
 
   const savedMappingByTitle = useMemo(() => {
     const map = new Map<string, { companyId: number; jobId: number; companyName: string; jobName: string; replyEnabled: boolean; followupEnabled: boolean }>();
@@ -720,6 +772,19 @@ function MappingEditor({
               greetCompleted: Math.max(0, backendCfg.greet_completed ?? existing.greetCompleted),
             };
           }
+        } else if (bJob.restoredFrom) {
+          if (existing?.dirty) continue;
+          const item = bJob.restoredFrom;
+          const pair = restoredBinding(item, companies,
+            [...jobConfigs, ...dailyMappings, ...(activeMapping ? [activeMapping] : [])],
+            { account_id: String(publishedJobsMeta?.boss_account_id || ''),
+              account_label: publishedJobsMeta?.observed_account_label || publishedJobsMeta?.account_label || '' });
+          next[bJob.key] = {
+            companyId: pair?.companyId ?? null, jobId: pair?.jobId ?? null,
+            companyName: item.company, jobName: item.position,
+            autoReply: false, autoFollowup: false, autoGreet: false, greetTarget: 0, greetCompleted: 0,
+            error: null, suggested: false, dirty: false,
+          };
         } else if (savedMapping && !existing?.dirty) {
           next[bJob.key] = {
             companyName: savedMapping.companyName,
@@ -755,7 +820,8 @@ function MappingEditor({
         }
       }
       return next;
-    }, [openJobs, configByJobKey, savedMappingByTitle, titleCounts, companies, isHostingRunning, settings],
+    }, [openJobs, configByJobKey, savedMappingByTitle, titleCounts, companies, isHostingRunning, settings,
+        jobConfigs, dailyMappings, activeMapping, publishedJobsMeta],
   );
   const [drafts, setDrafts] = useState(() => hydrateDrafts({}));
   useEffect(() => { setDrafts(hydrateDrafts); }, [hydrateDrafts]);
@@ -899,9 +965,16 @@ function MappingEditor({
   const mappingOpen = mappingOverride ?? (!!picker || pending.length > 0 || openJobs.length === 0);
   const jobSet = JSON.stringify(openJobs.map(job => job.key).sort());
   useEffect(() => {
-    setMappingOverride(null);
+    const key = restoreTarget.current;
+    restoreTarget.current = null;
+    setMappingOverride(key ? true : null);
     setPicker(null);
     setSlots(null);
+    if (key) requestAnimationFrame(() => {
+      const card = document.getElementById(idPrefix + '-job-' + encodeURIComponent(key));
+      card?.focus({ preventScroll: true });
+      card?.scrollIntoView({ block: 'nearest' });
+    });
   }, [jobSet, publishedJobsMeta?.account_label]);
   useEffect(() => {
     if (open === false || publishedJobsLoading) {
@@ -969,7 +1042,9 @@ function MappingEditor({
     }
     revealMapping();
     const title = mappingRequest.title.trim().replace(/\s+/g, ' ');
-    const matches = openJobs.filter(job => {
+    const current = openJobs.filter(job => job.source !== 'retained' && job.status === 'active' &&
+      job.title.trim().replace(/\s+/g, ' ') === title);
+    const matches = current.length ? current : openJobs.filter(job => {
       const names = [job.title, job.boss_published_title, ...(job.title_aliases ?? []), ...(configFor(job)?.boss_title_aliases ?? [])];
       return title && names.some(name => name?.trim().replace(/\s+/g, ' ') === title);
     });
@@ -1079,6 +1154,21 @@ function MappingEditor({
   };
 
   const [deleting, setDeleting] = useState(false);
+  const restoreDisabled = locked || busyTop !== null || publishedJobsLoading || deleting || !!picker ||
+    editingTitleKey !== null || !storageKey || !comparison.verified || !!confirmKey ||
+    Boolean(comparison.previous?.account_id && publishedJobsMeta?.boss_account_id &&
+      comparison.previous.account_id !== String(publishedJobsMeta.boss_account_id));
+  const restoreCard = (item: HistoryItem) => {
+    if (restoreDisabled || restoreTarget.current || !comparison.missing.includes(item)) return;
+    if (openJobs.some(j => j.title === item.title || j.title_aliases?.includes(item.title))) {
+      onNotify('已有同名岗位，请先核对当前卡片。', 'warn');
+      return;
+    }
+    const card = { ...manualCard(item.title), city: item.city, restoredFrom: item };
+    restoreTarget.current = card.key;
+    setManualJobs(prev => [...prev, card]);
+    onNotify('已还原到岗位映射，请核对映射和开关。', 'info');
+  };
   const deleteCard = async (job: BossPublishedJob) => {
     if (locked || deletionLocked || deleting || !onDeleteCard) return;
     setDeleting(true);
@@ -1250,18 +1340,23 @@ function MappingEditor({
           </div>
         )}
         {!publishedJobsLoading && comparison.previous && comparison.missing.length > 0 && (
-          <details className="job-history" key={comparison.previous.saved_at} open>
+          <details className="job-history" key={comparison.previous.saved_at}>
             <summary>上次保存 · 本次未识别 {comparison.missing.length} 岗</summary>
             <div className="job-history__note">
               {[comparison.previous.account_label, comparison.previous.saved_at?.slice(0, 16).replace('T', ' ')]
                 .filter(Boolean).join(' · ')}
-              <div>仅供核对，不计入本次托管。可刷新本地岗位重新识别。</div>
+              <div>{comparison.verified ? '还原后，招呼、回复和跟进默认关闭。' : '请刷新本地岗位，确认当前账号后再还原。'}</div>
             </div>
             {comparison.missing.map(item => (
               <div className="job-history__row" key={item.key}>
-                <strong>{item.display || item.title}</strong>
-                {item.display && item.display !== item.title && <div>发布标题 · {item.title}</div>}
-                <div>{[item.city, item.company, item.position].filter(Boolean).join(' · ')}</div>
+                <div>
+                  <strong>{item.display || item.title}</strong>
+                  {item.display && item.display !== item.title && <div>发布标题 · {item.title}</div>}
+                  <div>{[item.city, item.company, item.position].filter(Boolean).join(' · ')}</div>
+                </div>
+                <button type="button" className="btn btn-xs btn-secondary job-history__restore"
+                  aria-label={'还原 ' + (item.display || item.title)} disabled={restoreDisabled}
+                  title={locked ? lockedHint : '还原到岗位映射'} onClick={() => restoreCard(item)}>还原</button>
               </div>
             ))}
           </details>
@@ -1303,7 +1398,8 @@ function MappingEditor({
             <div className="boss-mapping-list">
               {displayJobs.map((bJob, idx) => {
                 const rowTitle = displayFor(bJob);
-                const ambiguous = titleCounts.get(bJob.title) !== 1;
+                const group = duplicateTitles.get(bJob.title.trim().replace(/\s+/g, ' '));
+                const ambiguous = bJob.source !== 'retained' && bJob.status === 'active' && (group?.size ?? 0) > 1;
                 const draft: RowConfigDraft = drafts[bJob.key] ?? {
                   companyId: null,
                   jobId: null,
@@ -1330,7 +1426,7 @@ function MappingEditor({
                 const state = mappingStates.get(bJob.key);
                 const mapped = state === 'mapped';
                 const saved = mapped || state === 'unverified' || state === 'invalid';
-                const origin = bJob.source === 'retained' && saved ? '上次保存' : comparison.badges.get(bJob.key);
+                const origin = bJob.restoredFrom ? '已还原' : bJob.source === 'retained' && saved ? '上次保存' : comparison.badges.get(bJob.key);
                 const mappedCompany = selectedCloudComp?.company_name || draft.companyName ||
                   (draft.companyId == null ? '企业待核对' : `企业 #${draft.companyId}`);
                 const mappedPosition = selectedCloudJob?.title || draft.jobName || `岗位 #${draft.jobId}`;
@@ -1399,8 +1495,11 @@ function MappingEditor({
                     </div>
                     {bJob.source !== 'manual_mapping' && bJob.source !== 'retained' && bJob.status_label && bJob.status_label !== '开放中' && bJob.status_label !== origin &&
                       <span className="boss-map-row__meta">{bJob.status_label}</span>}
-                    {subtitleParts.length > 0 && (
-                      <span className="boss-map-row__meta">{subtitleParts.join(' · ')}</span>
+                    {ambiguous && (
+                      <div className="job-duplicate">
+                        <span>同名岗位</span>
+                        <small>{[subtitleParts.join(' · '), '共 ' + group?.size + ' 岗'].filter(Boolean).join(' · ')}</small>
+                      </div>
                     )}
                     {hasMetrics && (
                       <div

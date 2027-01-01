@@ -1018,6 +1018,9 @@ class FollowUpController:
         elapsed_before: int = 0,
     ) -> dict[str, Any]:
         """Start a background follow-up reply round."""
+        # Resolve before launching the worker, so it cannot borrow a later selection.
+        scope_fn = getattr(self, "scope_fn", None)
+        scope = scope_fn() if scope_fn is not None else None
         base_cfg = self.get_config()
         effective_cfg = dict(base_cfg)
         if trigger == "interval":
@@ -1061,7 +1064,8 @@ class FollowUpController:
             def _worker() -> None:
                 # During an interval round the standalone reply poll must not
                 # change chat selection or scroll position between candidates.
-                with self.ui_lock if trigger == "interval" else contextlib.nullcontext():
+                guard = self.auto_reply._using_reply_scope(scope) if scope is not None else contextlib.nullcontext()
+                with guard, self.ui_lock if trigger == "interval" else contextlib.nullcontext():
                     result = self.run_once(
                         config_override=effective_cfg,
                         trigger=self._trigger,

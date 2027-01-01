@@ -41,6 +41,220 @@ class Mapping108(TestCase):
     def save(self, *items):
         return self.srv._rpc_platform_job_configs_save({"items": list(items)})
 
+    def _hosting_inventory(self):
+        jobs = [card("合成岗" + str(i), "open" + str(i)) for i in range(11)]
+        self.srv._published_jobs = jobs
+        saved = {j["key"]: config(j, auto_reply=i >= 2) for i, j in enumerate(jobs)}
+        for i in range(142):
+            old = card(jobs[i]["title"] if i < 3 else "历史岗" + str(i), "archive" + str(i))
+            saved[old["key"]] = config(old, job_id=300, cloud_job_id=300)
+        self.client._daily_mappings = saved
+        self.client._active_mapping = config(card("之前的绑定", "prior"))
+        self.srv._published_jobs_meta.update(partial=True)
+        return jobs
+
+    def test_142_only_nine_checked_cards_from_153_even_with_partial_inventory(self):
+        jobs = self._hosting_inventory()
+        for partial in (True, False):
+            self.srv._published_jobs_meta.update(partial=partial)
+            scope = self.srv._checked_reply_scope("schedule")
+            self.assertEqual(len(scope), 9)
+            pool = self.ctrl._reply_mapping_candidates()
+            with self.ctrl._using_reply_scope(scope), patch.object(
+                    self.client, "daily_mappings_list", side_effect=AssertionError("full list during polling")):
+                self.assertEqual(set(self.ctrl._known_boss_job_titles()), {j["title"] for j in jobs[2:]})
+                for title in ("合成岗0", "合成岗1", "历史岗55", "之前的绑定", "未登记岗"):
+                    self.assertEqual(self.resolve(title, allow_active_fallback=True, mapping_pool=pool)
+                                     ["unmapped_reason"], "reply_disabled")
+                self.assertEqual(self.resolve("合成岗2")["boss_job_id"], "open2")
+                self.assertEqual(self.resolve("合成岗2")["job_id"], 22)
+            self.assertEqual(len(self.client.daily_mappings_list()), 153)
+
+    def test_142_submission_is_the_ceiling_even_if_all_saved_switches_are_on(self):
+        jobs = self._hosting_inventory()
+        checked = config(jobs[2], boss_title_aliases=["历史岗55"])
+        rows = [checked, config(jobs[3], auto_reply=False)]
+        self.client._daily_mappings[jobs[2]["key"]]["boss_title_aliases"] = ["历史岗55"]
+        scope = self.srv._make_reply_scope(rows)
+        rows[1]["auto_reply"] = True
+        checked["boss_published_title"] = "历史岗55"
+        with self.ctrl._using_reply_scope(scope):
+            self.assertEqual(self.ctrl._known_boss_job_titles(), ("合成岗2",))
+            self.assertFalse(self.resolve("合成岗3")["mapped"])
+            self.assertFalse(self.resolve("合成岗4")["mapped"])
+            self.assertFalse(self.resolve("历史岗55")["mapped"])
+        with self.ctrl._using_reply_scope(self.srv._make_reply_scope([rows[1]])):
+            self.assertFalse(self.resolve("合成岗2")["mapped"])
+            self.assertTrue(self.resolve("合成岗3")["mapped"])
+        self.assertIsNone(self.ctrl._reply_scope.get())
+
+    def test_142_changed_binding_account_switch_or_inventory_revokes_permission(self):
+        job = self._hosting_inventory()[2]
+        scope = self.srv._make_reply_scope([config(job)])
+        row = self.client._daily_mappings[job["key"]]
+        with self.ctrl._using_reply_scope(scope):
+            guard = self.ctrl._mapping_recheck_guard(self.ctrl._platform_reply_session(), job["title"],
+                                                      self.resolve(job["title"]), None)
+            self.assertIsNone(guard())
+            for target, change in ((row, dict(auto_reply=False)), (row, dict(job_id=80)),
+                                   (row, dict(company_id=42)), (job, dict(status="closed")),
+                                   (job, dict(source="retained")), (job, dict(title="改名后")),
+                                   (self.srv._published_jobs_meta, dict(boss_account_id="changed"))):
+                with patch.dict(target, change):
+                    self.assertEqual(guard(), "mapping_changed")
+            with patch.object(self.client, "reply_session_stamp", return_value=("another", 2)):
+                self.assertFalse(self.resolve(job["title"])["mapped"])
+            self.srv._published_jobs.remove(job)
+            self.assertFalse(self.resolve(job["title"])["mapped"])
+
+    def test_142_live_duplicate_cannot_be_disambiguated_by_switch(self):
+        job = self._hosting_inventory()[2]
+        self.srv._published_jobs.append(card(job["title"], "different"))
+        with self.ctrl._using_reply_scope(self.srv._make_reply_scope([config(job)])):
+            self.assertEqual(self.resolve(job["title"])["unmapped_reason"], "ambiguous_job_title")
+        with self.ctrl._using_reply_scope(()):
+            self.assertEqual(self.resolve(job["title"])["unmapped_reason"], "reply_disabled")
+
+    def test_142_no_scope_no_navigation_no_restart_from_history(self):
+        self._hosting_inventory()
+        for scope in (None, ()):
+            result = self.ctrl.process_unread_round(reply_scope=scope)
+            self.assertFalse(result["navigated_chat"])
+            self.assertEqual(result["reason"], "no_reply_mapping")
+        with self.assertRaises(protocol.ProtocolError):
+            self.ctrl.resume_standalone()
+        self.srv._published_jobs = []
+        with self.assertRaises(protocol.ProtocolError):
+            self.srv._checked_reply_scope("reply_start")
+
+    def test_142_scan_skips_old_and_unchecked_before_opening_and_never_queues_them(self):
+        import test_reply_followup_engine as fixture
+        case = fixture.ManualCooldownTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        jobs = self._hosting_inventory()
+        actual = case.rows[1]["job_title"]
+        jobs[2]["title"] = actual
+        self.client._daily_mappings[jobs[2]["key"]] = config(jobs[2])
+        scope = self.srv._make_reply_scope([config(jobs[2])])
+        ctrl = case.ctrl
+        ctrl.live_reply_bindings = self.srv._live_reply_bindings
+        ctrl.reply_title_cards = self.srv._reply_title_cards
+        ctrl.boss_job_recruiting_status = self.srv._boss_job_recruiting_status
+        ctrl._queue_skipped_handoff = Mock()
+        ctrl.platform_client.daily_mappings_list = Mock(side_effect=AssertionError("history scanned"))
+        case.rows[0]["job_title"] = "历史岗55"
+        case.rows[1]["job_title"] = "合成岗3"
+        for _ in range(2):
+            case.now += 180
+            ctrl.process_unread_round(trigger="standalone_poll", reply_scope=scope)
+        self.assertFalse(case.boss.opened_conv_ids)
+        self.assertFalse(case.boss.sent_batches)
+        ctrl._queue_skipped_handoff.assert_not_called()
+        case.rows[1]["job_title"] = actual
+        case.now += 180
+        ctrl.process_unread_round(trigger="after_candidate", reply_scope=scope)
+        self.assertEqual(case.boss.opened_conv_ids, [case.b])
+        ctrl.platform_client.daily_mappings_list.assert_not_called()
+
+    def test_142_explicit_start_never_reloads_unsubmitted_cards(self):
+        jobs = self._hosting_inventory()
+        s = self.srv
+        s._prepare_hosting_display = Mock()
+        self.ctrl.start_standalone = Mock()
+        result = s._rpc_run_start({"job_configs": [config(jobs[2]), config(jobs[3], auto_reply=False)]})
+        self.assertEqual(result["detail"], "reply_only_hosting_started")
+        scope = self.ctrl.start_standalone.call_args.kwargs["reply_scope"]
+        self.assertEqual([g.title for g in scope], [jobs[2]["title"]])
+        self.assertTrue(self.client._daily_mappings[jobs[4]["key"]]["auto_reply"])
+        self.assertEqual(len(self.client.daily_mappings_list()), 153)
+
+    def test_142_schedule_and_reply_start_revalidate_saved_settings(self):
+        self._hosting_inventory()
+        s = self.srv
+        self.client.verify_schedule_session = Mock()
+        s._schedule_can_operate_account = Mock(return_value=True)
+        s._prepare_hosting_display = Mock()
+        self.ctrl.start_standalone = Mock()
+        s._schedule_start_mode("reply_only", window_label="test", mode_label="test")
+        scheduled = self.ctrl.start_standalone.call_args.kwargs["reply_scope"]
+        self.assertEqual(len(scheduled), 9)
+        s._rpc_reply_start({})
+        self.assertEqual(self.ctrl.start_standalone.call_args.kwargs["reply_scope"], scheduled)
+
+    def test_142_combined_and_handoff_pass_same_frozen_scope(self):
+        import threading
+        from types import SimpleNamespace
+        jobs = self._hosting_inventory()
+        s = self.srv
+        scope = s._make_reply_scope([config(jobs[2])])
+        cfg = SimpleNamespace(reply_scope=scope, auto_reply_enabled=True, reply_jobs_enabled=True,
+                              platform_record_owner="", dry_run=False)
+        s._build_llm_client = Mock()
+        s._loop_factory = lambda **kw: SimpleNamespace(**kw, _stop_event=threading.Event(),
+                                                       _pause_event=threading.Event())
+        loop = s._build_greeting_loop(cfg, run_id="simulated")
+        self.ctrl.process_unread_round = Mock()
+        loop.auto_reply_handler("after_candidate")
+        self.assertIs(self.ctrl.process_unread_round.call_args.kwargs["reply_scope"], scope)
+        self.ctrl.start_standalone = Mock(return_value={"standalone_state": "running",
+                                                       "latest_run_id": "handoff"})
+        self.assertTrue(s._start_reply_after_greeting("simulated", loop, "target_reached"))
+        self.assertIs(self.ctrl.start_standalone.call_args.kwargs["reply_scope"], scope)
+
+    def test_142_no_implicit_reply_for_retained_or_manual_jobs(self):
+        job = self._hosting_inventory()[2]
+        self.srv._published_jobs.remove(job)
+        manual = dict(config(job), boss_job_key="manual:demo", boss_job_id=None)
+        self.client._daily_mappings["manual:demo"] = manual
+        self.assertEqual(self.srv._make_reply_scope([config(job), manual]), ())
+        self.assertEqual(self.srv._make_reply_scope([config(self.srv._published_jobs[3], auto_reply=False)]), ())
+
+    def test_142_worker_keeps_original_scope_across_pause_and_resume(self):
+        import threading
+        jobs = self._hosting_inventory()
+        scope = self.srv._make_reply_scope([config(jobs[2])])
+        other = self.srv._make_reply_scope([config(jobs[3])])
+        seen = threading.Event()
+        def poll(**kw):
+            self.assertEqual(kw["reply_scope"], scope)
+            seen.set()
+            return {"ok": True}
+        self.ctrl.process_unread_round = Mock(side_effect=poll)
+        self.addCleanup(self.ctrl.stop_standalone)
+        self.ctrl.start_standalone(reply_scope=scope)
+        self.assertTrue(seen.wait(2))
+        self.ctrl.pause_standalone()
+        with self.assertRaises(protocol.ProtocolError):
+            self.ctrl.start_standalone(reply_scope=other)
+        seen.clear()
+        self.ctrl.resume_standalone()
+        self.assertTrue(seen.wait(2))
+        self.assertGreaterEqual(self.ctrl.process_unread_round.call_count, 2)
+
+    def test_142_followup_worker_sees_only_current_followup_cards(self):
+        import threading
+        jobs = self._hosting_inventory()
+        saved = self.client._daily_mappings
+        saved[jobs[0]["key"]]["auto_followup"] = True
+        saved["boss-id:archive55"]["auto_followup"] = True
+        ctrl = self.srv.followup_controller
+        seen = []
+        done = threading.Event()
+        def scan(**kwargs):
+            seen.extend(self.ctrl._known_boss_job_titles())
+            return {"state": "completed"}
+        ctrl.run_once = Mock(side_effect=scan)
+        ctrl.start(trigger="after_greeting", on_finished=lambda result: done.set())
+        self.assertTrue(done.wait(2))
+        self.assertEqual(seen, [jobs[0]["title"]])
+        scope = self.srv._followup_scope()
+        with self.ctrl._using_reply_scope(scope):
+            self.assertTrue(self.resolve(jobs[0]["title"])["auto_followup"])
+            self.assertFalse(self.resolve(jobs[0]["title"])["reply_enabled"])
+            saved[jobs[0]["key"]]["auto_followup"] = False
+            self.assertFalse(self.resolve(jobs[0]["title"])["mapped"])
+
     def test_platform_label_upgrade_allows_quota_save_and_keeps_receipts(self):
         c, s = self.client, self.srv
         c._user.update(display_name="示例用户")
@@ -146,11 +360,11 @@ class Mapping108(TestCase):
         self.assertTrue(self.save(*rows)["mapping_check"]["ok"])
         s._published_jobs = jobs[:12]
         s._published_jobs_meta.update(partial=True)
-        # Old alias left by a previous binding. Only the chat matcher sees two candidates.
+        # A superseded binding must not shadow the exact current card.
         stale = dict(rows[0], boss_job_key="boss:old", boss_account_label="历史昵称",
                      boss_original_title=jobs[0]["title"], job_id=999, cloud_job_id=999)
         c._daily_mappings["old"] = stale
-        self.assertEqual(self.resolve(jobs[0]["title"])["unmapped_reason"], "ambiguous_job_title")
+        self.assertEqual(self.resolve(jobs[0]["title"])["job_id"], 100)
         s._self_check_state.update(ok=True, complete=True, running=False,
             items=[dict(id="monthly_data", status="passed", monthly_outcome="cached")])
         s.boss.read_current_recommend_job_title = Mock(return_value="")
@@ -167,6 +381,54 @@ class Mapping108(TestCase):
             self.assertEqual(result["max_views"], 0)
             self.assertEqual(result["target_count"], 300)
         c._request_json.assert_not_called()
+
+    def test_current_card_beats_alias_closed_row_and_repeated_capture(self):
+        title = self.job["title"]
+        other = dict(card("白班测试岗", "j2"), title_aliases=[title])
+        self.srv._published_jobs.extend([other, dict(self.job), dict(card(title, "j3"), status="closed")])
+        self.client._daily_mappings = {"a": config(self.job), "b": config(other, job_id=99)}
+        self.assertFalse(self.srv._boss_job_title_is_ambiguous(title))
+        self.assertEqual(self.resolve(title)["job_id"], 22)
+        self.assertEqual(self.resolve(other["title"])["job_id"], 99)
+
+    def test_saved_switch_wins_over_old_binding_and_cloud_duplicate(self):
+        title = self.job["title"]
+        self.srv._published_jobs_meta.update(partial=True)
+        self.client._daily_mappings = {
+            "old": config(self.job, boss_job_key="boss:old", boss_job_id=None, job_id=99),
+            "cloud": dict(boss_published_title=title, job_id=99, reply_enabled=True),
+            "same": config(self.job, boss_original_title="旧标题", job_id=66),
+            "live": config(self.job, auto_reply=False),
+        }
+        result = self.resolve(title)
+        self.assertTrue(result["mapped"])
+        self.assertFalse(result["reply_enabled"])
+        self.assertEqual(result["job_id"], 22)
+
+    def test_duplicate_cloud_rows_only_coalesce_for_same_permissions(self):
+        self.client._daily_mappings = {"x": config(self.job), "y": config(self.job)}
+        self.assertEqual(self.resolve(self.job["title"])["job_id"], 22)
+        self.client._daily_mappings["y"]["auto_reply"] = False
+        conflict = self.resolve(self.job["title"])
+        self.assertFalse(conflict["mapped"])
+        self.assertIn("映射不一致", conflict["conflict_detail"])
+        self.assertNotIn("同名岗位", conflict["conflict_detail"])
+
+    def test_two_real_cards_disabled_or_mixed_never_send(self):
+        title = self.job["title"]
+        second = dict(card(title, "j2"), city="乙区")
+        self.srv._published_jobs.append(second)
+        self.client._daily_mappings = {
+            "first": config(self.job, auto_reply=False, boss_display_title="甲班"),
+            "second": config(second, auto_reply=False, company_name="示例乙", job_id=77)}
+        self.assertEqual(self.resolve(title)["unmapped_reason"], "reply_disabled")
+        self.client._daily_mappings["second"]["auto_reply"] = True
+        conflict = self.resolve(title)
+        self.assertFalse(conflict["mapped"] or conflict["reply_enabled"])
+        self.assertEqual(conflict["unmapped_reason"], "ambiguous_job_title")
+        for detail in ["甲班", "示例乙", "乙区", "回复已关", "回复已开"]:
+            self.assertIn(detail, conflict["conflict_detail"])
+        self.assertNotIn("boss-id:", conflict["conflict_detail"])
 
     def test_same_title_cards_have_separate_targets_and_switches(self):
         second = card(self.job["title"], "j2")

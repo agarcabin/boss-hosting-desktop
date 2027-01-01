@@ -256,6 +256,24 @@ def listing_key(row):
                "title:" + str(row.get("boss_published_title") or row.get("title") or "").strip())
 
 
+@dataclass(frozen=True)
+class ReplyBinding:
+    """One approved card for one hosting run. Never persisted or expanded by sync."""
+    session: tuple[str, int]
+    account: str
+    slot: str
+    key: str
+    title: str
+    company_id: int | None
+    job_id: int
+    followup: bool = False
+
+
+def reply_switch(row, *, followup=False):
+    enabled = row.get("auto_reply", row.get("reply_enabled", False))
+    return row.get("auto_followup", enabled) is True if followup else bool(enabled)
+
+
 def platform_job_label(user):
     if isinstance(user, dict):
         for key in ("display_name", "employee_name", "full_name", "username"):
@@ -1528,6 +1546,26 @@ class PlatformClient:
                     item.setdefault("sort_order", 10_000 + idx_m)
             self._persist_session()
             return list(self._job_sort_order)
+
+    def reply_binding_slots(self, keys):
+        """Locate exact saved card keys once at startup, without a title fallback."""
+        with self._lock:
+            return [(slot, dict(row)) for slot, row in self._daily_mappings.items()
+                    if listing_key(row) in keys]
+
+    def checked_reply_bindings(self, scope):
+        """Saved settings can revoke a grant, never supply additional reply candidates."""
+        with self._lock:
+            session = self.reply_session_stamp()
+            result = []
+            for grant in scope:
+                row = self._daily_mappings.get(grant.slot)
+                if (grant.session != session or not row or listing_key(row) != grant.key
+                        or not reply_switch(row, followup=grant.followup)
+                        or row.get("job_id") != grant.job_id or row.get("company_id") != grant.company_id):
+                    continue
+                result.append((grant, dict(row)))
+            return result
 
     def daily_mappings_list(self) -> list[dict[str, Any]]:
         with self._lock:

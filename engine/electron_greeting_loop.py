@@ -161,7 +161,7 @@ def format_decision_reason_zh(
     exact_map = {
         "already_greeted": "推荐页卡片已显示沟通过，自动跳过",
         "overlay_already_greeted": "简历浮层显示已沟通过，自动跳过",
-        "overlay_stuck_same_candidate": "简历浮层未能切换至下一位候选人（防卡死保护），转人工复核",
+        "overlay_stuck_same_candidate": "上一份简历未关闭，重新核对推荐页",
         "resume_rejection_prompt": "BOSS 显示不合适原因弹窗，已暂停，请人工复查",
         "list_veto": "命中列表卡片否决词，自动跳过",
         "list_prefilter_miss": "未命中列表卡片初筛词，自动跳过",
@@ -423,6 +423,7 @@ class LoopConfig:
     operation_counts: OperationCounts | None = None
     # A time slot may narrow the actions enabled on the cards, never add one.
     reply_jobs_enabled: bool = True
+    reply_scope: tuple = ()
     followup_jobs_enabled: bool = True
 
 
@@ -2549,6 +2550,8 @@ class ElectronGreetingLoop:
             self._pause_for_region("无法读取推荐区域：" + type(exc).__name__)
 
     def _pause_for_region(self, reason, *, code="recommend_region_mismatch"):
+        if getattr(self, "_resume_recovery", None):
+            raise be.BossElectronError(reason)
         self._region_proof = None
         self._recommend_job_synced = False
         self._emit_log("warning", "推荐区域核验失败，已暂停托管。" + reason)
@@ -2911,6 +2914,77 @@ class ElectronGreetingLoop:
 
     def _recover_stuck_before_retry(self, card):
         """Only retry a card after two clean observations of the same live recommendation page."""
+        conflict = getattr(self, "_pending_close_hold", "") == "conflict"
+        for delay in (1., 5.):
+            self._interruptible_sleep(delay)
+            try:
+                if self._review_resume_close(card):
+                    return True
+            except _LoopHalt:
+                raise
+            except Exception as exc:
+                self._emit_log("warning", f"简历复查异常 {type(exc).__name__}")
+            if conflict:
+                return False
+        return False
+
+    def _begin_resume_recovery(self, card, summary):
+        win = self.boss.bound_window
+        hwnd = getattr(self, "_stuck_hwnd", None) or getattr(win, "hwnd", None)
+        account = card.native_account_id or getattr(getattr(self, "_stuck_resume", None), "native_account_id", "")
+        self._resume_recovery = (hwnd, account)
+        self._fresh_batch_cards_mono = -999.
+        self._recommend_job_synced = self._recommend_filters_synced = False
+        self._filter_job = self._applied_list_filters = self._failed_filter_sync = self._region_proof = None
+        self._pre_action_gate()
+        refreshed = False
+        try:
+            refreshed = self.boss.refresh_after_resume_failure(hwnd, account, "recommend")
+        except Exception as exc:
+            self._emit_log("warning", f"BOSS 刷新未确认 {type(exc).__name__}")
+        action = "已请求刷新 BOSS" if refreshed else "未重复刷新 BOSS"
+        self._emit_log("warning", f"简历关闭重试未成功，{action}，跳过当前操作并重新核对岗位和筛选 skip_issue=resume_open_failed")
+        self._emit_progress(summary, stage="running", detail="resume_recovery")
+        self._interruptible_sleep(2.)
+        raise _LoopHalt("resume_recovery", state="running")
+
+    def _resume_page_ready(self):
+        hwnd, account = self._resume_recovery
+        with self._ui_lock:
+            self._pre_action_gate()
+            state = self.boss.detect_state(ax_timeout_s=.4)
+            if (state.get("state") != "workbench_ready" or not self.boss.bound_window
+                    or self.boss.bound_window.hwnd != hwnd
+                    or (account and self.boss.read_bound_native_account_id() != account)):
+                return False
+            if state.get("active_module") == "recommend" and self._probe_for_close() is not None:
+                # A failed refresh must not leave the run waiting forever for manual intervention.
+                expected = getattr(self, "_pending_close", None)
+                if expected and not getattr(self, "_pending_close_hold", ""):
+                    self._review_resume_close(expected)
+                return False
+            self._failed_filter_sync = None
+            nav = self._ensure_recommend_ready(state, force_job_sync=True)
+            if not nav.get("ok") or not nav.get("job_switch", {}).get("ok", self._recommend_job_synced):
+                return False
+            if not nav.get("filter_sync", {}).get("ok", self._recommend_filters_synced):
+                return False
+            self._guard_region(configure=True)
+            for _ in range(2):
+                self._interruptible_sleep(.25)
+                self._pre_action_gate()
+                state = self.boss.detect_state(ax_timeout_s=.3)
+                if (state.get("active_module") != "recommend" or state.get("state") != "workbench_ready"
+                        or not self.boss.bound_window or self.boss.bound_window.hwnd != hwnd
+                        or (account and self.boss.read_bound_native_account_id() != account)
+                        or self._probe_for_close() is not None or getattr(self.boss.bound_layers, "resume_frame", None)):
+                    return False
+            self._pending_close = self._stuck_resume = self._resume_recovery = None
+            self._pending_close_hold = ""
+            self._emit_log("info", "推荐页、岗位及筛选已核对，继续托管")
+            return True
+
+    def _review_resume_close(self, card):
         if not self._has_resume_probe() or card.native_identity_conflict:
             return False
         win = self.boss.bound_window
@@ -2928,12 +3002,11 @@ class ElectronGreetingLoop:
         stable = None
         clean = 0
         attempted = False
-        read_only = bool(getattr(self, "_pending_close_hold", ""))
+        read_only = getattr(self, "_pending_close_hold", "") in ("conflict", "replaced")
         if getattr(self, "_pending_close_hold", "") == "conflict":
-            # Stop this attempt. A later manual resume may only verify an empty surface.
+            # An identity conflict must not trigger any further close click.
             self._pending_close_hold = "read_only"
             return False
-        self._interruptible_sleep(.45)
         for sample in range(6):
             if sample:
                 self._interruptible_sleep(.22)
@@ -3000,6 +3073,7 @@ class ElectronGreetingLoop:
                 continue
             attempted = True
             expected = live
+            self._mask_close_stamp = None
             self._close_resume_overlay(live)  # Follow with two clean observations even on a late close.
         else:
             return False
@@ -5266,14 +5340,9 @@ class ElectronGreetingLoop:
                         break
                     self._emit_log("info", "已确认上一张简历关闭，重新定位当前卡片，仅重试一次")
                     continue
-            if fail_reason == "previous_resume_overlay_not_closed":
-                _, display = self._current_display_info()
-                moved = getattr(self, "_stuck_stamp", None) != self._current_window_display_stamp()
-                self._emit_log("warning", f"[{display}] 残留简历浮层未能关闭，已暂停 "
-                               f"window_changed={moved} mask_attempted={self._mask_close_stamp is not None}")
+            if fail_reason in ("previous_resume_overlay_not_closed", "overlay_stuck_same_candidate"):
                 self._rollback_aborted_preopen_judge(candidate_id, summary)
-                self._freeze_run_with_reason("overlay_stuck_same_candidate")
-                raise _LoopHalt("overlay_stuck_same_candidate", state="paused")
+                self._begin_resume_recovery(card, summary)
             if fail_reason == "already_greeted":
                 break
             if fail_reason == "already_viewed":
@@ -5325,11 +5394,6 @@ class ElectronGreetingLoop:
                 ai_reason=fail_reason,
                 stage_timings=stage_timings,
             )
-            if fail_reason == "overlay_stuck_same_candidate":
-                # Modal overlay is stuck on the previous candidate (e.g. mixed-DPI secondary display close/next miss):
-                # pause immediately instead of wasting subsequent cards in a stuck loop!
-                self._freeze_run_with_reason("overlay_stuck_same_candidate")
-                raise _LoopHalt("overlay_stuck_same_candidate", state="paused")
             return "skipped"
 
         return self._evaluate_open_overlay(
@@ -5372,6 +5436,8 @@ class ElectronGreetingLoop:
         return filters
 
     def _halt_bad_return(self, reason):
+        if getattr(self, "_resume_recovery", None):
+            raise be.BossElectronError(reason)
         self._recommend_job_synced = False
         self._emit_log("warning", f"推荐页岗位未确认，已暂停托管。{reason}")
         self._freeze_run_with_reason("recommend_job_mapping_mismatch")
@@ -6378,6 +6444,17 @@ class ElectronGreetingLoop:
                     raise _LoopHalt("manual_stop", state="stopped")
                 if self._pause_event.is_set():
                     raise _LoopHalt("manual_pause")
+                if getattr(self, "_resume_recovery", None) and not self._skip_current.is_set():
+                    try:
+                        ready = self._resume_page_ready()
+                    except _LoopHalt:
+                        raise
+                    except Exception:
+                        ready = False
+                    if not ready:
+                        self._interruptible_sleep(5.)
+                        continue
+                    refresh_attempts, empty_scroll_rounds, last_scroll = 0, 0, None
                 if self.before_greeting:
                     self._run_before_greeting(summary)
                 if self._skip_current.is_set():
@@ -6395,6 +6472,8 @@ class ElectronGreetingLoop:
                     empty_scroll_rounds = 0
                     self._emit_log("info", "已跳过当前步骤，重新读取推荐列表")
                     self._emit_progress(summary, stage="running", detail="force_skip_current")
+                    if getattr(self, "_resume_recovery", None):
+                        continue
                 if self.config.quota_store is not None:
                     selected = self._choose_quota_job()
                     if selected is None:
@@ -6724,6 +6803,9 @@ class ElectronGreetingLoop:
                         rechecked_empty_rotation = False
                         try:
                             outcome = self._process_single_card(card, candidate_fingerprint(card), summary)
+                            if getattr(self, "_pending_close", None) is not None:
+                                if not self._recover_stuck_before_retry(card):
+                                    self._begin_resume_recovery(card, summary)
                         finally:
                             self._health_stage = ("", 0.)
                     if outcome == "resume_skipped":
@@ -6781,7 +6863,7 @@ class ElectronGreetingLoop:
                     break
 
             except _LoopHalt as halt:
-                if halt.reason == "force_skip_current":
+                if halt.reason in ("force_skip_current", "resume_recovery"):
                     # The current visit is already marked seen. Never reuse its UI controls.
                     continue
                 summary.state = halt.state

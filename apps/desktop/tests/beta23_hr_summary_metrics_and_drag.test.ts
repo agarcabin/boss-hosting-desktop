@@ -396,7 +396,7 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
       optimizeDeps: { noDiscovery: true },
     });
     try {
-      const { compareSavedJobs, BossJobMappingPanel } =
+      const { compareSavedJobs, restoredBinding, BossJobMappingPanel } =
         await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx');
       const meta = { ok: true, boss_account_id: 'a', account_label: '示例账号' };
       const jobs = [{ key: 'boss-id:1', title: '合成改名' }, { key: 'boss-id:3', title: '合成乙' }];
@@ -421,6 +421,17 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
       const html = render(jobs, meta);
       assert.match(html, /本次未识别 1 岗/);
       assert.match(html, /本机旧岗位/);
+      assert.match(html, /<details class="job-history">/);
+      assert.match(html, /aria-label="还原 本机旧岗位"[^>]*>还原<\/button>/);
+      const prior = {...items[1], company:'示例企业', position:'测试岗位'};
+      const companies = [{company_id:5,company_name:prior.company,jobs:[{job_id:8,title:prior.position}]}];
+      const original = {boss_job_id:'2',boss_account_id:'a',company_id:5,job_id:7};
+      assert.deepEqual(restoredBinding(prior, companies, [], lists[0]), {companyId:5,jobId:8});
+      assert.deepEqual(restoredBinding(prior, companies, [original], lists[0]), {companyId:5,jobId:7});
+      assert.equal(restoredBinding(prior, [], [{...original,boss_account_id:'b'}], lists[0]), null);
+      assert.equal(restoredBinding(prior, [], [{...original,boss_job_id:'1'}], lists[0]), null);
+      assert.equal(restoredBinding(prior, companies, [original,{...original,job_id:8}], lists[0]), null);
+      assert.equal(restoredBinding(prior, [...companies,{...companies[0],company_id:6}], [], lists[0]), null);
       assert.equal((html.match(/data-job-key=/g) || []).length, 2);
       const offline = render([], null);
       assert.equal((offline.match(/data-origin="上次保存"/g) || []).length, 1);

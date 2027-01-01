@@ -1668,6 +1668,7 @@ export function HostingTab({
         onRunStatusChange(normalizeRunStatus({ ...next }, runStatus));
         if (!next.active_alert) onClearStaleAlert?.();
         onNotify(next.detail === 'reply_only_continued' ? '自动回复已继续' : '已请求跳过当前步骤，继续本次托管', 'info');
+        return true;
       } catch (err) {
         if (revision !== stopRevision.current) return;
         onNotify(err instanceof Error ? err.message : String(err), 'warn');
@@ -1681,7 +1682,7 @@ export function HostingTab({
         && !jobConfigs.some(c => c.auto_greet && c.cloud_job_id != null)) {
       // The mapping form submits the current selection and respects the schedule.
       await startMapping.current?.();
-      return;
+      return (await ipc.runStatus()).phase === 'running';
     }
     const jobId = resolveOfflineOrActiveJobId(true);
     if (!jobId) return;
@@ -1737,6 +1738,7 @@ export function HostingTab({
           : `已强制从当前候选人简历开始评估打招呼并顺着往下一位推进${alignedHint}${clearedHint}`,
         'info',
       );
+      return normalized.phase === 'running';
     } catch (err) {
       if (revision !== stopRevision.current) return;
       if (!(await handlePendingReceiptBlockedError(err))) {
@@ -1746,6 +1748,35 @@ export function HostingTab({
       if (revision === stopRevision.current) setBusyAction(null);
     }
   };
+  const remoteAction = useRef<() => Promise<boolean | undefined>>(handleForceStartFromCurrentResume);
+  const remoteState = useRef({ active: isActiveRun, runId: runStatus.run_id, disabled: true });
+  useLayoutEffect(() => {
+    remoteAction.current = handleForceStartFromCurrentResume;
+    remoteState.current = { active: isActiveRun, runId: runStatus.run_id,
+      disabled: stopping || forceContinuing || busyAction === 'force_start' || isGuestOnline ||
+        (!isActiveRun && busyAction === 'check') };
+  });
+  useEffect(() => {
+    let disposed = false;
+    const listener = ipc.onRemoteContinue?.(async id => {
+      if (disposed) return;
+      const claim = await ipc.remoteContinue(id).catch(() => null);
+      if (!claim?.ok) return;
+      let status: 'executed' | 'blocked' | 'changed' = 'changed';
+      try {
+        const state = remoteState.current;
+        if (!disposed && state.active === claim.active &&
+            (!claim.run_id || claim.run_id === state.runId)) {
+          status = 'blocked';
+          if (!state.disabled && await remoteAction.current()) status = 'executed';
+        }
+      } finally {
+        await ipc.remoteContinue(id, status).catch(() => {});
+      }
+    });
+    return () => { disposed = true; void listener?.then(unlisten => unlisten()); };
+  }, []);
+
 
   const handlePauseOrResume = async () => {
     const revision = stopRevision.current;

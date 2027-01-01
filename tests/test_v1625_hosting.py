@@ -9,7 +9,7 @@ from adapters import boss_electron as be
 from electron_greeting_loop import ElectronGreetingLoop
 from hosting_sidecar.server import SidecarServer
 from operation_counts import OperationSession
-from platform_client import PlatformClient, PlatformClientError, _china_today_iso
+from platform_client import ReplyBinding, PlatformClient, PlatformClientError, _china_today_iso
 import test_sidecar_rpc as fixture
 
 
@@ -28,7 +28,8 @@ class HostingImprovements(unittest.TestCase):
         ctrl._monotonic = Mock(return_value=100.0)
         # Keep all real UI work disabled. Simulate a live worker and the control path.
         with patch.object(threading.Thread, "start"), patch.object(ctrl, "_emit_queue_event"):
-            ctrl.start_standalone(elapsed_before=40)
+            scope = (ReplyBinding(("test", 1), "account", "slot", "title:岗位甲", "岗位甲", 1, 2),)
+            ctrl.start_standalone(elapsed_before=40, reply_scope=scope)
             srv._reply_only_hosting_active = True
             ctrl._thread.is_alive = Mock(return_value=True)
             ctrl._monotonic.return_value = 106.75
@@ -41,7 +42,7 @@ class HostingImprovements(unittest.TestCase):
             self.assertEqual(srv._idle_run_status()["active_seconds"], 48)
             ctrl._thread.is_alive.return_value = False
             self.assertEqual(ctrl.stop_standalone()["active_seconds"], 0)
-            self.assertEqual(ctrl.start_standalone()["active_seconds"], 0)
+            self.assertEqual(ctrl.start_standalone(reply_scope=scope)["active_seconds"], 0)
             ctrl.stop_standalone()
 
     def test_followup_clock_includes_previous_greeting_time(self):

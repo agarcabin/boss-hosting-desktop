@@ -58,6 +58,7 @@ class StabilityTests(unittest.TestCase):
 
     def test_stop_timeout_is_not_a_success_and_blocks_restart(self):
         s = SidecarServer.__new__(SidecarServer)
+        s._monthly_reading = threading.Event()
         s._terminating = threading.Event()
         s._lock = threading.RLock()
         s._stopping_run_ids = set()

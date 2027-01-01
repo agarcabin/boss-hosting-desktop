@@ -279,7 +279,18 @@ describe('per-job daily greeting quota contracts', () => {
       const ambiguous = render({
         publishedJobs: [publishedJobs[0], { ...publishedJobs[0], key: 'other' }],
       });
-      assert.doesNotMatch(ambiguous, /同名岗位需人工核对/);
+      assert.equal((ambiguous.match(/<span>同名岗位<\/span>/g) ?? []).length, 2);
+      assert.match(ambiguous, /共 2 岗/);
+      for (const other of [
+        { ...publishedJobs[1], title_aliases: [publishedJobs[0].title] },
+        { ...publishedJobs[0], key: 'saved', source: 'retained' },
+        { ...publishedJobs[0], key: 'closed', status: 'inactive' as const },
+      ]) {
+        assert.doesNotMatch(render({ publishedJobs: [publishedJobs[0], other] }), /class="job-duplicate"/);
+      }
+      assert.doesNotMatch(render({ publishedJobs: [
+        { ...publishedJobs[0], boss_job_id: 'same' }, { ...publishedJobs[0], key: 'again', boss_job_id: 'same' },
+      ] }), /class="job-duplicate"/);
       assert.equal((ambiguous.match(/class="mapping-toggle"[^>]*>/g) ?? []).filter(tag => !tag.includes('disabled')).length, 2);
     } finally {
       await vite.close();

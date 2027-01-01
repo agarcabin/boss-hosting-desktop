@@ -17,6 +17,7 @@ Deeply aligns Boss Hosting Desktop with the proven closed-loop logic of ``boss-a
 from __future__ import annotations
 
 import contextlib
+import contextvars
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -43,6 +44,7 @@ from candidate_names import full_name
 from operation_counts import OperationCounts, OperationSession
 import config_provider as cfg_mod  # noqa: E402
 import focus_guard  # noqa: E402
+from hosting_sidecar import protocol  # noqa: E402
 import llm_client  # noqa: E402
 import platform_client as platform_mod  # noqa: E402
 import record_linking  # noqa: E402
@@ -829,6 +831,9 @@ class ElectronAutoReplyController:
         self._pending_retry_ttl_s: float = 600.0
         # Session-local fast path for persistent unread dots. Never cache message bodies.
         self._skip_handoff_turns: dict[str, str] = {}
+        self._diagnostic_salt = uuid.uuid4().bytes
+        self._reply_scope = contextvars.ContextVar("hosting_reply_scope", default=None)
+        self._worker_scope = None
         self._recovery_reviews: dict[str, dict[str, Any]] = {}
         self._next_recovery_scan = 0.0
         # UI operations are serialized by ui_lock. Keep only hashes, no chat bodies.
@@ -1748,6 +1753,11 @@ class ElectronAutoReplyController:
             except Exception:
                 pass
 
+    def _diagnostic_ref(self, *parts):
+        # Ephemeral per controller. Never persist the salt or source identifiers.
+        raw = json.dumps(parts, default=str, separators=(",", ":")).encode()
+        return "ref-" + hashlib.blake2s(raw, key=self._diagnostic_salt, digest_size=6).hexdigest()
+
     def _log_job_diagnostic(self, trace_id: str, stage: str, *, ok: bool, **fields: Any) -> None:
         if trace_id:
             # Callers pass only fixed labels, counts and flags. Never serialize UI text or IDs.
@@ -1850,8 +1860,26 @@ class ElectronAutoReplyController:
         names = (mapping["boss_published_title"], *(mapping.get("boss_title_aliases") or ()))
         return tuple(dict.fromkeys(" ".join(str(name).split()) for name in names if name))
 
+    @contextlib.contextmanager
+    def _using_reply_scope(self, scope):
+        # Follow-up and explicit manual operations share this controller, not this grant.
+        token = self._reply_scope.set(scope)
+        try:
+            yield
+        finally:
+            self._reply_scope.reset(token)
+
     def _reply_mapping_candidates(self):
         """Prepare one scoped pool for an unread lookup or an entire reverse check."""
+        scope = self._reply_scope.get()
+        if scope is not None:
+            rows = self.live_reply_bindings(scope) if scope else []
+            return rows, [], {
+                "run_scope": {"approved": len(scope), "live": len(rows)},
+                "daily": {"read": "disabled", "count": 0},
+                "active": {"read": "disabled", "included": False, "present": False},
+                "local": {"read": "disabled", "count": 0, "examined_exact_count": 0},
+            }
         daily, active = [], {}
         daily_read = active_read = "no_client"
         if self.platform_client is not None:
@@ -1877,6 +1905,11 @@ class ElectronAutoReplyController:
                     continue
             if project:
                 reason, row = project(raw)
+                # Projection can fill in a native ID via a title match. Keep the
+                # original identity so a legacy row cannot impersonate the card.
+                row = dict(row, _binding_key=platform_mod.listing_key(raw),
+                           _saved_title=" ".join(str(raw.get("boss_original_title") or
+                                                       raw.get("boss_published_title") or "").split()))
             else:
                 row = dict(raw)
                 title = str(row.get("boss_published_title") or "").strip()
@@ -1906,6 +1939,58 @@ class ElectronAutoReplyController:
         }
         return rows, rejected, meta
 
+    @staticmethod
+    def _card_bindings(cards, rows):
+        """Prefer a saved card key over old title-only or superseded bindings."""
+        if not cards:
+            return rows
+        keys = {platform_mod.listing_key(c) for c in cards}
+        direct = [r for r in rows if r.get("_binding_key") in keys
+                  and not r["_binding_key"].startswith("title:")]
+        if direct:
+            # Old snapshots for the same listing can carry its previous title.
+            # Never choose by order or by which row has auto-reply enabled.
+            selected = []
+            for card in cards:
+                key = platform_mod.listing_key(card)
+                name = " ".join(str(card.get("title") or card.get("boss_published_title") or "").split())
+                group = [r for r in direct if r["_binding_key"] == key]
+                current = [r for r in group if r["_saved_title"] == name]
+                selected.extend(current or group)
+            return selected
+        # A different native listing must not inherit this conversation.
+        if all(platform_mod.boss_native_job_id(c) for c in cards):
+            return [r for r in rows if not str(r.get("_binding_key", "")).startswith("boss-id:")]
+        return rows
+
+    @staticmethod
+    def _conflict_details(cards, rows):
+        """Build operator-only descriptions from scoped job metadata, never chat text."""
+        def describe(card, binding):
+            values = (binding.get("boss_display_title"), card.get("title") or binding.get("boss_published_title"),
+                      binding.get("company_name") or binding.get("mapped_company_name"),
+                      binding.get("cloud_job_name") or binding.get("mapped_job_title") or binding.get("job_title"),
+                      card.get("city") or binding.get("boss_city"), card.get("salary") or binding.get("boss_salary"))
+            parts = list(dict.fromkeys(" ".join(str(v).split())[:64] for v in values if v))
+            if binding:
+                parts.append("回复已开" if ElectronAutoReplyController._mapping_reply_enabled(binding) else "回复已关")
+            else:
+                parts.append("未确认映射")
+            return llm_client.redact_pii(" · ".join(parts))
+
+        if len(cards) > 1:
+            labels = []
+            for card in cards:
+                key = platform_mod.listing_key(card)
+                linked = [r for r in rows if r.get("_binding_key") == key]
+                labels.append(describe(card, linked[0] if len(linked) == 1 else {}))
+            names = {" ".join(str(c.get("title") or c.get("boss_published_title") or "").split()) for c in cards}
+            heading = "同名岗位" if len(names) == 1 else "多个岗位使用过这个标题"
+        else:
+            labels = [describe({}, r) for r in rows]
+            heading = "岗位映射不一致"
+        return heading + "，请核对映射" + "".join(f"\n{i}. {label}" for i, label in enumerate(labels, 1))
+
     def _known_boss_job_titles(self) -> tuple[str, ...]:
         rows, _, _ = self._reply_mapping_candidates()
         return tuple(sorted({t for row in rows for t in self._reply_title_keys(row)}, key=len, reverse=True))
@@ -1925,6 +2010,10 @@ class ElectronAutoReplyController:
         Closed/unlisted jobs and the deprecated legacy local ``Preferences`` mapping table are never used.
         """
         clean_title = " ".join(str(dialog_job_title or "").split()).strip()
+        in_run = self._reply_scope.get() is not None
+        if in_run:
+            allow_active_fallback = False
+            mapping_pool = None
         candidates, rejected, diagnostics = mapping_pool or self._reply_mapping_candidates()
         active_map = next((row for row in candidates if row.get("_active_entry")), {})
         absent_titles = {t for reason, raw in rejected if reason in ("absent", "closed")
@@ -1947,6 +2036,20 @@ class ElectronAutoReplyController:
                     candidates={
                         **diagnostics,
                         "eligible": len(candidates),
+                        "current_cards": len(cards),
+                        "before_card_filter": len(before_filter),
+                        "after_card_filter": len(scoped),
+                        "matched_rows": [
+                            {"key_type": ("native" if raw_key.startswith("boss-id:") else
+                                          "title" if raw_key.startswith("title:") else "card"),
+                             "listing": self._diagnostic_ref("listing", raw_key),
+                             "binding": self._diagnostic_ref("binding", r.get("company_id"), r.get("job_id")),
+                             "kept": any(r is x for x in scoped),
+                             "enabled": self._mapping_reply_enabled(r),
+                             "active_snapshot": bool(r.get("_active_entry")),
+                             "alias": clean_title != " ".join(str(r.get("boss_published_title") or "").split())}
+                            for r in before_filter[:6]
+                            for raw_key in [r.get("_binding_key") or platform_mod.listing_key(r)]],
                         "account_excluded": sum(reason == "account" for reason, _ in rejected),
                         "publication_excluded": sum(reason != "account" for reason, _ in rejected),
                         "matching_account_excluded": excluded.count("account"),
@@ -1959,9 +2062,22 @@ class ElectronAutoReplyController:
                 )
             return result
 
-        if clean_title and (self.boss_job_title_is_ambiguous(clean_title) or any(
-                why == "ambiguous" and clean_title in self._reply_title_keys(row) for why, row in rejected)):
-            return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"},
+        cards_for = getattr(self, "reply_title_cards", None)
+        cards = cards_for(clean_title) if cards_for and clean_title else []
+        before_filter = [r for r in candidates if clean_title in self._reply_title_keys(r)]
+        scoped = self._card_bindings(cards, before_filter)
+        if in_run and not scoped:
+            return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "reply_disabled"},
+                          reason="outside_reply_scope")
+        ambiguous = len(cards) > 1 if cards_for else self.boss_job_title_is_ambiguous(clean_title)
+        if clean_title and (ambiguous or (not cards and any(
+                why == "ambiguous" and clean_title in self._reply_title_keys(row) for why, row in rejected))):
+            # A mixed group cannot be routed to the sole enabled job by elimination.
+            if scoped and all(not self._mapping_reply_enabled(r) for r in scoped):
+                return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "reply_disabled"},
+                              reason="reply_disabled")
+            return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title",
+                           "conflict_detail": self._conflict_details(cards, scoped)},
                           reason="ambiguous_published_title")
         if clean_title and (clean_title in absent_titles or self.boss_job_recruiting_status(clean_title) is False):
             return finish({
@@ -1979,20 +2095,31 @@ class ElectronAutoReplyController:
         compatible_count = exact_count = match_count = 0
         if clean_title:
             matches = [
-                m for m in candidates if m.get("job_id") is not None and
+                m for m in scoped if m.get("job_id") is not None and
                 any(be._chat_job_titles_compatible(name, clean_title) for name in self._reply_title_keys(m))
             ]
             exact = [m for m in matches if clean_title in self._reply_title_keys(m)
                      and not clean_title.endswith(("…", "..."))]
             compatible_count, exact_count = len(matches), len(exact)
             matches = exact
+            # Collapse only identical permissions and cloud bindings on a proven
+            # single card. Contradictions remain blocked, including mixed switches.
+            if len(cards) == 1 and len(exact) > 1:
+                signatures = {(r.get("company_id"), r.get("job_id"), r.get("wordbook_id"),
+                               self._mapping_reply_enabled(r), r.get("auto_followup")) for r in exact}
+                if len(signatures) == 1:
+                    matches = exact[:1]
             match_count = len(matches)
             if len(matches) > 1:
-                return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"},
+                if all(not self._mapping_reply_enabled(r) for r in matches):
+                    return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "reply_disabled"},
+                                  reason="reply_disabled")
+                return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title",
+                               "conflict_detail": self._conflict_details(cards, matches)},
                               reason="ambiguous_mapping")
             if matches:
                 best_map = matches[0]
-                source = "active_title_match" if best_map is active_map else "daily"
+                source = "run_scope" if in_run else ("active_title_match" if best_map is active_map else "daily")
                 if clean_title in self._reply_title_keys(best_map)[1:]:
                     source = "verified_alias"
 
@@ -3466,10 +3593,17 @@ class ElectronAutoReplyController:
                 if callable(close_fn):
                     try:
                         with be.resume_close_diagnostics(self.boss, "chat", self._log) as trace:
-                            trace.closed = bool(close_fn(opened_overlay))
+                            options = {}
+                            if getattr(close_fn, "__func__", None) is be.BossElectronAdapter.close_chat_online_resume:
+                                close_fn = self.boss.recover_chat_resume
+                                options = dict(expected_dialog=dialog, log=self._log, cancel_check_fn=cancel_check_fn)
+                            trace.closed = bool(close_fn(opened_overlay, **options))
+                            if not trace.closed:
+                                dialog["_resume_recheck_failed"] = True
+                                self._log("warning", "沟通简历或当前候选人未确认，跳过该操作，继续扫描会话 skip_issue=conversation_mismatch")
                     except Exception:
-                        # The scoped failure log contains the exception type without resume text.
-                        pass
+                        dialog["_resume_recheck_failed"] = True
+                        self._log("warning", "沟通简历或当前候选人未确认，跳过该操作，继续扫描会话 skip_issue=conversation_mismatch")
 
     # ------------------------------------------------------------------ Auto Contact Exchange (WeChat -> Phone -> Resume)
 
@@ -3971,6 +4105,13 @@ class ElectronAutoReplyController:
                 name = ""
             if not row.get("ok", True) or row.get("title_conflict") or job in be._PLACEHOLDER_CHAT_JOB_TITLES:
                 job = ""
+            if reason == "ambiguous_job_title" and job:
+                live = self._resolve_job_mapping(job)
+                if live.get("mapped") or live.get("unmapped_reason") in ("reply_disabled", "job_closed"):
+                    return
+                if self._platform_reply_session() != session:
+                    return
+                label = live.get("conflict_detail") or label
             native = str(row.get("native_account_id") or "")
             thread = reply_handoffs.thread_key(owner, row) or reply_handoffs.digest(
                 (owner, native, (name, job, row.get("identity_slot"))))
@@ -4117,6 +4258,8 @@ class ElectronAutoReplyController:
         platform_session: tuple[str, int] | None = None,
         operation_session: OperationSession | None = None,
     ) -> dict[str, Any]:
+        if dialog.get("_resume_recheck_failed"):
+            return {"ok": True, "action": "skipped", "reason": "conversation_mismatch"}
         if not force and not preview_only and self.manual_cooling(dialog):
             return {"ok": True, "action": "skipped", "reason": "manual_cooldown"}
         if platform_session is None:
@@ -5477,9 +5620,12 @@ class ElectronAutoReplyController:
         run_id: str | None = None,
         max_conversations: int = 6,
         cancel_check_fn: Callable[[], str | None] | None = None,
+        reply_scope=None,
     ) -> dict[str, Any]:
         """Scan BOSS「消息」unread conversations and reply to all eligible threads in one round."""
-        with self.ui_lock:
+        with self.ui_lock, self._using_reply_scope(reply_scope):
+            if hasattr(self, "live_reply_bindings") and (not reply_scope or not self.live_reply_bindings(reply_scope)):
+                return {"ok": False, "reason": "no_reply_mapping", "replied_count": 0, "navigated_chat": False}
             if trigger == "standalone_poll":
                 self.last_empty_poll = None
             if cancel_check_fn is not None:
@@ -5794,6 +5940,10 @@ class ElectronAutoReplyController:
                     reason="ok" if identity_ok else "conversation_identity_incomplete",
                     selected=bool(item.get("is_selected")), unread=bool(item.get("is_unread")),
                     has_name=has_name, has_conversation_id=bool(row_conv_id),
+                    thread_ref=(self._diagnostic_ref("thread", platform_session, name_account,
+                                                     item.get("native_conversation_id") or row_conv_id)
+                                if identity_ok else ""),
+                    recovery=bool(retry), pane=bool(watched),
                     identity_ambiguous=bool(item.get("identity_ambiguous")),
                     identity_source=str(item.get("identity_source") or "unknown"),
                     identity_conflict_source=str(item.get("identity_conflict_source") or ""),
@@ -5853,13 +6003,16 @@ class ElectronAutoReplyController:
                 # the dialog and transient failures must never suppress new mail.
                 if item.get("is_unread") and (
                     (mapping_info.get("mapped") and not mapping_info.get("reply_enabled"))
-                    or mapping_info.get("unmapped_reason") in ("job_closed", "job_not_mapped", "ambiguous_job_title")
+                    or mapping_info.get("unmapped_reason") in ("job_closed", "job_not_mapped", "ambiguous_job_title", "reply_disabled")
                 ):
                     retained_job_rows.append(item)
                 if not mapping_info.get("mapped"):
                     if retry:
                         self._review_recovery(row_conv_id, retry, "岗位已关闭或映射不可用")
                     self._clear_pending_retry_conversation(row_conv_id)
+                    if mapping_info.get("unmapped_reason") == "reply_disabled":
+                        outcomes.append({"ok": True, "action": "skipped", "reason": "reply_disabled"})
+                        continue
                     if mapping_info.get("unmapped_reason") == "job_closed":
                         self._log("info", f"跳过已下架岗位会话：{alias}（{row_job}）")
                         outcomes.append({"ok": True, "action": "skipped", "reason": "job_closed"})
@@ -5908,7 +6061,10 @@ class ElectronAutoReplyController:
                 if self.manual_cooling(item):
                     cooldown_skipped_count += 1
                     continue
+                access = "read_selected"
+                access_start = self._monotonic()
                 if watched and not retry:
+                    access = "read_pane"
                     by_preview = item.get("_by_preview")
                     try:
                         dialog = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
@@ -5940,8 +6096,15 @@ class ElectronAutoReplyController:
                     if (target["require_unread"] and getattr(self.boss.open_chat_conversation, "__func__", None)
                             is be.BossElectronAdapter.open_chat_conversation):
                         target["_recheck_unread_view"] = self._scan_unread_view
+                    access = "open_requested"
                     dialog = self.boss.open_chat_conversation(
                         target, known_job_titles=known_titles, cancel_check_fn=cancel_check_fn,
+                    )
+                    self._log_job_diagnostic(
+                        trace_id, "open_result", ok=bool(dialog.get("ok")),
+                        preclick_skip=bool(dialog.get("preclick_skip")),
+                        elapsed_ms=int((self._monotonic() - access_start) * 1000),
+                        reason="ok" if dialog.get("ok") else _chat_diagnostic_reason(dialog.get("reason")),
                     )
                     if dialog.get("ok") and item.get("_missed_turn"):
                         fresh, current = self._refresh_preview(item, known_titles, name_account, platform_session)
@@ -5973,6 +6136,7 @@ class ElectronAutoReplyController:
                         continue
                     self._log_job_diagnostic(
                         trace_id, "dialog_identity", ok=False, reason=_chat_diagnostic_reason(open_reason),
+                        access=access,
                         detail_reason=_chat_diagnostic_reason(dialog.get("detail_reason")),
                         parser=dialog.get("chat_diagnostics", {}),
                     )
@@ -6025,6 +6189,7 @@ class ElectronAutoReplyController:
                 dlg_job = " ".join(str(dialog.get("job_title") or "").split()).strip()
                 self._log_job_diagnostic(
                     trace_id, "dialog_identity", ok=matched_open, reason=_chat_diagnostic_reason(mismatch_reason),
+                    access=access,
                     title_state=_chat_title_state(dlg_job), title_changed=dlg_job != row_job,
                     has_conversation_id=bool(dialog.get("conversation_id")), parser=dialog.get("chat_diagnostics", {}),
                 )
@@ -6093,8 +6258,10 @@ class ElectronAutoReplyController:
                         if mapping_info.get("unmapped_reason") == "job_closed":
                             self._log("info", f"跳过已下架岗位会话：{alias}（{dlg_job}）")
                             continue
-                        self._queue_skipped_handoff(item, platform_session, "job_not_mapped")
-                        outcomes.append(self._skip_technical("job_not_mapped", row_conv_id, dlg_conv_id))
+                        issue = mapping_info.get("unmapped_reason") or "job_not_mapped"
+                        if issue != "reply_disabled":
+                            self._queue_skipped_handoff(dict(item, job_title=dlg_job), platform_session, issue)
+                        outcomes.append({"ok": True, "action": "skipped", "reason": issue})
                         continue
                     if not mapping_info.get("reply_enabled"):
                         self._clear_pending_retry_conversation(row_conv_id)
@@ -6102,7 +6269,8 @@ class ElectronAutoReplyController:
                         continue
 
                 reply_cancel = cancel_check_fn
-                if watched or (recheck_keys and "handoff-skip-" + reply_handoffs.thread_key(review[1], item) in recheck_keys):
+                if reply_scope is not None or watched or (
+                        recheck_keys and "handoff-skip-" + reply_handoffs.thread_key(review[1], item) in recheck_keys):
                     reply_cancel = self._mapping_recheck_guard(platform_session, dlg_job, mapping_info, cancel_check_fn)
                 before_turn = self._pane_turn(platform_session, dialog)
                 res = self._execute_dialog_reply(
@@ -6440,7 +6608,7 @@ class ElectronAutoReplyController:
                 "stats": dict(self._stats),
             }
 
-    def start_standalone(self, *, elapsed_before: int = 0) -> dict[str, Any]:
+    def start_standalone(self, *, elapsed_before: int = 0, reply_scope=None) -> dict[str, Any]:
         stale_thread: threading.Thread | None = None
         with self._state_lock:
             if (
@@ -6457,6 +6625,9 @@ class ElectronAutoReplyController:
             live_thread = self._thread is not None and self._thread.is_alive()
             token_active = self._run_cancel_event is not None and not self._run_cancel_event.is_set()
             if live_thread:
+                if token_active and reply_scope is not None and self._worker_scope != reply_scope:
+                    raise protocol.ProtocolError(protocol.CONFLICT, "reply_scope_changed",
+                                                 {"message": "请先停止上轮自动回复，再按新的岗位选择启动。"})
                 if self._standalone_state == "running" and token_active:
                     return self.status()
                 if self._standalone_state == "paused" and token_active:
@@ -6477,6 +6648,10 @@ class ElectronAutoReplyController:
                 st["message"] = "上一轮自动回复线程正在安全退出中，请稍候再试"
                 return st
 
+            if hasattr(self, "live_reply_bindings") and not reply_scope:
+                raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "no_reply_mapping",
+                                             {"message": "本轮没有可回复的岗位，请重新勾选并启动托管。"})
+            self._worker_scope = reply_scope
             # Allocate a brand-new per-run cancellation event (NEVER clear() an old run's Event!)
             run_cancel = threading.Event()
             self._latest_run_id = uuid.uuid4().hex
@@ -6492,7 +6667,7 @@ class ElectronAutoReplyController:
             self._pane_failure = self._pane_recheck = None
             t = threading.Thread(
                 target=self._standalone_worker,
-                args=(run_cancel, self._latest_run_id),
+                args=(run_cancel, self._latest_run_id, reply_scope),
                 name="electron-auto-reply-loop",
                 daemon=True,
             )
@@ -6544,7 +6719,7 @@ class ElectronAutoReplyController:
         self._emit_queue_event(pending_count=0, candidate_label=None)
         return self.status()
 
-    def _standalone_worker(self, run_cancel: threading.Event, run_id: str) -> None:
+    def _standalone_worker(self, run_cancel: threading.Event, run_id: str, reply_scope=None) -> None:
         current = threading.current_thread()
 
         def _check_cancel() -> str | None:
@@ -6571,6 +6746,7 @@ class ElectronAutoReplyController:
                     res = self.process_unread_round(
                         trigger="standalone_poll",
                         run_id=run_id,
+                        reply_scope=reply_scope,
                         cancel_check_fn=_check_cancel,
                     )
                     if run_cancel.is_set():

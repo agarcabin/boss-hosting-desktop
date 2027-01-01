@@ -119,7 +119,7 @@ class InterruptionTests(unittest.TestCase):
         self.assertIn("验证", self.current()["reason"])
         s.auto_reply_controller.start_standalone = Mock()
         s.auto_reply_controller._standalone_state = "running"
-        s._start_selected_replies({}, 1)
+        s._start_selected_replies({}, (Mock(),))
         self.assertIsNone(self.current())
         self.assertIsNone(s._last_interruption)
 

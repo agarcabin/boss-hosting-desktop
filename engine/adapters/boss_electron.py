@@ -7936,6 +7936,76 @@ class Win32BossBackend:
             target = root, child, inner
         return target
 
+    @staticmethod
+    def _embedded_refresh_action(uia, hwnd):
+        # BOSS 1.7.5 hosts its context menu inside the webview (also inside an iframe).
+        # Match the menu ancestry, never the similarly named toolbar or candidate text.
+        root = uia.ElementFromHandle(hwnd)
+        walker = uia.RawViewWalker
+        matches = root.FindAll(4, uia.CreatePropertyCondition(30005, "刷新"))
+        actions = []
+        for index in range(matches.Length):
+            label = matches.GetElement(index)
+            if _element_control_type(label) != CT_TEXT or _element_is_offscreen(label):
+                continue
+            item = walker.GetParentElement(label)
+            if _element_control_type(item) != CT_LIST_ITEM or not item.CurrentIsEnabled or _element_is_offscreen(item):
+                continue
+            menu = walker.GetParentElement(item)
+            if (_element_control_type(menu) == CT_LIST
+                    and _element_automation_id(menu).endswith("-context-menu")
+                    and not _element_is_offscreen(menu)):
+                actions.append(_resolve_invoke_action(item))
+        return actions[0] if len(actions) == 1 else None
+
+    def refresh_boss_menu(self, hwnd: int, pid: int) -> bool:
+        """Open only the bound renderer's context menu and invoke its exact refresh item."""
+        if os.name != "nt":
+            return False
+        api = ctypes.WinDLL("user32", use_last_error=True)
+        api.GetAncestor.restype = wintypes.HWND
+        api.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        target = self._escape_target(api, hwnd)
+        if not target or target[0][0] != pid:
+            return False
+        _, child, inner = target
+        left, top, right, bottom = inner[2]
+        point = ((bottom - top) // 2 << 16) | ((right - left) // 2)
+        uia = self._get_uia()
+
+        def popups():
+            found = set()
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def collect(window, _):
+                owner = wintypes.DWORD()
+                api.GetWindowThreadProcessId(window, ctypes.byref(owner))
+                if window != hwnd and owner.value == pid and api.IsWindowVisible(window):
+                    found.add(window)
+                return True
+            api.EnumWindows(collect, 0)
+            return found
+
+        before = popups()
+        if not api.PostMessageW(child, 0x204, 2, point):  # WM_RBUTTONDOWN
+            return False
+        api.PostMessageW(child, 0x205, 0, point)
+        for _ in range(12):
+            time.sleep(.1)
+            invoke = self._embedded_refresh_action(uia, hwnd)
+            if invoke and api.GetAncestor(child, 2) == hwnd:
+                invoke()
+                return True
+            for menu in popups() - before:
+                root = uia.ElementFromHandle(menu)
+                for el in iter_raw_descendants(root, walker=uia.RawViewWalker, max_nodes=60):
+                    if (el.CurrentControlType == 50011 and _element_name(el).split("\t")[0].strip() == "刷新"
+                            and el.CurrentIsEnabled and not el.CurrentIsOffscreen):
+                        invoke = _resolve_invoke_action(el)
+                        if invoke and api.GetAncestor(child, 2) == hwnd and api.IsWindowVisible(menu):
+                            invoke()
+                            return True
+        return False
+
     def send_escape_key_to_renderer(
         self, hwnd: int, *, all_renderers: bool = False, ignore_composition: bool = False,
     ) -> bool:
@@ -10028,6 +10098,90 @@ class BossElectronAdapter:
                     if resume_close_action(self, win.hwnd, click_render, "chat_x", btn):
                         return True
         return False
+
+    _reload_lock = threading.Lock()
+    _last_reload_by_pid = {}
+
+    def refresh_after_resume_failure(self, hwnd, account, module):
+        win = self.bound_window
+        state = self.detect_state(ax_timeout_s=.4)
+        if (not win or win.hwnd != hwnd or not self.bound_window or self.bound_window.hwnd != hwnd
+                or state.get("active_module") != module or _detect_state_chat_abort_reason(state)
+                or self.detect_boss_app_error_window() or self.has_resume_rejection_prompt()
+                or (account and self.read_bound_native_account_id() != account)):
+            return False
+        with self._reload_lock:
+            now = time.monotonic()
+            if now - self._last_reload_by_pid.get(win.pid, -float("inf")) < 300:
+                return False
+            self._last_reload_by_pid[win.pid] = now
+        return self.backend.refresh_boss_menu(hwnd, win.pid)
+
+    def recover_chat_resume(self, overlay=None, *, timeout_s=3.5, poll_interval_s=.15,
+                                 cancel_check_fn=None, expected_dialog=None, log=None):
+        hwnd = getattr(self.bound_window, "hwnd", None)
+        expected = overlay or self.extract_chat_resume_overlay()
+        if expected is None:
+            return True
+        account = getattr(expected, "native_account_id", "") or (expected_dialog or {}).get("native_account_id")
+        def cancelled():
+            return (bool(cancel_check_fn and cancel_check_fn())
+                    or getattr(self.bound_window, "hwnd", None) != hwnd)
+        def wait(seconds):
+            for _ in range(round(seconds * 5)):
+                if cancelled():
+                    return False
+                self._sleep(.2)
+            return not cancelled()
+        for delay in (0, 1, 5):
+            if not wait(delay):
+                return False
+            try:
+                if delay:
+                    live = self.extract_chat_resume_overlay()
+                    if live is None:
+                        return True
+                    state = self.detect_state(ax_timeout_s=.3)
+                    if (_detect_state_chat_abort_reason(state) or state.get("active_module") != "chat"
+                            or not self._same_backdrop_resume(expected, live)):
+                        return False
+                if self.close_chat_online_resume(expected, timeout_s=timeout_s, poll_interval_s=poll_interval_s,
+                                                cancel_check_fn=cancelled):
+                    return True
+            except Exception:
+                _close_step("chat:close_error")
+        if cancelled():
+            return False
+        live = self.extract_chat_resume_overlay()
+        if live is None:
+            return True
+        if not self._same_backdrop_resume(expected, live):
+            return False
+        if log:
+            log("warning", "沟通简历关闭重试未成功，尝试刷新 BOSS 并重新核对会话，托管继续")
+        if not self.refresh_after_resume_failure(hwnd, account, "chat") or not wait(2):
+            return False
+        ready = self.ensure_chat_page()
+        if (not ready.get("ok") or cancelled() or self.extract_chat_resume_overlay() is not None
+                or (account and self.read_bound_native_account_id() != account)):
+            return False
+        # Opening a new conversation always re-scans the sidebar in the caller.
+        if not expected_dialog:
+            return False
+        def matches(current):
+            return (current.get("ok") and not current.get("closed") and _chat_dialog_matches_expected(
+                current, expected_name=expected_dialog.get("candidate_name"),
+                expected_job=expected_dialog.get("job_title"),
+                expected_conv_id=expected_dialog.get("conversation_id") or expected_dialog.get("selected_row_id"),
+                **_chat_native_expectations(expected_dialog))[0])
+        if not matches(self.read_current_chat_dialog()):
+            native = expected_dialog.get("native_conversation_id") or expected_dialog.get("pane_native_conversation_id")
+            rows = [r for r in self.scan_chat_conversations() if native and r.get("native_conversation_id") == native
+                    and (not account or r.get("native_account_id") == account)]
+            if len(rows) != 1 or cancelled() or not self.open_chat_conversation(
+                    rows[0], cancel_check_fn=cancelled).get("ok"):
+                return False
+        return not cancelled() and matches(self.read_current_chat_dialog())
 
     def close_chat_online_resume(
         self,
@@ -17093,6 +17247,7 @@ class BossElectronAdapter:
                     kwargs = {}
                     if getattr(close_fn, "__func__", None) is BossElectronAdapter.close_chat_online_resume:
                         kwargs["cancel_check_fn"] = cancel_check_fn
+                        close_fn = self.recover_chat_resume
                     fallback_block.update(ok=False, reason="conversation_open_failed",
                                           detail_reason="resume_overlay_blocked")
                     if close_fn(ov, timeout_s=2.5, **kwargs):

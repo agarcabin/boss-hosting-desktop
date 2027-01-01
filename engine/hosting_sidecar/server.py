@@ -94,6 +94,7 @@ import updater as updater_mod  # noqa: E402
 APP_VERSION = updater_mod.APP_VERSION
 
 PUSH_EVENT_METHODS = frozenset({
+    "event.remote_continue",
     "event.operation_session",
     "event.run_state",
     "event.reply_queue",
@@ -331,6 +332,8 @@ class SidecarServer:
         self.current_performance = CurrentPerformancePublisher(
             self.platform_client, self.operation_counts.observe, self._clear_performance_snapshot,
         )
+        self._control_lock = threading.Lock()
+        self._control_scope = self._control_pending = self._control_receipt = None
         self._presence_stop = threading.Event()
         self._hosting_monitor = None
         self._last_notice_problem = ""
@@ -345,6 +348,8 @@ class SidecarServer:
         self._custom_updater_injected: bool = updater is not None
         self._retry_flush_interval_seconds: float = max(0.05, float(retry_flush_interval_seconds))
         self._retry_flush_stop = threading.Event()
+        self._region_collector = None
+        self._region_thread = None
         self._retry_flush_thread: threading.Thread | None = None
         self._followup_sched_interval_seconds: float = 10.0
         self._followup_sched_stop = threading.Event()
@@ -472,6 +477,8 @@ class SidecarServer:
         self.auto_reply_controller.boss_job_recruiting_status = self._boss_job_recruiting_status
         self.auto_reply_controller.reply_mapping_current = self._reply_mapping_current
         self.auto_reply_controller.project_reply_mapping = self._project_reply_mapping
+        self.auto_reply_controller.reply_title_cards = self._reply_title_cards
+        self.auto_reply_controller.live_reply_bindings = self._live_reply_bindings
 
         self.followup_controller = followup_reply.FollowUpController(
             boss_adapter=self.boss,
@@ -492,6 +499,7 @@ class SidecarServer:
         )
         self.followup_controller.hosting_stop_event = self._terminating
         self.followup_controller.interval_session_fn = self._followup_hosting_session
+        self.followup_controller.scope_fn = self._followup_scope
 
         self._methods: dict[str, Callable[[dict[str, Any]], Any]] = {
             "system.health": self._rpc_system_health,
@@ -529,6 +537,7 @@ class SidecarServer:
             "run.pending_receipts": self._rpc_run_pending_receipts,
             "run.resolve_pending_receipt": self._rpc_run_resolve_pending_receipt,
             "run.start": self._rpc_run_start,
+            "run.remote_continue": self._rpc_remote_continue,
             "run.force_start_from_current_resume": self._rpc_run_force_start_from_current_resume,
             "run.pause": self._rpc_run_pause,
             "run.resume": self._rpc_run_resume,
@@ -689,7 +698,7 @@ class SidecarServer:
                         sender = threading.Thread(target=send, args=(owner, body),
                                                   name="hosting-heartbeat", daemon=True)
                         sender.start()
-                        last, due = (owner, body), now + 20
+                        last, due = (owner, body), now + 5
                 except Exception as exc:
                     if not getattr(self, "_watch_error", False):
                         self.log("warning", "hosting", "status_check_failed " + type(exc).__name__)
@@ -700,10 +709,57 @@ class SidecarServer:
             with contextlib.suppress(OSError):
                 wake.close()
 
+    def _remote_scope(self):
+        return (self.platform_client.candidate_name_scope(), self.platform_client.reply_session_stamp(),
+                self._stop_epoch, self._active_run_id, *self._current_hosting_runtime_state())
+
+    def _rpc_remote_continue(self, params):
+        # The primary WebView claims once immediately before using its existing local button.
+        scope = self._remote_scope()
+        with self._control_lock:
+            cmd = self._control_pending
+            if not cmd or cmd["id"] != params.get("id"):
+                return {"ok": False}
+            status = params.get("status")
+            if status in ("executed", "blocked", "changed") and cmd["claimed"]:
+                self._control_receipt = (cmd["id"], status)
+                self._control_pending = None
+                return {"ok": True}
+            if cmd["claimed"] or status:
+                return {"ok": False}
+            if cmd["scope"] != scope or time.monotonic() >= cmd["expires"]:
+                self._control_receipt = (cmd["id"], "changed")
+                self._control_pending = None
+                return {"ok": False}
+            cmd["claimed"] = True
+            return {"ok": True, "active": scope[4] in ("running", "paused"), "run_id": scope[3]}
+
     def _send_hosting_presence(self, owner, body):
         try:
-            self.platform_client.hosting_request("POST", "/telemetry/hosting", body=body,
-                                                 candidate_owner=owner)
+            started = time.monotonic()
+            scope = self._remote_scope()
+            if scope[0] != owner:
+                return False
+            with self._control_lock:
+                if self._control_scope != scope:
+                    self._control_key = uuid.uuid4().hex
+                    self._control_scope = scope
+                key = self._control_key
+                body = dict(body, control_key=key)
+                if self._control_receipt:
+                    body["receipt_id"], body["receipt_status"] = self._control_receipt
+            answer = self.platform_client.hosting_request("POST", "/telemetry/hosting", body=body,
+                                                          candidate_owner=owner)
+            command = (answer or {}).get("force_continue")
+            if command and command.get("key") == key:
+                ident = command["id"]
+                expires = started + min(35, int(command["ttl"]))
+                with self._control_lock:
+                    if ((self._control_receipt and self._control_receipt[0] == ident)
+                            or (self._control_pending and self._control_pending["id"] == ident)):
+                        return
+                    self._control_pending = dict(id=ident, scope=scope, expires=expires, claimed=False)
+                self.emit_event("event.remote_continue", {"id": ident})
             self._last_notice_problem = ""
         except Exception as exc:
             reason = "login_required" if getattr(exc, "status_code", 0) == 401 else "hosting_status_unavailable"
@@ -767,6 +823,12 @@ class SidecarServer:
                     daemon=True,
                 )
                 self._followup_sched_thread.start()
+            if self._use_job_worker and (self._region_thread is None or not self._region_thread.is_alive()):
+                from hosting_sidecar.region_collector import CityCollector
+                self._region_collector = CityCollector(self)
+                self._region_thread = threading.Thread(
+                    target=self._region_collector.run, name="region-idle", daemon=True)
+                self._region_thread.start()
             if self._hosting_sched_thread is None or not self._hosting_sched_thread.is_alive():
                 self._hosting_sched_stop.clear()
                 self._hosting_sched_thread = threading.Thread(
@@ -1325,6 +1387,9 @@ class SidecarServer:
                                      duration_ms=elapsed, boss_window=window, monthly_outcome=outcome)
 
     def _yield_monthly_to_hosting(self, source="hosting"):
+        collector = getattr(self, "_region_collector", None)
+        if collector is not None:
+            collector.yield_now()
         if self._monthly_reading.is_set() and not self._monthly_cancel.is_set():
             self._monthly_cancel.set()
             self.log("info", "startup", f"monthly interrupted_by={source}")
@@ -2619,9 +2684,28 @@ class SidecarServer:
         title = str(job.get("title") or job.get("boss_published_title") or "").strip()
         return {name for name in (title, *(job.get("title_aliases") or ())) if name}
 
-    def _boss_job_title_is_ambiguous(self, title: str) -> bool:
+    def _reply_title_cards(self, title):
+        """Compare current published names first. An alias cannot shadow a current name."""
         with self._lock:
-            return sum(title in self._published_job_titles(job) for job in self._published_jobs) > 1
+            if self._published_jobs_date != platform_mod._china_today_iso():
+                return []
+            jobs = list(self._published_jobs)
+        exact, aliases = {}, {}
+        for index, job in enumerate(jobs):
+            if job.get("status", "active") != "active" or job.get("source") == "retained":
+                continue
+            name = " ".join(str(job.get("title") or job.get("boss_published_title") or "").split())
+            key = platform_mod.listing_key(job)
+            # A title-only fallback cannot prove two publications are the same.
+            identity = index if key.startswith("title:") else key
+            if name == title:
+                exact.setdefault(identity, job)
+            elif any(" ".join(str(a).split()) == title for a in job.get("title_aliases") or ()):
+                aliases.setdefault(identity, job)
+        return list((exact or aliases).values())
+
+    def _boss_job_title_is_ambiguous(self, title: str) -> bool:
+        return len(self._reply_title_cards(" ".join(title.split()))) > 1
 
     def _boss_job_recruiting_status(self, title: str) -> bool | None:
         with self._lock:
@@ -2655,8 +2739,8 @@ class SidecarServer:
         if exact or platform_mod.boss_native_job_id(row):
             return exact
         title = str(row.get("boss_original_title") or row.get("boss_published_title") or row.get("title") or "").strip()
-        return [job for job in cards if title and title in (
-            job.get("title"), job.get("boss_published_title"), *(job.get("title_aliases") or ()))]
+        current = [job for job in cards if title and title in (job.get("title"), job.get("boss_published_title"))]
+        return current or [job for job in cards if title and title in (job.get("title_aliases") or ())]
 
     def _project_reply_mapping(self, mapping):
         """Resolve a saved row against today's inventory, without mutating user settings.
@@ -2680,7 +2764,15 @@ class SidecarServer:
             jobs = list(self._published_jobs) if today else []
         matches = self._matching_cards(jobs, row)
         if len(matches) > 1:
-            return "ambiguous", row
+            active = [j for j in matches if j.get("status", "active") == "active"
+                      and j.get("source") != "retained"]
+            if not active:
+                return "closed", row
+            keys = {platform_mod.listing_key(j) for j in active}
+            names = {j.get("title") or j.get("boss_published_title") for j in active}
+            if len(active) > 1 and (len(keys) != 1 or len(names) != 1 or next(iter(keys)).startswith("title:")):
+                return "ambiguous", row
+            matches = active[:1]
         if not matches:
             return ("absent" if verified else ""), row
         job = matches[0]
@@ -7566,6 +7658,7 @@ class SidecarServer:
                 lambda trig, cancel_check_fn=None: self.auto_reply_controller.process_unread_round(
                     trigger=trig,
                     run_id=run_id,
+                    reply_scope=loop_config.reply_scope,
                     cancel_check_fn=cancel_check_fn,
                 )
             )
@@ -7671,7 +7764,8 @@ class SidecarServer:
                         or loop._stop_event.is_set() or loop._pause_event.is_set()
                         or self.anomaly_monitor.active_alert_dict()):
                     return False
-            status = self.auto_reply_controller.start_standalone(elapsed_before=elapsed_before)
+            status = self.auto_reply_controller.start_standalone(
+                elapsed_before=elapsed_before, reply_scope=getattr(cfg, "reply_scope", ()))
             if status.get("standalone_state") != "running":
                 self.log("warning", "run", "本轮招呼结束，自动回复未能启动，请检查托管状态")
                 return False
@@ -9402,24 +9496,83 @@ class SidecarServer:
             thread = self._loop_thread
             return bool(cfg is not None and cfg.auto_reply_enabled and thread is not None and thread.is_alive())
 
-    def _default_auto_reply_enabled(self, params: dict[str, Any]) -> bool:
-        if "auto_reply_enabled" in params and params["auto_reply_enabled"] is not None:
-            return bool(params["auto_reply_enabled"])
-        for m_item in self.platform_client.daily_mappings_list():
-            if not isinstance(m_item, dict) or m_item.get("job_id") is None:
+    def _reply_inventory(self):
+        with self._lock:
+            meta = dict(self._published_jobs_meta or {})
+            if self._published_jobs_date != platform_mod._china_today_iso() or meta.get("ok") is False:
+                return meta, []
+            return meta, [j for j in self._published_jobs if j.get("status", "active") == "active"
+                          and j.get("source") != "retained"]
+
+    def _followup_scope(self):
+        # Follow-up has its own switch. Unlisted mappings cannot grant either action.
+        return self._make_reply_scope(self._selected_hosting_jobs(), followup=True)
+
+    def _make_reply_scope(self, selected, *, followup=False):
+        """Freeze checked cards only. A partial fetch never authorizes the missing cards."""
+        meta, jobs = self._reply_inventory()
+        account = str(meta.get("boss_account_id") or "")
+        approved = {}
+        for item in selected:
+            if not platform_mod.reply_switch(item, followup=followup) or item.get("cloud_job_id") is None:
                 continue
-            m_title = str(m_item.get("boss_published_title") or m_item.get("job_title") or "").strip()
-            if self._boss_job_recruiting_status(m_title) is False:
+            matches = self._matching_cards(jobs, item)
+            if len(matches) != 1:
                 continue
-            enabled = bool(m_item["auto_reply"]) if "auto_reply" in m_item and m_item.get("auto_reply") is not None else bool(m_item.get("reply_enabled", True))
-            if enabled:
-                return True
-        active_map = self.platform_client.active_mapping or {}
-        if active_map and active_map.get("job_id") is not None:
-            a_title = str(active_map.get("boss_published_title") or active_map.get("job_title") or "").strip()
-            if self._boss_job_recruiting_status(a_title) is not False:
-                return bool(active_map.get("auto_reply", active_map.get("reply_enabled", True)))
-        return False
+            card = matches[0]
+            title = str(card.get("title") or card.get("boss_published_title") or "").strip()
+            key = platform_mod.listing_key(card)
+            if (not title or title != item.get("boss_published_title")
+                    or not self._mapping_matches_account(item, meta)
+                    or (platform_mod.listing_key(item) != key
+                        and not platform_mod.listing_key(item).startswith("title:"))):
+                continue
+            approved[key] = item
+        if not approved:
+            return ()
+        session = self.platform_client.reply_session_stamp()
+        saved = {}
+        for slot, row in self.platform_client.reply_binding_slots(approved):
+            if self._mapping_matches_account(row, meta):
+                saved.setdefault(platform_mod.listing_key(row), []).append((slot, row))
+        scope = []
+        for key, item in approved.items():
+            bindings = saved.get(key, [])
+            if len(bindings) != 1:
+                continue
+            slot, row = bindings[0]
+            if (not platform_mod.reply_switch(row, followup=followup)
+                    or str(item["cloud_job_id"]) != str(row.get("job_id"))
+                    or (item.get("company_id") is not None and str(item["company_id"]) != str(row.get("company_id")))):
+                continue
+            scope.append(platform_mod.ReplyBinding(session, account, slot, key, item["boss_published_title"],
+                                                   row.get("company_id"), row["job_id"], followup))
+        action = "followup" if followup else "reply"
+        self.log("info", "run", f"{action}_scope open={len(jobs)} checked={len(approved)} allowed={len(scope)}")
+        return tuple(scope)
+
+    def _live_reply_bindings(self, scope):
+        meta, jobs = self._reply_inventory()
+        account = str(meta.get("boss_account_id") or "")
+        current = {(platform_mod.listing_key(j), str(j.get("title") or j.get("boss_published_title") or "").strip())
+                   for j in jobs}
+        rows = []
+        for grant, row in self.platform_client.checked_reply_bindings(scope):
+            if (grant.account != account or (grant.key, grant.title) not in current
+                    or not self._mapping_matches_account(row, meta)):
+                continue
+            rows.append(dict(row, boss_published_title=grant.title, boss_title_aliases=[],
+                             _binding_key=grant.key, _saved_title=" ".join(grant.title.split())))
+        return rows
+
+    def _checked_reply_scope(self, source):
+        selected = self._selected_hosting_jobs()
+        self._verify_job_bindings(selected, source, strict=True)
+        scope = self._make_reply_scope(selected)
+        if not scope:
+            raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "no_reply_mapping",
+                                         {"message": "请先刷新在招岗位，并为本轮需要回复的岗位勾选「回复」。"})
+        return scope
 
     def _rpc_run_force_start_from_current_resume(self, params: dict[str, Any]) -> dict[str, Any]:
         """Continue an existing run in place, or start at the open resume when idle."""
@@ -9601,17 +9754,17 @@ class SidecarServer:
             self.log("warn", "display", f"副屏切换失败，在当前屏幕继续托管 error={type(exc).__name__}")
         self._check_stop_boundary()
 
-    def _start_selected_replies(self, params, reply_count):
+    def _start_selected_replies(self, params, reply_scope):
         self._check_stop_boundary()
         self._prepare_hosting_display(scheduled=bool(params.get("_from_scheduler")))
-        self.auto_reply_controller.start_standalone()
+        self.auto_reply_controller.start_standalone(reply_scope=reply_scope)
         with self._lock:
             self._reply_only_hosting_active = True
             self._last_interruption = None
         status_payload = self._idle_run_status()
         status_payload["detail"] = "reply_only_hosting_started"
         self.emit_event("event.run_state", status_payload)
-        self.log("info", "run", f"reply_only_hosting_started reply_jobs={reply_count}")
+        self.log("info", "run", f"reply_only_hosting_started reply_jobs={len(reply_scope)}")
         return status_payload
 
     def _rpc_run_start(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -9638,7 +9791,7 @@ class SidecarServer:
         multi_job_mode = isinstance(inline_job_configs, list) or bool(params.get("multi_job"))
         selected = None
         greet_candidates = []
-        reply_candidates = []
+        reply_scope = ()
         if isinstance(inline_job_configs, list):
             selected = self._selected_hosting_jobs(inline_job_configs)
             if ((inline_job_configs and not selected) or
@@ -9710,18 +9863,18 @@ class SidecarServer:
                 it for it in selected
                 if it.get("auto_greet") and it.get("cloud_job_id") is not None and int(it.get("greet_target") or 0) > 0
             ]
-            reply_candidates = [
-                it for it in selected
-                if it.get("auto_reply") and it.get("cloud_job_id") is not None
-            ]
+            reply_scope = self._make_reply_scope(selected)
             explicit_auto_reply = (
                 bool(params["auto_reply_enabled"])
                 if "auto_reply_enabled" in params and params.get("auto_reply_enabled") is not None
                 else None
             )
             if not greet_candidates:
-                if reply_candidates and explicit_auto_reply is not False:
-                    return self._start_selected_replies(params, len(reply_candidates))
+                if reply_scope and explicit_auto_reply is not False:
+                    return self._start_selected_replies(params, reply_scope)
+                if not reply_scope and any(it.get("auto_reply") for it in selected):
+                    raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "no_reply_mapping",
+                                                 {"message": "勾选的岗位未能核实为当前在招岗位，请刷新并核对绑定后重试。"})
                 raise protocol.ProtocolError(
                     protocol.FAILED_PRECONDITION,
                     "no_hosting_action_selected",
@@ -9732,8 +9885,14 @@ class SidecarServer:
                 **params,
                 "job_id": f"cloud:{first_greet['cloud_job_id']}",
                 "boss_published_title": str(first_greet["boss_published_title"]),
-                "auto_reply_enabled": bool(reply_candidates) and explicit_auto_reply is not False,
+                "auto_reply_enabled": bool(reply_scope) and explicit_auto_reply is not False,
             }
+        else:
+            # Single-job and resume starts must also use current checked cards.
+            reply_items = self._selected_hosting_jobs() if selected is None else selected
+            reply_scope = self._make_reply_scope(reply_items)
+        replies_enabled = bool(reply_scope) and (params.get("auto_reply_enabled") is None
+                                                 or bool(params["auto_reply_enabled"]))
 
         ref = params.get("job_id") or params.get("profile")
         if not ref and start_mode == "force_current_resume":
@@ -9946,8 +10105,8 @@ class SidecarServer:
                             candidate["auto_greet"] = False
                             self.log("warning", "run", "岗位词库未就绪，已跳过该岗位的自动招呼")
                     else:
-                        if reply_candidates and params.get("auto_reply_enabled"):
-                            return self._start_selected_replies(params, len(reply_candidates))
+                        if reply_scope and params.get("auto_reply_enabled"):
+                            return self._start_selected_replies(params, reply_scope)
                         raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "no_hosting_action_selected",
                                                      {"message": "所选岗位词库未就绪，请更换招呼岗位或开启可用的自动回复"})
                     wordbook_meta = {k: v for k, v in wb.items() if k != "markdown"}
@@ -10011,10 +10170,10 @@ class SidecarServer:
                         raise protocol.ProtocolError(protocol.CONFLICT, "greeting_target_changed",
                             {"message": "实际招呼目标与本次设置不一致，请刷新岗位后重试。"})
                 if not target:
-                    if self._default_auto_reply_enabled(params):
+                    if replies_enabled:
                         self._prepare_hosting_display(scheduled=bool(params.get("_from_scheduler")))
                         if not self.auto_reply_controller.is_standalone_active_or_stopping():
-                            self.auto_reply_controller.start_standalone()
+                            self.auto_reply_controller.start_standalone(reply_scope=reply_scope)
                         with self._lock:
                             self._reply_only_hosting_active = True
                             self._last_interruption = None
@@ -10096,7 +10255,7 @@ class SidecarServer:
             self.log("info", "run", f"run_started app_version={self.app_version} run_id={run_id} start_mode={start_mode}")
 
             if self._should_run_loop:
-                auto_reply_enabled = self._default_auto_reply_enabled(params)
+                auto_reply_enabled = replies_enabled
                 # Always coordinate exclusive BOSS UI ownership: stop any standalone auto-reply worker
                 # BEFORE starting greeting loop, REGARDLESS of whether combined auto_reply_enabled is True or False!
                 with contextlib.suppress(Exception):
@@ -10124,7 +10283,8 @@ class SidecarServer:
                     boss_job_title=boss_published_title,
                     start_mode=start_mode,
                     auto_reply_enabled=auto_reply_enabled,
-                    reply_jobs_enabled=selected is None or bool(reply_candidates),
+                    reply_jobs_enabled=bool(reply_scope),
+                    reply_scope=reply_scope,
                     followup_jobs_enabled=selected is None or any(
                         it.get("cloud_job_id") is not None and it.get("auto_followup", it.get("auto_reply"))
                         for it in selected
@@ -12582,8 +12742,8 @@ class SidecarServer:
                     "message": "当前正在运行自动打招呼托管，为防止双线程争抢 BOSS 窗口，请先停止打招呼或启用联动自动回复",
                 },
             )
-        self._verify_job_bindings(self._build_job_configs_snapshot()["items"], "reply_start", strict=True)
-        return self.auto_reply_controller.start_standalone()
+        reply_scope = self._checked_reply_scope("reply_start")
+        return self.auto_reply_controller.start_standalone(reply_scope=reply_scope)
 
     def _rpc_reply_pause(self, _params: dict[str, Any]) -> dict[str, Any]:
         if getattr(self, "_reply_only_hosting_active", False):
@@ -12796,16 +12956,9 @@ class SidecarServer:
                 if account != self._schedule_account_key() or not self._schedule_can_operate_account():
                     raise protocol.ProtocolError(protocol.AUTH_REQUIRED, "login_required")
         if mode == "reply_only":
-            if not getattr(self.platform_client, "offline_mode", False):
-                # Never start an unattended worker just because a time was
-                # saved. Require an explicitly enabled mapping for replies.
-                selected = self._selected_hosting_jobs()
-                self._verify_job_bindings(selected, "schedule", strict=True)
-                if not any(row.get("auto_reply") and row.get("cloud_job_id") is not None
-                           for row in selected):
-                    raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "no_reply_mapping")
+            reply_scope = self._checked_reply_scope("schedule")
             self._prepare_hosting_display(scheduled=True)
-            self.auto_reply_controller.start_standalone()
+            self.auto_reply_controller.start_standalone(reply_scope=reply_scope)
             with self._lock:
                 self._reply_only_hosting_active = True
                 self._last_interruption = None

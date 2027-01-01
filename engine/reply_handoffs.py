@@ -94,6 +94,8 @@ def record(db, owner, key, turn, name, job, label, kind, *, chat_key=None, recei
         db.execute("""UPDATE handoff_issues SET last_seen=?,hits=hits+1,
                       conversation_key=COALESCE(conversation_key,?) WHERE owner=? AND token=?""",
                    (now, chat_key, owner, prior[6]))
+        if kind == "ambiguous_job_title":
+            db.execute("UPDATE handoffs SET reason=? WHERE conversation=? AND request=?", (label, key, turn))
         return "repeated"
     # If upgrading an existing unchanged, muted reminder, keep its original
     # notification timestamp. last_seen tracks later observations independently.

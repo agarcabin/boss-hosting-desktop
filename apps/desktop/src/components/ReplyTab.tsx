@@ -817,7 +817,9 @@ export function ReplyTab({
                         </div>
                         {item.token && <>
                           <div className="record-card__job">岗位：{item.job_title || '未知'}</div>
-                          <div>{formatRecordReason(item.reason, '待人工处理')}</div>
+                          <div className={item.issue_kind === 'ambiguous_job_title' ? 'reply-conflict' : undefined}>
+                            {formatRecordReason(item.reason, '待人工处理')}
+                          </div>
                         </>}
                         <div className="record-card__footer-actions">
                           {target && <button

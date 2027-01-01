@@ -24,7 +24,8 @@ class PublishedReplyScopeTests(unittest.TestCase):
         s._published_jobs = [dict(status="active", title="示例在招岗", boss_job_id="new")]
         self.ctrl.boss_job_recruiting_status = s._boss_job_recruiting_status
         self.ctrl.reply_mapping_current = s._reply_mapping_current
-        self.ctrl.mapping_owner_matches = s._reply_owner_matches
+        self.ctrl.project_reply_mapping = s._project_reply_mapping
+        self.ctrl.reply_title_cards = s._reply_title_cards
         self.ctrl.boss_job_title_is_ambiguous = s._boss_job_title_is_ambiguous
 
     def resolve(self):

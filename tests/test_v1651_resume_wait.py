@@ -127,12 +127,53 @@ class TestBackdrop(TestCase):
         loop, card = self.recovery()
         self.assertTrue(loop._recover_stuck_before_retry(card))
         loop._close_resume_overlay.assert_called_once()
+        self.assertEqual([c.args[0] for c in loop._interruptible_sleep.call_args_list].count(1.), 1)
         self.assertEqual(loop._fresh_batch_cards_mono, -999.)
+
+    def test_second_close_after_five_seconds(self):
+        loop, card = self.recovery()
+        def close(overlay):
+            if loop._close_resume_overlay.call_count == 2:
+                self.live = None
+        loop._close_resume_overlay.side_effect = close
+        self.assertTrue(loop._recover_stuck_before_retry(card))
+        self.assertEqual(loop._close_resume_overlay.call_count, 2)
+        self.assertEqual([c.args[0] for c in loop._interruptible_sleep.call_args_list if c.args[0] >= 1], [1, 5])
+
+    def test_overlay_disappears_during_delayed_review(self):
+        loop, card = self.recovery()
+        def settle(seconds):
+            if seconds == 1.:
+                self.live = None
+        loop._interruptible_sleep.side_effect = settle
+        self.assertTrue(loop._recover_stuck_before_retry(card))
+        self.assertEqual(self.adapter.probe_resume_dialog.call_count, 2)
+        loop._close_resume_overlay.assert_not_called()
+
+    def test_account_change_during_delayed_review_stops_close(self):
+        loop, card = self.recovery()
+        def switch(seconds):
+            if seconds == 1.:
+                self.adapter.read_bound_native_account_id = lambda: 'another'
+        loop._interruptible_sleep.side_effect = switch
+        self.assertFalse(loop._recover_stuck_before_retry(card))
+        loop._close_resume_overlay.assert_not_called()
+
+    def test_stop_during_delayed_review_propagates(self):
+        loop, card = self.recovery()
+        def stop(seconds):
+            if seconds == 1.:
+                raise _LoopHalt('manual_stop', state='stopped')
+        loop._interruptible_sleep.side_effect = stop
+        with self.assertRaises(_LoopHalt):
+            loop._recover_stuck_before_retry(card)
+        loop._close_resume_overlay.assert_not_called()
 
     def test_late_close_needs_no_click(self):
         loop, card = self.recovery()
         self.live = None
         self.assertTrue(loop._recover_stuck_before_retry(card))
+        self.assertNotIn(5., [c.args[0] for c in loop._interruptible_sleep.call_args_list])
         loop._close_resume_overlay.assert_not_called()
 
     def test_unconfirmed_or_switched_does_not_continue(self):

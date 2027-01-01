@@ -77,6 +77,12 @@ def normalize_list_filters(raw):
         if (not labels["city"] or (labels["area"] and not labels["district"])
                 or any(v == "不限" or any(x in v for x in ("<", ">", "\n", "\r")) for v in labels.values())):
             raise ConfigError("请核对推荐城市、区县和商圈")
+        if labels["area"]:
+            parts = [n.strip() for n in labels["area"].split("、")]
+            if (len(parts) > 300 or len(set(parts)) != len(parts)
+                    or any(not n or n == "不限" or len(n) > 80 for n in parts)):
+                raise ConfigError("商圈名称重复或不完整")
+            labels["area"] = "、".join(parts)
         out["region"] = {**labels, "only_local": region.get("only_local", False)}
 
     gender = str(raw.get('gender') or '不限').strip()

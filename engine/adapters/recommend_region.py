@@ -122,6 +122,10 @@ def read(adapter, target):
 def apply(adapter, target, region, guard):
     """Confirm and re-open the selector before trusting the header (it changes on preview)."""
     city, district, area = (region[k] for k in ("city", "district", "area"))
+    targets = area.split("、") if area else []
+    if targets and (not district or len(set(targets)) != len(targets)
+                    or any(not n or n == "不限" for n in targets)):
+        raise RegionError("商圈选择不完整")
     sleep = getattr(adapter, "_sleep", time.sleep)
     # Only the selected column is present in RawView. Verify the district before the area.
     def names_of(panel):
@@ -182,9 +186,16 @@ def apply(adapter, target, region, guard):
             p.option(district)
         return p
 
+    def matches_count(p, count):
+        if count == 0:
+            return p.label == district
+        if count == 1 and p.label in (targets[0], district + "·" + targets[0], district + "-" + targets[0]):
+            return True
+        return p.label == district + "·" + str(count)
+
     def selected(p):
-        if area:
-            return p.label in (area, district + "·" + area, district + "-" + area, district + "·1")
+        if targets:
+            return matches_count(p, len(targets))
         return p.label == district if district else p.label in ("不限", "区域", "地区", city, city + "市", "地点")
 
     p = opened(snapshot())
@@ -198,9 +209,15 @@ def apply(adapter, target, region, guard):
     if district:
         p.option(district)
         if area:
-            p = wait(lambda x: x.city and x.label == district and area in names_of(x))
-            click(p, lambda x: x.option(area, area=True))
-            p = wait(lambda x: x.city and selected(x))
+            p = wait(lambda x: x.city and x.label == district and all(n in names_of(x) for n in targets))
+            initial = names_of(p)
+            for n in targets:
+                p.option(n, area=True)
+            for count, name in enumerate(targets, 1):
+                click(p, lambda x: x.option(name, area=True))
+                p = wait(lambda x: x.city and matches_count(x, count))
+                if names_of(p) != initial:
+                    raise RegionError("商圈选项已变化，请重新核验")
     original_names = names_of(p)
     if p.checked() != region["only_local"]:
         click(p, lambda x: x.checkbox)
@@ -211,19 +228,24 @@ def apply(adapter, target, region, guard):
     closed = wait(lambda x: not x.city and selected(x))
     sleep(.35)
     verified = opened(closed)
-    if area:
-        verified.option(area, area=True)
+    for name in targets:
+        verified.option(name, area=True)
     names = names_of(verified) if district else []
     if (not selected(verified) or verified.checked() != region["only_local"]
             or (district and names != original_names)):
         raise RegionError("区域确认后回读不一致")
-    if area and verified.label == district + "·1":
-        # A count alone cannot identify the area. In the reopened preview, selecting
-        # that very option must clear the sole selection. Restore it before closing.
-        click(verified, lambda x: x.option(area, area=True))
-        verified = wait(lambda x: x.city and x.label == district)
-        click(verified, lambda x: x.option(area, area=True))
-        verified = wait(lambda x: x.city and x.label == district + "·1")
+    if targets and verified.label == district + "·" + str(len(targets)):
+        # Prove membership, not just the count. In the reopened draft, remove
+        # exactly our options in reverse order and restore them without saving.
+        def toggle(panel, name, expected):
+            click(panel, lambda x: x.option(name, area=True))
+            return wait(lambda x: x.city and matches_count(x, expected)
+                        and names_of(x) == original_names and x.checked() == region["only_local"])
+
+        for i in reversed(range(len(targets))):
+            verified = toggle(verified, targets[i], i)
+        for i, name in enumerate(targets, 1):
+            verified = toggle(verified, name, i)
     click(verified, lambda x: x.trigger)
     final = wait(lambda x: not x.city and selected(x))
     return final.label, names

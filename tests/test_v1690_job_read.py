@@ -100,8 +100,21 @@ class Tests(unittest.TestCase):
     def test_no_missing_counters_uploaded_as_zero(self):
         server = Mock()
         server.platform_client.offline_mode = server.platform_client.is_guest = False
+        server.platform_client.is_authenticated = True
+        server.platform_client.daily_mappings_list.return_value = []
         self.assertIsNone(SidecarServer._sync_mapped_job_metrics_batch(server, full()["jobs"]))
         server.platform_client.sync_daily_mappings_batch.assert_not_called()
+
+        server._published_job_titles = SidecarServer._published_job_titles
+        server.platform_client.daily_mappings_list.return_value = [
+            {"boss_published_title": "岗位甲", "job_id": 7}
+        ]
+        SidecarServer._sync_mapped_job_metrics_batch(server, full()["jobs"])
+        sync = server.platform_client.sync_daily_mappings_batch
+        sync.assert_called_once()
+        item, = sync.call_args.args[0]
+        self.assertEqual(item["job_id"], 7)
+        self.assertFalse({"viewed_me_count", "chatted_count", "interested_count"}.intersection(item))
 
     def test_counter_confidence_and_missing_digits_do_not_change_identity(self):
         cells = row()
